@@ -11,7 +11,7 @@ trace:
      x5: 0x0
      x6: 0x0
      x7: 0x0
-     sp: 0x100108000
+     sp: 0x111300000
      lr: 0x10000040c
   2. stub-import _$s5UIKit17UIApplicationMainys5Int32VAD_SpySpys4Int8VGGSgSSSgAJtF (/usr/lib/swift/libswiftUIKit.dylib)
      return_policy: host-window
@@ -25,7 +25,7 @@ trace:
      x5: 0x11
      x6: 0x0
      x7: 0x0
-     sp: 0x100108000
+     sp: 0x111300000
      lr: 0x10000041c
   3. stub-import _hello_after (/usr/lib/libSystem.B.dylib)
      return_policy: zero
@@ -33,27 +33,27 @@ trace:
      pc: 0x100000490
      x0: 0x100004100
      x1: 0x100004360
-     x2: 0x100108200
+     x2: 0x100108220
      x3: 0x0
      x4: 0x100004280
      x5: 0x11
      x6: 0x0
      x7: 0x0
-     sp: 0x100107ff0
+     sp: 0x1112ffff0
      lr: 0x100000494
   4. stub-import _hello_after2 (/usr/lib/libSystem.B.dylib)
      return_policy: zero
      stub: 0x100000464
      pc: 0x10000049c
-     x0: 0x1001081d8
+     x0: 0x1001081f8
      x1: 0x100004360
-     x2: 0x100108200
+     x2: 0x100108220
      x3: 0x0
      x4: 0x100004280
      x5: 0x11
      x6: 0x0
      x7: 0x0
-     sp: 0x100107ff0
+     sp: 0x1112ffff0
      lr: 0x1000004a0
   5. stub-import _hello_after (/usr/lib/libSystem.B.dylib)
      return_policy: zero
@@ -67,7 +67,7 @@ trace:
      x5: 0x11
      x6: 0x0
      x7: 0x0
-     sp: 0x100108000
+     sp: 0x111300000
      lr: 0x100000424
   6. svc 0x80
      pc: 0x100000424
@@ -79,7 +79,7 @@ trace:
      x5: 0x11
      x6: 0x0
      x7: 0x0
-     sp: 0x100108000
+     sp: 0x111300000
      lr: 0x100000424
 stop_reason: svc
 calls: 6

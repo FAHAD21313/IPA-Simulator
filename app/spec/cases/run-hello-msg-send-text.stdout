@@ -17,7 +17,7 @@ trace:
      return_policy: implemented
      stub: 0x100000480
      pc: 0x100000424
-     x0: 0x100108000
+     x0: 0x100108130
      x1: 0x1000042a8
      x2: 0x0
      x3: 0x0
@@ -45,7 +45,7 @@ trace:
      return_policy: implemented
      stub: 0x100000480
      pc: 0x100000440
-     x0: 0x100108000
+     x0: 0x100108130
      x1: 0x1000042b0
      x2: 0x0
      x3: 0x0

@@ -13,15 +13,18 @@ mod package;
 mod report;
 mod translator;
 mod x86_64;
-// The Win32/GDI window is Windows-only; every other platform gets the
-// no-window stub with the identical API (see window_stub.rs). This keeps
-// the crate building, testing, and benchmarking natively on Linux.
-#[cfg(not(target_os = "windows"))]
-mod window_stub;
-#[cfg(not(target_os = "windows"))]
-use window_stub as window;
+// Host window backends share one API: Win32/GDI on Windows, X11 on
+// Linux, and a no-window stub everywhere else.
 #[cfg(target_os = "windows")]
 mod window;
+#[cfg(target_os = "linux")]
+#[path = "window_x11.rs"]
+mod window_impl;
+#[cfg(not(any(target_os = "windows", target_os = "linux")))]
+#[path = "window_stub.rs"]
+mod window_impl;
+#[cfg(not(target_os = "windows"))]
+use window_impl as window;
 
 use std::io::Write;
 
@@ -78,7 +81,21 @@ fn real_main() -> AppResult<(String, Option<AppError>, Option<i32>)> {
                 .collect::<AppResult<_>>()?;
             let image = loader::load_images(&macho, &exe, &frameworks)?;
             if cli.native {
-                return run_native(image, entry, cli.max_instructions);
+                let native_window = cli.gui.then(|| window::WindowConfig {
+                    title: pkg.executable.clone(),
+                    subtitle: format!(
+                        "{} \u{00B7} v{} ({})",
+                        pkg.bundle_id, pkg.version, pkg.build
+                    ),
+                    smoke: cli.window_smoke,
+                });
+                return run_native(
+                    image,
+                    entry,
+                    cli.max_instructions,
+                    native_window,
+                    cli.window_smoke,
+                );
             }
             let window_config = if cli.gui {
                 Some(window::WindowConfig {
@@ -142,6 +159,32 @@ fn run_native(
     image: loader::LoadedImage,
     entry: u64,
     max_instructions: Option<u64>,
+    window_config: Option<window::WindowConfig>,
+    window_smoke: bool,
+) -> AppResult<(String, Option<AppError>, Option<i32>)> {
+    use translator::engine::{DynEngine, EngineConfig, EngineOutcome};
+    // Show the host window BEFORE any guest code runs so it is
+    // visible (and responsive, via the engine pump hook) from the
+    // first initializer, even before any guest frame exists.
+    let gui = window_config.is_some();
+    if let Some(cfg) = &window_config
+        && !window::show_window(cfg)
+    {
+        return Err(AppError::execution("failed to create host window"));
+    }
+    let result = run_native_inner(image, entry, max_instructions, gui, window_smoke);
+    if gui {
+        window::destroy_window();
+    }
+    result
+}
+
+fn run_native_inner(
+    image: loader::LoadedImage,
+    entry: u64,
+    max_instructions: Option<u64>,
+    gui: bool,
+    window_smoke: bool,
 ) -> AppResult<(String, Option<AppError>, Option<i32>)> {
     use translator::engine::{DynEngine, EngineConfig, EngineOutcome};
     let mut engine = DynEngine::new(image).map_err(|e| AppError::execution(e.to_string()))?;
@@ -152,6 +195,9 @@ fn run_native(
             max_instructions: n,
             ..EngineConfig::default()
         };
+    }
+    if gui {
+        engine.config.pump = Some(window::pump_nonblocking);
     }
     let mut state = translator::GuestState::default();
     state.sp = engine.ctx().image.memory.stack_top();
@@ -180,6 +226,9 @@ fn run_native(
     };
     let initializers = engine.ctx().image.initializers.clone();
     for init in initializers {
+        if gui {
+            window::pump_nonblocking();
+        }
         let saved = state.clone();
         state.x[30] = 0;
         match engine.run(init, &mut state) {
@@ -193,6 +242,15 @@ fn run_native(
         }
     }
     let outcome = engine.run(entry, &mut state);
+    if gui && window_smoke {
+        // Smoke mode: keep the window alive briefly after the run so
+        // a human can confirm it stayed responsive.
+        for _ in 0..30 {
+            if window::pump_slice(0.05) {
+                break;
+            }
+        }
+    }
     let text = report(&engine, &outcome);
     Ok(match outcome {
         EngineOutcome::GuestExit(code) => (text, None, Some(code)),
@@ -304,13 +362,13 @@ fn parse_args(args: &[String]) -> AppResult<Cli> {
             if max_calls.is_some() && !trace {
                 return Err(AppError::Usage);
             }
-            if gui && !trace {
+            if gui && !trace && !native {
                 return Err(AppError::Usage);
             }
             if window_smoke && !gui {
                 return Err(AppError::Usage);
             }
-            if native && (trace || gui || window_smoke || max_calls.is_some() || json) {
+            if native && (trace || max_calls.is_some() || json) {
                 return Err(AppError::Usage);
             }
             let remaining = &rest[i..];

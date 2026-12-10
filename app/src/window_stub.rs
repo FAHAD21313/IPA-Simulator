@@ -48,3 +48,6 @@ pub fn pump_messages_for(_secs: f64) -> bool {
 pub fn show_window(_config: &WindowConfig) -> bool {
     false
 }
+
+/// Non-blocking pump hook (no window exists on this platform).
+pub fn pump_nonblocking() {}

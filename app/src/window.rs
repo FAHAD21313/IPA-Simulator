@@ -212,6 +212,11 @@ pub fn destroy_window() {
     }
 }
 
+/// Non-blocking pump for the engine dispatcher hook (zero timeout).
+pub fn pump_nonblocking() {
+    let _ = pump_messages_for(0.0);
+}
+
 /// Pump messages for up to `secs`; true when the window closed.
 pub fn pump_slice(secs: f64) -> bool {
     let was_shown = window_shown();

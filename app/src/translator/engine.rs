@@ -156,6 +156,13 @@ pub struct EngineConfig {
     /// gate (chained loops included). `u64::MAX` effectively disables.
     /// Reset into `state.budget_remaining` at every `run()` call.
     pub max_instructions: u64,
+    /// Optional host-event pump invoked from the dispatcher loop
+    /// every `pump_interval` dispatcher entries (keeps the host
+    /// window responsive during long guest execution). The engine
+    /// stays decoupled from any concrete window backend: callers
+    /// pass a plain function pointer (e.g. `window::pump_nonblocking`).
+    pub pump: Option<fn()>,
+    pub pump_interval: u64,
 }
 
 impl Default for EngineConfig {
@@ -164,6 +171,8 @@ impl Default for EngineConfig {
             chaining: true,
             max_block_entries: 100_000_000,
             max_instructions: u64::MAX,
+            pump: None,
+            pump_interval: 512,
         }
     }
 }
@@ -855,6 +864,12 @@ impl DynEngine {
                 );
             }
             self.stats.dispatcher_entries += 1;
+            if let Some(pump) = self.config.pump
+                && self.config.pump_interval > 0
+                && (self.stats.dispatcher_entries as u64) % self.config.pump_interval == 0
+            {
+                pump();
+            }
             if self.stats.block_entries as u64 > self.config.max_block_entries {
                 return EngineOutcome::BudgetExceeded;
             }

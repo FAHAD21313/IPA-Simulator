@@ -18,7 +18,7 @@ trace:
      stub: 0x103a97390
      pc: 0x1024b9948
      x0: 0x104189b50
-     x1: 0x101214000
+     x1: 0x101299bb0
      x2: 0x5a00
      x3: 0x0
      x4: 0x0
@@ -31,8 +31,8 @@ trace:
      return_policy: implemented
      stub: 0x103a96f64
      pc: 0x1024b9950
-     x0: 0x101214000
-     x1: 0x101214000
+     x0: 0x101299bb0
+     x1: 0x101299bb0
      x2: 0x5a00
      x3: 0x0
      x4: 0x0
