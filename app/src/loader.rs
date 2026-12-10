@@ -376,7 +376,7 @@ pub fn darwin_varargs(img: &LoadedImage, sp: u64, fmt: &[u8]) -> (Vec<u64>, Vec<
     let mut ints: Vec<u64> = Vec::new();
     let mut fps: Vec<f64> = Vec::new();
     let mut slot = 0u64;
-    let mut next = |slot: &mut u64| -> u64 {
+    let next = |slot: &mut u64| -> u64 {
         let v = img.memory.read_u64(sp + *slot * 8).unwrap_or(0);
         *slot += 1;
         v

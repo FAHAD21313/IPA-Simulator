@@ -13,7 +13,7 @@ capability labels below distinguish what is proven where.
 | Build + unit tests | **executed, passing** (70 tests) | unverified |
 | `bench-native` | **executed, PASS** | unverified |
 | `run --native` on Stremio IPA | **executed to guest abort path** | unverified |
-| GUI window (`--gui`) | loud-failing stub by design | unverified (real Win32 behind `cfg`) |
+| GUI window (`--gui`) | **executed (X11): visible 800×600 window during native init, pumped by engine hook; verified on host display and Xvfb** | unverified (real Win32 behind `cfg`) |
 
 ## Prerequisites (Windows host)
 

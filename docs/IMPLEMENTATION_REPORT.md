@@ -323,3 +323,130 @@ instructions; the golden expects `_objc_opt_self` first).
 Commits this cycle are local only (not pushed), in logical stages:
 encoder → translator FP/SIMD → tests → loader → engine imports →
 goldens → budget gate → style → docs.
+
+---
+
+# Cycle 4 addendum — NodeMobile init divergence hunt + Linux GUI
+
+| | |
+|---|---|
+| Baseline (cycle start) | HEAD `e45fe96` (cycle 3 end) |
+| Host | Linux x86-64, i7-1065G7, DISPLAY=:0 (also verified under Xvfb :99) |
+| Gates | **A partial · B pass · C pass · D pass · E partial (init advanced) · F partial+** (§D5) |
+
+## D1. First-divergence fixes (all via native-vs-interpreter import-sequence diffing)
+
+Import-sequence differential (symbol + x0 per callout, identical for
+50,600+ imports before the first fix below) localized five distinct
+bugs, each fixed at the mechanism (no assertion bypasses, no
+fabricated results; zero interpreter fallback preserved):
+
+1. **Data/class bind slots never materialized** (`6deeaff` predecessor
+   `9acbc3e`): chained bind slots retain raw fixup bits; engine
+   native loads read them directly while the interpreter intercepts
+   via `bind_load_value`. First victim `std::cerr` (missing 64 B
+   alloc shifted all later heap allocations by 0x40). Loader now
+   materializes data/class binds at load like function binds.
+2. **Shifted-register ADD/SUB treated Rn/Rd=31 as SP when S=0.**
+   Architecturally X31 is ZR in the shifted form (SP exists only in
+   immediate/extended forms — verified against clang encodings).
+   `neg w0,w19` in `_uv_mutex_init` computed SP−w19, tripping
+   NodeMobile's `CHECK_EQ(uv_mutex_init)` into `node::Assert`.
+   Same bug class fixed for ADD/SUB-immediate Rn load (translator
+   loaded SP unconditionally; interpreter imm+extended loaded SP
+   even for flag-setting forms).
+3. **SBFM/UBFM opc swapped in BOTH backends** (`37a7772`): SBFM is
+   opc=00, UBFM opc=10 (clang-verified). SXTB/ASR zero-extended
+   instead of sign-extending. NodeMobile's std::string SSO check
+   (`sxtb` on the 0x80 size byte) took the short-string path,
+   corrupting unordered_map hash inputs and failing
+   `OptionsParser::Implies` CHECKs in both backends identically.
+   This was the root cause of the original NodeMobile assertion.
+4. **FCCMP operand clobber**: condition evaluation wrote Rax/xmm0
+   before operands were loaded, comparing condition bits.
+5. **Darwin variadic ABI**: printf family + sscanf read x2–x7;
+   Darwin arm64 passes variadic args on the stack. Fixed via
+   `darwin_varargs` (shared loader helper) in both backends;
+   `node::Assert` messages now print correctly. Also ported all
+   engine deterministic import arms to the interpreter so its
+   trace is a valid oracle (previously Zero-policy stubs masked
+   divergences, e.g. `_memcmp` always returning "equal").
+6. **Exclusive/CAS lowering** (LDXR/STXR refcount loops) and
+   **defined-symbol bind resolution** (LC_SYMTAB: vague-linkage
+   local statics bind to their real VAs, not zeroed allocations;
+   `__shared_weak_count` refcount modelling, decrement-only).
+
+## D2. Stremio native progress
+
+`run --native Stremio-2.1.4-29-plain.ipa`: **3,240 blocks compiled,
+690,663 weighted instructions, 54,853 callouts, fallback_count 0**,
+then stops at the next genuine guest CHECK:
+`OptionsParser<PerProcessOptions>::Implies` — `(it) != (options_.end())`
+(node_options-inl.h:142), i.e. a map find miss in PerProcessOptions
+registration (same class as the EnvironmentOptions failure fixed by
+the SBFM fix; the exact missing key for the chained-entry call site
+is the current open item — the logged dispatched call for
+`[has_policy_integrity_string]` finds its key, the failing call
+entered via a chained edge). This is a real guest assertion on a
+shared runtime path (both backends now agree), not bypassed.
+
+## D3. Linux GUI window (X11)
+
+New `window_x11.rs` backend (direct libX11 FFI, no new crates;
+Win32 unchanged, stub retained for other platforms). The window is
+created **before** guest initializers run and kept responsive via
+an engine pump hook (`EngineConfig.pump`, every 512 dispatcher
+entries) plus pumps between initializers; `--window-smoke` holds
+it briefly after the run. Verified on Xvfb and the host display:
+800×600 window titled `Stremio · com.stremio.pal · v2.1.4 (29)`
+appears during native init. Text ops are not rasterized on Linux
+yet (fills/geometry track guest layers); guest frames still depend
+on the UI import path (`UIApplicationMain` delegate launch), which
+the engine does not yet implement (loud `UnsupportedImport`).
+
+Launch (visible window on Linux):
+`ipa-simulator run --native --gui [--window-smoke] Stremio-2.1.4-29-plain.ipa`
+
+## D4. Verification
+
+```
+cargo test -p ipa-simulator                                   # 77 passed
+cargo fmt -p ipa-simulator -- --check                         # clean
+cargo clippy -p ipa-simulator --all-targets                   # see report (measured at commit time)
+cargo build --release -p ipa-simulator
+./target/release/ipa-simulator bench-native                   # verification PASS
+cargo check -p ipa-simulator --target x86_64-pc-windows-gnu   # passes (compile only)
+# spec replay (LFS audit copy under Xvfb): 73/74
+```
+
+Spec replay improved 70/74 → **73/74** under Xvfb (GUI cases now
+create a real X11 window and pass; 12 address-only goldens
+regenerated for defined-symbol allocation shifts, normalizer-
+verified). Only pre-existing stale `run-stremio-exit-text` remains.
+Without a display, the 3 GUI cases fail environmentally as before.
+
+## D5. Acceptance gates (cycle 4)
+
+| Gate | Verdict | Evidence |
+|---|---|---|
+| A Architecture | **Partial** | As before; shared varargs/iostream helpers consolidated in loader |
+| B Dynamic translation | **Pass** | Exclusives/CAS, SBFM/UBFM correctness, FCCMP; 3,240 Stremio blocks |
+| C Chaining performance | **Pass** | Bench matrix unchanged (§C6) |
+| D Correctness | **Pass** | 77 unit tests, spec replay 73/74 (Xvfb), differential import-sequence parity |
+| E IPA integration | **Partial** | Stremio init advanced to PerProcessOptions CHECK; full app/UI not reached |
+| F Portability | **Partial+** | Linux GUI executed (X11); Windows compile-checked only |
+
+## D6. Remaining blocker (exact)
+
+`OptionsParser<PerProcessOptions>::Implies` CHECK `(it) != (options_.end())`
+at node_options-inl.h:142 — a just-registered option key is not
+found by the subsequent Implies find in PerProcessOptionsParser
+construction. Next step: trap the failing find's key (its call
+entered via a chained edge) by disabling chaining for the find
+block or logging at the insert side, then fix the underlying
+registration/hash path. No assertion is bypassed; execution stops
+loudly at the guest CHECK with fallback_count 0.
+
+Commits this cycle are local only (not pushed), in logical stages:
+binds/SP-ZR/exclusives → defined symbols → FCCMP/varargs/parity →
+GUI X11 → goldens → SBFM swap → shared_weak_count → docs.

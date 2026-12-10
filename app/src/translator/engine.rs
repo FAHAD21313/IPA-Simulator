@@ -887,7 +887,7 @@ impl DynEngine {
             self.stats.dispatcher_entries += 1;
             if let Some(pump) = self.config.pump
                 && self.config.pump_interval > 0
-                && (self.stats.dispatcher_entries as u64) % self.config.pump_interval == 0
+                && (self.stats.dispatcher_entries as u64).is_multiple_of(self.config.pump_interval)
             {
                 pump();
             }

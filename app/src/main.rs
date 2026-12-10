@@ -162,7 +162,6 @@ fn run_native(
     window_config: Option<window::WindowConfig>,
     window_smoke: bool,
 ) -> AppResult<(String, Option<AppError>, Option<i32>)> {
-    use translator::engine::{DynEngine, EngineConfig, EngineOutcome};
     // Show the host window BEFORE any guest code runs so it is
     // visible (and responsive, via the engine pump hook) from the
     // first initializer, even before any guest frame exists.

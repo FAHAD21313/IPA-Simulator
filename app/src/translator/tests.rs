@@ -607,8 +607,11 @@ fn shifted_addsub_rn31_is_zr_not_sp() {
     let neg = synth::add_shifted(false, true, false, 19, 31, 0);
     assert_eq!(neg, 0x4B13_03E0);
     let words = [neg, synth::ret()];
-    let mut st = GuestState::default();
-    st.sp = 0x11bc_ffb0; // poisoned SP: result must not depend on it
+    // Poisoned SP: result must not depend on it.
+    let mut st = GuestState {
+        sp: 0x11bc_ffb0,
+        ..Default::default()
+    };
     st.x[19] = 5;
     let mut mem = fresh_mem();
     run(&words, &mut st, &mut mem);
@@ -623,8 +626,10 @@ fn addsub_imm_flagsetting_rn31_is_zr() {
         synth::add_sub_imm(true, true, true, 1, false, 31, 0),
         synth::ret(),
     ];
-    let mut st = GuestState::default();
-    st.sp = 0x1122_3344;
+    let mut st = GuestState {
+        sp: 0x1122_3344,
+        ..Default::default()
+    };
     let mut mem = fresh_mem();
     run(&words, &mut st, &mut mem);
     assert_eq!(st.x[0], u64::MAX);

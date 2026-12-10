@@ -99,6 +99,7 @@ struct X11State {
     colormap: Colormap,
     width: i32,
     height: i32,
+    #[allow(dead_code)] // retained for future title-bar updates via XStoreName
     title: String,
 }
 
@@ -179,7 +180,7 @@ fn redraw_locked(st: &X11State) {
         .lock()
         .map(|g| g.clone())
         .unwrap_or_else(|e| e.into_inner().clone());
-    let mut fill = |x: f64, y: f64, w: f64, h: f64, rgba: [f64; 4]| {
+    let fill = |x: f64, y: f64, w: f64, h: f64, rgba: [f64; 4]| {
         if w <= 0.0 || h <= 0.0 {
             return;
         }
@@ -321,10 +322,10 @@ pub fn set_render_layers(rects: Vec<crate::loader::FlatRect>) {
     let mut slot = layers_slot().lock().unwrap_or_else(|e| e.into_inner());
     *slot = rects;
     drop(slot);
-    if let Ok(mut guard) = state_slot().lock() {
-        if let Some(st) = guard.as_mut() {
-            redraw_locked(st);
-        }
+    if let Ok(mut guard) = state_slot().lock()
+        && let Some(st) = guard.as_mut()
+    {
+        redraw_locked(st);
     }
 }
 

@@ -3,7 +3,7 @@ trace:
      return_policy: zero
      stub: 0x100000480
      pc: 0x100000408
-     x0: 0xfffffffffffffffc
+     x0: 0x3ffffffffffffffc
      x1: 0x0
      x2: 0x0
      x3: 0x0
@@ -31,7 +31,7 @@ trace:
      return_policy: zero
      stub: 0x100000498
      pc: 0x100000424
-     x0: 0xffffffffffffff80
+     x0: 0x80
      x1: 0x0
      x2: 0x0
      x3: 0x0
@@ -45,7 +45,7 @@ trace:
      return_policy: zero
      stub: 0x1000004a4
      pc: 0x10000042c
-     x0: 0x80ffffffffffffff
+     x0: 0x8000000000000000
      x1: 0x0
      x2: 0x0
      x3: 0x0
