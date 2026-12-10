@@ -11,7 +11,7 @@ trace:
      x5: 0x0
      x6: 0x0
      x7: 0x0
-     sp: 0x100108000
+     sp: 0x111300000
      lr: 0x100000414
   2. stub-import _hello_after (/usr/lib/libSystem.B.dylib)
      return_policy: zero
@@ -25,7 +25,7 @@ trace:
      x5: 0x0
      x6: 0x0
      x7: 0x0
-     sp: 0x100108000
+     sp: 0x111300000
      lr: 0x100000428
   3. svc 0x80
      pc: 0x100000428
@@ -37,7 +37,7 @@ trace:
      x5: 0x0
      x6: 0x0
      x7: 0x0
-     sp: 0x100108000
+     sp: 0x111300000
      lr: 0x100000428
 stop_reason: svc
 calls: 3

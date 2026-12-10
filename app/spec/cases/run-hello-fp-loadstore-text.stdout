@@ -11,7 +11,7 @@ trace:
      x5: 0x0
      x6: 0x0
      x7: 0x0
-     sp: 0x100108000
+     sp: 0x111300000
      lr: 0x100000420
   2. svc 0x80
      pc: 0x100000420
@@ -23,7 +23,7 @@ trace:
      x5: 0x0
      x6: 0x0
      x7: 0x0
-     sp: 0x100108000
+     sp: 0x111300000
      lr: 0x100000420
 stop_reason: svc
 calls: 2

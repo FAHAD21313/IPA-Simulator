@@ -11,7 +11,7 @@ trace:
      x5: 0x0
      x6: 0x0
      x7: 0x0
-     sp: 0x100108000
+     sp: 0x111300000
      lr: 0x10000040c
   2. stub-import _hello_after2 (/usr/lib/libSystem.B.dylib)
      return_policy: zero
@@ -25,7 +25,7 @@ trace:
      x5: 0x0
      x6: 0x0
      x7: 0x0
-     sp: 0x100108000
+     sp: 0x111300000
      lr: 0x100000418
   3. stub-import _hello_after3 (/usr/lib/libSystem.B.dylib)
      return_policy: zero
@@ -39,7 +39,7 @@ trace:
      x5: 0x0
      x6: 0x0
      x7: 0x0
-     sp: 0x100108000
+     sp: 0x111300000
      lr: 0x100000428
   4. stub-import _hello_after4 (/usr/lib/libSystem.B.dylib)
      return_policy: zero
@@ -53,7 +53,7 @@ trace:
      x5: 0x0
      x6: 0x0
      x7: 0x0
-     sp: 0x100108000
+     sp: 0x111300000
      lr: 0x100000430
   5. stub-import _hello_after5 (/usr/lib/libSystem.B.dylib)
      return_policy: zero
@@ -67,7 +67,7 @@ trace:
      x5: 0x0
      x6: 0x0
      x7: 0x0
-     sp: 0x100108000
+     sp: 0x111300000
      lr: 0x100000440
   6. svc 0x80
      pc: 0x100000440
@@ -79,7 +79,7 @@ trace:
      x5: 0x0
      x6: 0x0
      x7: 0x0
-     sp: 0x100108000
+     sp: 0x111300000
      lr: 0x100000440
 stop_reason: svc
 calls: 6

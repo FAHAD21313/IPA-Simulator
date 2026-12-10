@@ -11,7 +11,7 @@ trace:
      x5: 0x0
      x6: 0x0
      x7: 0x0
-     sp: 0x100108000
+     sp: 0x111300000
      lr: 0x100000404
   2. stub-import _CFRunLoopTimerCreate (/System/Library/Frameworks/CoreFoundation.framework/CoreFoundation)
      return_policy: implemented
@@ -25,7 +25,7 @@ trace:
      x5: 0x0
      x6: 0x0
      x7: 0x0
-     sp: 0x100108000
+     sp: 0x111300000
      lr: 0x10000042c
   3. stub-import _CFRunLoopAddTimer (/System/Library/Frameworks/CoreFoundation.framework/CoreFoundation)
      return_policy: implemented
@@ -39,7 +39,7 @@ trace:
      x5: 0x0
      x6: 0x0
      x7: 0x0
-     sp: 0x100108000
+     sp: 0x111300000
      lr: 0x100000440
   4. stub-import _CFRunLoopRunInMode (/System/Library/Frameworks/CoreFoundation.framework/CoreFoundation)
      return_policy: implemented
@@ -53,7 +53,7 @@ trace:
      x5: 0x0
      x6: 0x0
      x7: 0x0
-     sp: 0x100108000
+     sp: 0x111300000
      lr: 0x10000044c
   5. stub-import _hello_after (/usr/lib/libSystem.B.dylib)
      return_policy: zero
@@ -67,7 +67,7 @@ trace:
      x5: 0x0
      x6: 0x0
      x7: 0x0
-     sp: 0x100108000
+     sp: 0x111300000
      lr: 0x100000450
   6. svc 0x80
      pc: 0x100000450
@@ -79,7 +79,7 @@ trace:
      x5: 0x0
      x6: 0x0
      x7: 0x0
-     sp: 0x100108000
+     sp: 0x111300000
      lr: 0x100000450
 stop_reason: svc
 calls: 6

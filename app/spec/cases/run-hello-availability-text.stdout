@@ -4,68 +4,68 @@ trace:
      stub: 0x100000480
      pc: 0x10000042c
      x0: 0x2
-     x1: 0x100107ff0
+     x1: 0x1112ffff0
      x2: 0x0
      x3: 0x0
      x4: 0x0
      x5: 0x0
      x6: 0x0
      x7: 0x0
-     sp: 0x100107ff0
+     sp: 0x1112ffff0
      lr: 0x100000430
   2. stub-import _hello_after (/usr/lib/libSystem.B.dylib)
      return_policy: zero
      stub: 0x10000048c
      pc: 0x100000434
      x0: 0x0
-     x1: 0x100107ff0
+     x1: 0x1112ffff0
      x2: 0x0
      x3: 0x0
      x4: 0x0
      x5: 0x0
      x6: 0x0
      x7: 0x0
-     sp: 0x100107ff0
+     sp: 0x1112ffff0
      lr: 0x100000438
   3. stub-import __availability_version_check (/usr/lib/libSystem.B.dylib)
      return_policy: implemented
      stub: 0x100000480
      pc: 0x100000454
      x0: 0x1
-     x1: 0x100107ff0
+     x1: 0x1112ffff0
      x2: 0x0
      x3: 0x0
      x4: 0x0
      x5: 0x0
      x6: 0x0
      x7: 0x0
-     sp: 0x100107ff0
+     sp: 0x1112ffff0
      lr: 0x100000458
   4. stub-import _hello_after2 (/usr/lib/libSystem.B.dylib)
      return_policy: zero
      stub: 0x100000498
      pc: 0x100000458
      x0: 0x1
-     x1: 0x100107ff0
+     x1: 0x1112ffff0
      x2: 0x0
      x3: 0x0
      x4: 0x0
      x5: 0x0
      x6: 0x0
      x7: 0x0
-     sp: 0x100107ff0
+     sp: 0x1112ffff0
      lr: 0x10000045c
   5. svc 0x80
      pc: 0x10000045c
      x0: 0x0
-     x1: 0x100107ff0
+     x1: 0x1112ffff0
      x2: 0x0
      x3: 0x0
      x4: 0x0
      x5: 0x0
      x6: 0x0
      x7: 0x0
-     sp: 0x100107ff0
+     sp: 0x1112ffff0
      lr: 0x10000045c
 stop_reason: svc
 calls: 5

@@ -11,7 +11,7 @@ trace:
      x5: 0x0
      x6: 0x0
      x7: 0x0
-     sp: 0x100108000
+     sp: 0x111300000
      lr: 0x100000420
   2. stub-import _CGContextSetRGBFillColor (/System/Library/Frameworks/QuartzCore.framework/QuartzCore)
      return_policy: implemented
@@ -25,7 +25,7 @@ trace:
      x5: 0x0
      x6: 0x0
      x7: 0x0
-     sp: 0x100108000
+     sp: 0x111300000
      lr: 0x100000444
   3. stub-import _CGContextFillRect (/System/Library/Frameworks/QuartzCore.framework/QuartzCore)
      return_policy: implemented
@@ -39,7 +39,7 @@ trace:
      x5: 0x0
      x6: 0x0
      x7: 0x0
-     sp: 0x100108000
+     sp: 0x111300000
      lr: 0x100000464
   4. stub-import _CFStringCreateWithCString (/System/Library/Frameworks/CoreFoundation.framework/CoreFoundation)
      return_policy: implemented
@@ -53,7 +53,7 @@ trace:
      x5: 0x0
      x6: 0x0
      x7: 0x0
-     sp: 0x100108000
+     sp: 0x111300000
      lr: 0x100000478
   5. stub-import _CFAttributedStringCreate (/System/Library/Frameworks/CoreFoundation.framework/CoreFoundation)
      return_policy: implemented
@@ -67,7 +67,7 @@ trace:
      x5: 0x0
      x6: 0x0
      x7: 0x0
-     sp: 0x100108000
+     sp: 0x111300000
      lr: 0x10000048c
   6. stub-import _CTLineCreateWithAttributedString (/System/Library/Frameworks/CoreText.framework/CoreText)
      return_policy: implemented
@@ -81,7 +81,7 @@ trace:
      x5: 0x0
      x6: 0x0
      x7: 0x0
-     sp: 0x100108000
+     sp: 0x111300000
      lr: 0x100000498
   7. stub-import _CTLineDraw (/System/Library/Frameworks/CoreText.framework/CoreText)
      return_policy: implemented
@@ -95,7 +95,7 @@ trace:
      x5: 0x0
      x6: 0x0
      x7: 0x0
-     sp: 0x100108000
+     sp: 0x111300000
      lr: 0x1000004a8
   8. stub-import _CGBitmapContextCreateImage (/System/Library/Frameworks/QuartzCore.framework/QuartzCore)
      return_policy: implemented
@@ -109,7 +109,7 @@ trace:
      x5: 0x0
      x6: 0x0
      x7: 0x0
-     sp: 0x100108000
+     sp: 0x111300000
      lr: 0x1000004b0
   9. stub-import _objc_msgSend (/usr/lib/libobjc.A.dylib)
      return_policy: implemented
@@ -123,7 +123,7 @@ trace:
      x5: 0x0
      x6: 0x0
      x7: 0x0
-     sp: 0x100108000
+     sp: 0x111300000
      lr: 0x1000004c4
   10. stub-import _objc_msgSend (/usr/lib/libobjc.A.dylib)
      return_policy: implemented
@@ -137,7 +137,7 @@ trace:
      x5: 0x0
      x6: 0x0
      x7: 0x0
-     sp: 0x100108000
+     sp: 0x111300000
      lr: 0x1000004dc
   11. stub-import _objc_msgSend (/usr/lib/libobjc.A.dylib)
      return_policy: implemented
@@ -151,7 +151,7 @@ trace:
      x5: 0x0
      x6: 0x0
      x7: 0x0
-     sp: 0x100108000
+     sp: 0x111300000
      lr: 0x100000504
   12. stub-import _CATransactionCommit (/System/Library/Frameworks/QuartzCore.framework/QuartzCore)
      return_policy: implemented
@@ -165,7 +165,7 @@ trace:
      x5: 0x0
      x6: 0x0
      x7: 0x0
-     sp: 0x100108000
+     sp: 0x111300000
      lr: 0x100000508
   13. stub-import _hello_after (/usr/lib/libSystem.B.dylib)
      return_policy: zero
@@ -179,7 +179,7 @@ trace:
      x5: 0x0
      x6: 0x0
      x7: 0x0
-     sp: 0x100108000
+     sp: 0x111300000
      lr: 0x10000050c
   14. svc 0x80
      pc: 0x10000050c
@@ -191,7 +191,7 @@ trace:
      x5: 0x0
      x6: 0x0
      x7: 0x0
-     sp: 0x100108000
+     sp: 0x111300000
      lr: 0x10000050c
 stop_reason: svc
 calls: 14

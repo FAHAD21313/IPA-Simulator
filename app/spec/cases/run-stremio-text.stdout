@@ -13,5 +13,5 @@ first_external_call:
   x5: 0x0
   x6: 0x0
   x7: 0x0
-  sp: 0x101213fe0
+  sp: 0x11bcfffe0
   lr: 0x1024b976c

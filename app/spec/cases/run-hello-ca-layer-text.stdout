@@ -11,7 +11,7 @@ trace:
      x5: 0x0
      x6: 0x0
      x7: 0x0
-     sp: 0x100108000
+     sp: 0x111300000
      lr: 0x10000041c
   2. stub-import _objc_msgSend (/usr/lib/libobjc.A.dylib)
      return_policy: implemented
@@ -25,7 +25,7 @@ trace:
      x5: 0x0
      x6: 0x0
      x7: 0x0
-     sp: 0x100108000
+     sp: 0x111300000
      lr: 0x100000430
   3. stub-import _objc_msgSend (/usr/lib/libobjc.A.dylib)
      return_policy: implemented
@@ -39,7 +39,7 @@ trace:
      x5: 0x0
      x6: 0x0
      x7: 0x0
-     sp: 0x100108000
+     sp: 0x111300000
      lr: 0x100000464
   4. stub-import _objc_msgSend (/usr/lib/libobjc.A.dylib)
      return_policy: implemented
@@ -53,7 +53,7 @@ trace:
      x5: 0x0
      x6: 0x0
      x7: 0x0
-     sp: 0x100108000
+     sp: 0x111300000
      lr: 0x100000478
   5. stub-import _CATransactionCommit (/System/Library/Frameworks/QuartzCore.framework/QuartzCore)
      return_policy: implemented
@@ -67,7 +67,7 @@ trace:
      x5: 0x0
      x6: 0x0
      x7: 0x0
-     sp: 0x100108000
+     sp: 0x111300000
      lr: 0x10000047c
   6. stub-import _hello_after (/usr/lib/libSystem.B.dylib)
      return_policy: zero
@@ -81,7 +81,7 @@ trace:
      x5: 0x0
      x6: 0x0
      x7: 0x0
-     sp: 0x100108000
+     sp: 0x111300000
      lr: 0x100000480
   7. svc 0x80
      pc: 0x100000480
@@ -93,7 +93,7 @@ trace:
      x5: 0x0
      x6: 0x0
      x7: 0x0
-     sp: 0x100108000
+     sp: 0x111300000
      lr: 0x100000480
 stop_reason: svc
 calls: 7
