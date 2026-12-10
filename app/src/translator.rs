@@ -20,6 +20,7 @@
 //! NZCV in `state.nzcv` uses bits N=8, Z=4, C=2, V=1.
 
 pub mod bench;
+pub mod engine;
 
 mod state;
 
@@ -244,6 +245,11 @@ pub(super) enum BlockEnd {
 pub(super) struct LoweredBlock {
     pub bytes: Vec<u8>,
     pub slot_sites: Vec<SlotSite>,
+    /// Offset of the first guest instruction (after the prologue).
+    /// Chained edges enter here: jumping to offset 0 would re-run the
+    /// prologue (re-pushing pinned registers and re-reading ABI argument
+    /// registers the predecessor block was free to clobber).
+    pub entry_disp: usize,
 }
 
 /// Shared lowering core for the legacy block API and the dynamic engine.
@@ -268,10 +274,10 @@ pub(super) fn lower_block_inner(
     // Branch-target indices: register cache is invalid at merge points.
     let mut target_idxs: HashSet<usize> = HashSet::new();
     for (pc, _, d) in instrs {
-        if let Some(t) = branch_target_of(*pc, *d) {
-            if let Some(&ti) = pc_to_label.get(&t) {
-                target_idxs.insert(ti as usize);
-            }
+        if let Some(t) = branch_target_of(*pc, *d)
+            && let Some(&ti) = pc_to_label.get(&t)
+        {
+            target_idxs.insert(ti as usize);
         }
     }
     let mut ctx = LowerCtx {
@@ -303,6 +309,7 @@ pub(super) fn lower_block_inner(
         buf.mov_reg(MEM_BASE, Operand::Reg(Reg::Rsi), OpSize::Q);
         buf.mov_reg(MEM_VA, Operand::Reg(Reg::Rdx), OpSize::Q);
     }
+    let entry_disp = buf.len();
     for (idx, (pc, word, d)) in instrs.iter().enumerate() {
         buf.mark_label(idx as u32);
         if target_idxs.contains(&idx) {
@@ -328,6 +335,7 @@ pub(super) fn lower_block_inner(
     Ok(LoweredBlock {
         bytes: buf.as_bytes().to_vec(),
         slot_sites: ctx.slot_sites,
+        entry_disp,
     })
 }
 
@@ -392,30 +400,26 @@ fn translate_instr(
     //   host flags and the pending state untouched.
     enum FlagClass {
         Consumer,
-        Producer { invert: bool },
+        Producer,
         Clobberer,
         Neutral,
     }
     let class = match &d {
         Decoded::BranchCond { .. } | Decoded::Csel { .. } => FlagClass::Consumer,
         Decoded::AddSubImm {
-            set_flags: true,
-            sub,
-            ..
-        } => FlagClass::Producer { invert: *sub },
-        Decoded::LogicalImm { opc: 3, .. } => FlagClass::Producer { invert: false },
+            set_flags: true, ..
+        } => FlagClass::Producer,
+        Decoded::LogicalImm { opc: 3, .. } => FlagClass::Producer,
         Decoded::ShiftedReg {
-            kind:
-                ShiftKind::AddSub {
-                    set_flags: true,
-                    sub,
-                },
+            kind: ShiftKind::AddSub {
+                set_flags: true, ..
+            },
             ..
-        } => FlagClass::Producer { invert: *sub },
+        } => FlagClass::Producer,
         Decoded::ShiftedReg {
             kind: ShiftKind::Logical { opc: 3 },
             ..
-        } => FlagClass::Producer { invert: false },
+        } => FlagClass::Producer,
         Decoded::MovWide {
             kind: MovKind::Movz,
             ..
@@ -428,7 +432,7 @@ fn translate_instr(
     };
     match class {
         FlagClass::Consumer | FlagClass::Clobberer => ctx.flush_flags(buf),
-        FlagClass::Producer { .. } => {
+        FlagClass::Producer => {
             ctx.flags_pending = None;
         }
         FlagClass::Neutral => {}

@@ -603,6 +603,38 @@ pub(crate) mod synth {
             | ((rn & 0x1F) << 5)
             | (rd & 0x1F)
     }
+    pub fn branch(link: bool, imm_words: i32) -> u32 {
+        (u32::from(link) << 31) | (0b00101 << 26) | ((imm_words as u32) & 0x3FF_FFFF)
+    }
+    pub fn adrp(rd: u32, imm21: u32) -> u32 {
+        (1 << 31)
+            | (((imm21 >> 2) & 0x7FFFF) << 5)
+            | ((imm21 & 3) << 29)
+            | (0b10000 << 24)
+            | (rd & 0x1F)
+    }
+    /// `mov rd, rm` = ORR rd, XZR, rm (shifted register, LSL 0).
+    pub fn mov_reg(rd: u32, rm: u32) -> u32 {
+        (1 << 31) | (0b01 << 29) | (0b01010 << 24) | ((rm & 0x1F) << 16) | (31 << 5) | (rd & 0x1F)
+    }
+    pub fn logical_imm_raw(
+        sf: bool,
+        opc: u32,
+        n: bool,
+        immr: u32,
+        imms: u32,
+        rn: u32,
+        rd: u32,
+    ) -> u32 {
+        (u32::from(sf) << 31)
+            | ((opc & 3) << 29)
+            | (0b100100 << 23)
+            | (u32::from(n) << 22)
+            | ((immr & 0x3F) << 16)
+            | ((imms & 0x3F) << 10)
+            | ((rn & 0x1F) << 5)
+            | (rd & 0x1F)
+    }
     pub fn ret() -> u32 {
         0xD65F_03C0
     }

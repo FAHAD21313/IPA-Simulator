@@ -65,9 +65,18 @@ mod platform {
         }
     }
 
-    pub fn publish_rx(ptr: NonNull<u8>, len: usize) -> bool {
+    pub fn set_protect(ptr: NonNull<u8>, len: usize, rx: bool) -> bool {
+        let prot = if rx {
+            PROT_READ | PROT_EXEC
+        } else {
+            PROT_READ | PROT_WRITE
+        };
         // SAFETY: ptr/len describe the region allocated above.
-        unsafe { mprotect(ptr.as_ptr() as *mut c_void, len, PROT_READ | PROT_EXEC) == 0 }
+        unsafe { mprotect(ptr.as_ptr() as *mut c_void, len, prot) == 0 }
+    }
+
+    pub fn publish_rx(ptr: NonNull<u8>, len: usize) -> bool {
+        set_protect(ptr, len, true)
     }
 
     pub fn free(ptr: NonNull<u8>, len: usize) {
@@ -124,24 +133,27 @@ mod platform {
         NonNull::new(p as *mut u8)
     }
 
-    pub fn publish_rx(ptr: NonNull<u8>, len: usize) -> bool {
+    pub fn set_protect(ptr: NonNull<u8>, len: usize, rx: bool) -> bool {
         let mut old: u32 = 0;
-        // SAFETY: ptr/len describe the region allocated above.
-        let ok = unsafe {
-            VirtualProtect(
-                ptr.as_ptr() as *mut c_void,
-                len,
-                PAGE_EXECUTE_READ,
-                &mut old,
-            ) != 0
+        let new_protect = if rx {
+            PAGE_EXECUTE_READ
+        } else {
+            PAGE_READWRITE
         };
-        if ok {
+        // SAFETY: ptr/len describe the region allocated above.
+        let ok =
+            unsafe { VirtualProtect(ptr.as_ptr() as *mut c_void, len, new_protect, &mut old) != 0 };
+        if ok && rx {
             // SAFETY: own-process cache flush for the published region.
             unsafe {
                 FlushInstructionCache(GetCurrentProcess(), ptr.as_ptr() as *const c_void, len);
             }
         }
         ok
+    }
+
+    pub fn publish_rx(ptr: NonNull<u8>, len: usize) -> bool {
+        set_protect(ptr, len, true)
     }
 
     pub fn free(ptr: NonNull<u8>, len: usize) {
@@ -162,6 +174,9 @@ mod platform {
         None
     }
     pub fn publish_rx(_ptr: NonNull<u8>, _len: usize) -> bool {
+        false
+    }
+    pub fn set_protect(_ptr: NonNull<u8>, _len: usize, _rx: bool) -> bool {
         false
     }
     pub fn free(_ptr: NonNull<u8>, _len: usize) {}
@@ -208,5 +223,141 @@ impl ExecMem {
 impl Drop for ExecMem {
     fn drop(&mut self) {
         platform::free(self.ptr, self.len);
+    }
+}
+
+/// A bump-allocated executable arena for translated blocks.
+///
+/// One reserved region holds every compiled block, so relative branches
+/// between blocks are always in range. Publication is epoch-based and
+/// strict W^X: the arena is RW while the engine appends/patches code and
+/// RX while any block executes; the two states never overlap in time
+/// (single-threaded dispatcher invariant, documented in `engine.rs`).
+/// Linkage slots live in separate RW memory (engine-owned), so relinking
+/// a chained edge never requires making code writable.
+pub struct CodeArena {
+    ptr: NonNull<u8>,
+    /// Code capacity (page-rounded), the RX/RW-flipped prefix.
+    cap: usize,
+    /// Total reservation length including the trailing linkage area.
+    total: usize,
+    cursor: usize,
+    rx: bool,
+}
+
+/// Linkage slots live in the arena reservation's tail, permanently RW, so
+/// `jmp [rip+disp32]` sites always reach them and relinking never needs
+/// writable code.
+const LINKAGE_BYTES: usize = 64 * 1024;
+
+impl CodeArena {
+    /// Allocate a reservation of `cap` code bytes plus a 64 KiB linkage
+    /// tail, code area initially RW.
+    pub fn new(cap: usize) -> Result<Self, String> {
+        let code_cap = page_round(cap);
+        let total = code_cap + LINKAGE_BYTES;
+        let ptr = platform::alloc_rw(total)
+            .ok_or_else(|| format!("arena allocation of {total} bytes failed"))?;
+        Ok(CodeArena {
+            ptr,
+            cap: code_cap,
+            total,
+            cursor: 0,
+            rx: false,
+        })
+    }
+
+    /// Maximum number of 8-byte linkage slots in the reservation tail.
+    pub fn linkage_slots(&self) -> usize {
+        LINKAGE_BYTES / 8
+    }
+
+    /// Host address of linkage slot `idx`.
+    pub fn slot_addr(&self, idx: usize) -> u64 {
+        debug_assert!(idx < self.linkage_slots());
+        self.base_addr() + self.cap as u64 + (idx as u64) * 8
+    }
+
+    /// Write a linkage slot (tail is always RW).
+    pub fn write_slot(&self, idx: usize, value: u64) {
+        debug_assert!(idx < self.linkage_slots());
+        // SAFETY: slot is inside the always-RW linkage tail.
+        unsafe {
+            let p = (self.ptr.as_ptr().add(self.cap + idx * 8)) as *mut u64;
+            p.write_unaligned(value);
+        }
+    }
+
+    pub fn base_addr(&self) -> u64 {
+        self.ptr.as_ptr() as u64
+    }
+
+    pub fn cap(&self) -> usize {
+        self.cap
+    }
+
+    pub fn cursor(&self) -> usize {
+        self.cursor
+    }
+
+    pub fn is_rx(&self) -> bool {
+        self.rx
+    }
+
+    /// Flip the whole arena between RW (compile/patch) and RX (execute).
+    pub fn set_rx(&mut self, rx: bool) -> Result<(), String> {
+        if self.rx == rx {
+            return Ok(());
+        }
+        if !platform::set_protect(self.ptr, self.cap, rx) {
+            // (protection range is the code prefix only; tail stays RW)
+            return Err(format!(
+                "arena protect flip to {} failed",
+                if rx { "RX" } else { "RW" }
+            ));
+        }
+        self.rx = rx;
+        Ok(())
+    }
+
+    /// Align the append cursor to 16 bytes (no-op if already aligned).
+    pub fn align16(&mut self) {
+        self.cursor = self.cursor.div_ceil(16) * 16;
+    }
+
+    /// Append `bytes` at the cursor (arena must be RW). Returns its offset.
+    pub fn append(&mut self, bytes: &[u8]) -> Result<usize, String> {
+        if self.rx {
+            return Err("arena append while RX".into());
+        }
+        if self.cursor + bytes.len() > self.cap {
+            return Err(format!(
+                "code arena full ({} used of {} bytes)",
+                self.cursor, self.cap
+            ));
+        }
+        let off = self.cursor;
+        // SAFETY: arena is RW and the append fits by the check above.
+        unsafe {
+            std::ptr::copy_nonoverlapping(bytes.as_ptr(), self.ptr.as_ptr().add(off), bytes.len());
+        }
+        self.cursor += bytes.len();
+        Ok(off)
+    }
+
+    pub fn ptr_at(&self, off: usize) -> *const u8 {
+        // SAFETY: offsets handed out by append are within the region.
+        unsafe { self.ptr.as_ptr().add(off) }
+    }
+
+    pub fn bytes_at(&self, off: usize, len: usize) -> &[u8] {
+        // SAFETY: caller passes a previously appended range.
+        unsafe { std::slice::from_raw_parts(self.ptr_at(off), len) }
+    }
+}
+
+impl Drop for CodeArena {
+    fn drop(&mut self) {
+        platform::free(self.ptr, self.total);
     }
 }

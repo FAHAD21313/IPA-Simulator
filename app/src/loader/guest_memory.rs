@@ -49,6 +49,15 @@ impl GuestMemory {
         Ok(off)
     }
 
+    /// Host base pointer, guest VA of byte 0, and total span length.
+    /// The pointer is stable as long as the backing Vec is not resized;
+    /// after `load_images` the span never grows (heap/island/framework
+    /// regions are pre-allocated inside it), which the native engine
+    /// relies on. Callers must not hold the pointer across any resize.
+    pub fn host_base(&self) -> (*const u8, u64, usize) {
+        (self.data.as_ptr(), self.base, self.data.len())
+    }
+
     pub fn read_u32(&self, va: u64) -> Result<u32, MemoryFault> {
         let off = self.offset(va)?;
         let b = self

@@ -1,0 +1,332 @@
+use super::*;
+use crate::arm64::synth;
+use crate::loader;
+use crate::macho::MachO;
+use crate::translator::GuestState;
+use crate::translator::bench::synth_macho;
+
+fn image_from_words(words: &[u32]) -> (LoadedImage, u64) {
+    let macho = MachO::parse(synth_macho(words), "synth").expect("synth macho");
+    let entry = macho.entry_point();
+    let image = loader::load_images(&macho, "synth", &[]).expect("load synth");
+    (image, entry)
+}
+
+/// Multi-block loop: body spans a 64-instruction block boundary, so the
+/// loop necessarily crosses block edges (fallthrough + conditional back).
+fn multiblock_words() -> Vec<u32> {
+    let mut w = vec![
+        synth::movz(true, 0, 0, 0),
+        synth::movz(true, 50, 0, 1),
+        synth::add_shifted(true, false, false, 1, 0, 0), // L1 (index 2)
+    ];
+    w.extend(std::iter::repeat_n(0xD503_201F, 70)); // nop sled
+    w.push(synth::add_sub_imm(true, true, false, 1, false, 1, 1)); // sub x1
+    w.push(synth::cbnz(true, -72, 1)); // back to L1 (index 2)
+    w.push(synth::ret());
+    w
+}
+
+#[test]
+fn engine_multiblock_loop_chains_without_dispatcher() {
+    let (image, entry) = image_from_words(&multiblock_words());
+    let mut engine = DynEngine::new(image).expect("engine");
+    let mut st = GuestState::default();
+    let outcome = engine.run(entry, &mut st);
+    assert!(matches!(outcome, EngineOutcome::MainReturned), "{outcome}");
+    assert_eq!(st.x[0], 1275);
+    assert_eq!(engine.stats.fallback_count, 0);
+    assert!(engine.stats.blocks_compiled >= 3, "{:?}", engine.stats);
+    // 50 loop iterations must not re-enter the dispatcher per iteration:
+    // chained edges (fallthrough + conditional back-edge) carry the loop.
+    assert!(
+        engine.stats.dispatcher_entries < 50,
+        "dispatcher entries too high (chaining ineffective?): {:?}",
+        engine.stats
+    );
+}
+
+#[test]
+fn engine_unchained_uses_dispatcher_per_edge() {
+    let run = |chaining: bool| {
+        let (image, entry) = image_from_words(&multiblock_words());
+        let mut engine = DynEngine::new(image).expect("engine");
+        engine.config.chaining = chaining;
+        let mut st = GuestState::default();
+        let outcome = engine.run(entry, &mut st);
+        assert!(matches!(outcome, EngineOutcome::MainReturned), "{outcome}");
+        assert_eq!(st.x[0], 1275);
+        engine.stats.dispatcher_entries
+    };
+    let chained = run(true);
+    let unchained = run(false);
+    assert!(
+        unchained > chained * 5,
+        "chaining should cut dispatcher entries substantially: chained={chained} unchained={unchained}"
+    );
+}
+
+#[test]
+fn engine_sequential_memory_sum() {
+    let mut w = vec![
+        synth::movz(true, 0, 0, 0),
+        synth::movz(true, 64, 0, 1),
+        synth::adrp(2, 0),
+        synth::add_sub_imm(true, false, false, 0x800, false, 2, 2),
+    ];
+    let loop_idx = w.len();
+    w.push(synth::ldst_unsigned(3, 1, 0, 2, 3));
+    w.push(synth::add_shifted(true, false, false, 3, 0, 0));
+    w.push(synth::ldst_unsigned(3, 0, 0, 2, 0));
+    w.push(synth::add_sub_imm(true, false, false, 8, false, 2, 2));
+    w.push(synth::add_sub_imm(true, true, false, 1, false, 1, 1));
+    let cbnz_idx = w.len();
+    w.push(synth::cbnz(true, loop_idx as i32 - cbnz_idx as i32, 1));
+    w.push(synth::ret());
+    let (mut image, entry) = image_from_words(&w);
+    let mut buf = vec![0u8; 64 * 8];
+    for i in 0..64u64 {
+        buf[(i as usize) * 8..][..8].copy_from_slice(&(i + 1).to_le_bytes());
+    }
+    image
+        .memory
+        .write_bytes(0x1_0000_0000 + 0x800, &buf)
+        .expect("prefill");
+    let mut engine = DynEngine::new(image).expect("engine");
+    let mut st = GuestState::default();
+    let outcome = engine.run(entry, &mut st);
+    assert!(matches!(outcome, EngineOutcome::MainReturned), "{outcome}");
+    assert_eq!(st.x[0], (1..=64u64).sum::<u64>());
+}
+
+#[test]
+fn engine_memory_fault_is_precise() {
+    // ldr x0,[x1] with x1 far outside the guest span.
+    let words = [
+        synth::movz(true, 0, 0, 1),
+        synth::ldst_unsigned(3, 1, 0, 1, 0),
+        synth::ret(),
+    ];
+    let (image, entry) = image_from_words(&words);
+    let mut engine = DynEngine::new(image).expect("engine");
+    let bad = engine.ctx().mem_va() + engine.ctx().mem_len as u64 + 0x1000;
+    let mut st = GuestState::default();
+    st.x[1] = bad;
+    let outcome = engine.run(entry, &mut st);
+    match outcome {
+        EngineOutcome::MemoryFault { pc } => assert_eq!(pc, entry + 4),
+        other => panic!("expected MemoryFault at ldr pc, got {other}"),
+    }
+}
+
+#[test]
+fn engine_indirect_branch_to_zero_is_loud_unsupported() {
+    let words = [synth::movz(true, 0, 0, 0), 0xD61F_0000, synth::ret()]; // br x0
+    let (image, entry) = image_from_words(&words);
+    let mut engine = DynEngine::new(image).expect("engine");
+    let mut st = GuestState::default();
+    let outcome = engine.run(entry, &mut st);
+    assert!(
+        matches!(outcome, EngineOutcome::Unsupported { .. }),
+        "{outcome}"
+    );
+    assert_eq!(engine.stats.fallback_count, 0);
+}
+
+// ---- Gate E fixture: a real (synthetic) IPA through the full pipeline ----
+
+const FIXTURE_BASE: u64 = 0x1_0000_0000;
+
+fn uleb(mut v: u64) -> Vec<u8> {
+    let mut out = Vec::new();
+    loop {
+        let mut b = (v & 0x7F) as u8;
+        v >>= 7;
+        if v != 0 {
+            b |= 0x80;
+        }
+        out.push(b);
+        if v == 0 {
+            break;
+        }
+    }
+    out
+}
+
+fn fixture_macho() -> Vec<u8> {
+    // Layout (file offsets = VA offsets from FIXTURE_BASE):
+    //   0x000 header+cmds, 0x100 code, 0x400 stubs, 0x800 GOT, 0x900 binds
+    let mut b = vec![0u8; 0x1000];
+    fn put32(b: &mut [u8], off: usize, v: u32) {
+        b[off..off + 4].copy_from_slice(&v.to_le_bytes());
+    }
+    fn put64(b: &mut [u8], off: usize, v: u64) {
+        b[off..off + 8].copy_from_slice(&v.to_le_bytes());
+    }
+    put32(&mut b, 0, 0xFEED_FACF);
+    put32(&mut b, 4, 0x0100_000C);
+    put32(&mut b, 12, 2);
+    put32(&mut b, 16, 3); // ncmds
+    put32(&mut b, 20, 152 + 24 + 48);
+    // LC_SEGMENT_64 __TEXT at 32
+    put32(&mut b, 32, 0x19);
+    put32(&mut b, 36, 152); // cmdsize incl. one section
+    b[40..46].copy_from_slice(b"__TEXT");
+    put64(&mut b, 32 + 24, FIXTURE_BASE);
+    put64(&mut b, 32 + 32, 0x4000);
+    put64(&mut b, 32 + 48, 0x1000); // filesize (whole fixture file)
+    put32(&mut b, 32 + 56, 7);
+    put32(&mut b, 32 + 60, 7);
+    // One section (__stubs) inside the segment command at 32+72.
+    put32(&mut b, 32 + 64, 1); // nsects
+    let sect = 32 + 72;
+    b[sect..sect + 7].copy_from_slice(b"__stubs");
+    b[sect + 16..sect + 22].copy_from_slice(b"__TEXT");
+    put64(&mut b, sect + 32, FIXTURE_BASE + 0x400); // addr
+    put64(&mut b, sect + 40, 24); // size (2 stubs x 12)
+    put32(&mut b, sect + 48, 0x400); // file offset
+    put32(&mut b, sect + 72, 12); // reserved2 = stub size
+    // LC_MAIN at 184
+    put32(&mut b, 184, 0x8000_0028);
+    put32(&mut b, 188, 24);
+    put64(&mut b, 184 + 8, 0x100);
+    // Guest code words (indices relative to entry at 0x100).
+    let stub_malloc = FIXTURE_BASE + 0x400;
+    let stub_exit = FIXTURE_BASE + 0x40C;
+    let pc_of = |idx: usize| FIXTURE_BASE + 0x100 + (idx as u64) * 4;
+    let bl_to = |idx: usize, target: u64| -> u32 {
+        let imm = ((target as i64 - pc_of(idx) as i64) / 4) as i32;
+        synth::branch(true, imm)
+    };
+    let mut words: Vec<u32> = vec![synth::movz(true, 32, 0, 0)]; // mov x0,#32
+    words.push(bl_to(1, stub_malloc)); // bl malloc
+    words.push(synth::mov_reg(1, 0)); // mov x1,x0
+    words.push(synth::movz(true, 0xBEEF, 0, 2)); // movz x2,#0xbeef
+    words.push(synth::ldst_unsigned(3, 0, 0, 1, 2)); // str x2,[x1]
+    words.push(synth::ldst_unsigned(3, 1, 0, 1, 3)); // ldr x3,[x1]
+    words.push(synth::add_shifted(true, true, true, 2, 3, 31)); // cmp x3,x2
+    let bne_idx = words.len();
+    words.push(0); // b.ne fail (patched below)
+    words.push(synth::movz(true, 3, 0, 4)); // mov x4,#3
+    let loop_idx = words.len();
+    words.push(synth::add_sub_imm(true, true, false, 1, false, 4, 4));
+    words.extend(std::iter::repeat_n(0xD503_201F, 70)); // nop sled
+    let cbnz_idx = words.len();
+    words.push(synth::cbnz(true, loop_idx as i32 - cbnz_idx as i32, 4));
+    words.push(synth::movz(true, 7, 0, 0)); // success exit code 7
+    words.push(bl_to(words.len(), stub_exit));
+    let fail_idx = words.len();
+    words.push(synth::movz(true, 9, 0, 0)); // failure exit code 9
+    words.push(bl_to(words.len(), stub_exit));
+    words.push(synth::ret());
+    words[bne_idx] = synth::b_cond(1, fail_idx as i32 - bne_idx as i32);
+    for (i, w) in words.iter().enumerate() {
+        put32(&mut b, 0x100 + i * 4, *w);
+    }
+    // Stubs at 0x400 / 0x40C: adrp x16,page; ldr x16,[x16,#got]; br x16
+    let stub = |got_off: usize, imm12: u32| -> [u32; 3] {
+        // got VA is on the same page as the stub (imm21 = 0).
+        let _ = got_off;
+        [
+            synth::adrp(16, 0),
+            synth::ldst_unsigned(3, 1, imm12, 16, 16),
+            0xD61F_0200, // br x16
+        ]
+    };
+    for (i, w) in stub(0x800, 0x800 / 8).iter().enumerate() {
+        put32(&mut b, 0x400 + i * 4, *w);
+    }
+    for (i, w) in stub(0x808, 0x808 / 8).iter().enumerate() {
+        put32(&mut b, 0x40C + i * 4, *w);
+    }
+    // Legacy bind stream at 0x900.
+    let mut binds: Vec<u8> = Vec::new();
+    for (sym, off) in [
+        (b"_malloc".as_slice(), 0x800u64),
+        (b"_exit".as_slice(), 0x808u64),
+    ] {
+        binds.push(0x40); // SET_SYMBOL_TRAILING_FLAGS_IMM(0)
+        binds.extend_from_slice(sym);
+        binds.push(0);
+        binds.push(0x51); // SET_TYPE_IMM(pointer)
+        binds.push(0x70); // SET_SEGMENT_AND_OFFSET_ULEB(seg 0)
+        binds.extend(uleb(off));
+        binds.push(0x90); // DO_BIND
+    }
+    binds.push(0x00); // DONE
+    let bind_len = binds.len() as u32;
+    b[0x900..0x900 + binds.len()].copy_from_slice(&binds);
+    // LC_DYLD_INFO_ONLY at 208.
+    put32(&mut b, 208, 0x8000_0022);
+    put32(&mut b, 212, 48);
+    put32(&mut b, 208 + 16, 0x900);
+    put32(&mut b, 208 + 20, bind_len);
+    b
+}
+
+fn fixture_ipa_bytes() -> Vec<u8> {
+    use std::io::Write;
+    let plist = r#"<?xml version="1.0" encoding="UTF-8"?>
+<plist version="1.0"><dict>
+<key>CFBundleExecutable</key><string>FixtureApp</string>
+<key>CFBundleIdentifier</key><string>com.example.fixture</string>
+<key>CFBundleShortVersionString</key><string>1.0</string>
+<key>CFBundleVersion</key><string>1</string>
+<key>MinimumOSVersion</key><string>15.0</string>
+</dict></plist>"#;
+    let cursor = std::io::Cursor::new(Vec::new());
+    let mut zip = zip::ZipWriter::new(cursor);
+    let opts = zip::write::SimpleFileOptions::default()
+        .compression_method(zip::CompressionMethod::Deflated);
+    zip.start_file("Payload/FixtureApp.app/Info.plist", opts)
+        .expect("zip plist");
+    zip.write_all(plist.as_bytes()).expect("zip plist data");
+    zip.start_file("Payload/FixtureApp.app/FixtureApp", opts)
+        .expect("zip exe");
+    zip.write_all(&fixture_macho()).expect("zip exe data");
+    zip.finish().expect("zip finish").into_inner()
+}
+
+#[test]
+fn fixture_ipa_end_to_end_native() {
+    let path = std::env::temp_dir().join(format!("ipa-fixture-{}.ipa", std::process::id()));
+    std::fs::write(&path, fixture_ipa_bytes()).expect("write fixture ipa");
+    let pkg = crate::package::load_package(path.to_str().unwrap()).expect("load package");
+    let macho = MachO::parse(pkg.executable_bytes.clone(), &pkg.executable).expect("parse");
+    let entry = macho.entry_point();
+    let image = loader::load_images(&macho, &pkg.executable, &[]).expect("load images");
+    let mut engine = DynEngine::new(image).expect("engine");
+    let mut st = GuestState::default();
+    let outcome = engine.run(entry, &mut st);
+    let s1 = engine.stats.clone();
+    match outcome {
+        EngineOutcome::GuestExit(code) => assert_eq!(code, 7),
+        other => panic!(
+            "expected GuestExit(7), got {other}; stats={:?} pc={:#x} x0={} x1={:#x} x30={:#x}",
+            engine.stats, st.pc, st.x[0], st.x[1], st.x[30]
+        ),
+    }
+    assert_eq!(s1.fallback_count, 0, "engine must not fall back: {s1:?}");
+    assert_eq!(s1.callouts, 2, "malloc + exit callouts: {s1:?}");
+    assert!(s1.blocks_compiled >= 3, "{s1:?}");
+    assert!(
+        s1.dispatcher_entries < 40,
+        "chained loop should keep dispatcher entries low: {s1:?}"
+    );
+    // Warm rerun on the same engine: no new compilations, cache hits.
+    let mut st2 = GuestState::default();
+    let outcome2 = engine.run(entry, &mut st2);
+    assert!(
+        matches!(outcome2, EngineOutcome::GuestExit(7)),
+        "{outcome2}"
+    );
+    assert_eq!(
+        engine.stats.blocks_compiled, s1.blocks_compiled,
+        "warm run must not recompile"
+    );
+    assert!(
+        engine.stats.cache_hits > s1.cache_hits,
+        "warm run must hit the translation cache"
+    );
+    let _ = std::fs::remove_file(&path);
+}

@@ -4,7 +4,7 @@ use crate::error::{AppError, AppResult};
 use crate::macho::{LinkeditRange, MachO};
 
 pub mod guest_memory;
-pub use guest_memory::{BindInfo, GuestMemory, HEAP_CAPACITY, ISLAND_CAPACITY, MemoryFault};
+pub use guest_memory::{BindInfo, GuestMemory, HEAP_CAPACITY, ISLAND_CAPACITY};
 
 /// Bind symbols that denote data (classes, metaclasses, protocols, ivar
 /// offsets, the empty cache) rather than callable functions.
@@ -391,6 +391,9 @@ pub struct LoadedImage {
     pub memory: GuestMemory,
     binds: BTreeMap<u64, BindInfo>,
     stub_ranges: Vec<(u64, u64, u64)>,
+    /// Executable VA ranges (segments with execute protection), recorded at
+    /// load for translation-time code-source validation.
+    pub exec_ranges: Vec<(u64, u64)>,
     pub initializers: Vec<u64>,
     heap_next: u64,
     external_classes: BTreeMap<String, u64>,
@@ -728,6 +731,7 @@ pub fn load_images(
         },
         binds: BTreeMap::new(),
         stub_ranges: macho.stub_range().into_iter().collect(),
+        exec_ranges: Vec::new(),
         initializers: Vec::new(),
         heap_next: align_up(stack_top, 16),
         external_classes: BTreeMap::new(),
@@ -780,6 +784,11 @@ pub fn load_images(
             image
                 .memory
                 .protect_range(seg.vmaddr, seg.vmaddr + seg.vmsize);
+        }
+        if seg.vmsize > 0 && seg.initprot & 4 != 0 {
+            image
+                .exec_ranges
+                .push((seg.vmaddr, seg.vmaddr + seg.vmsize));
         }
     }
     if let Some(range) = macho.chained_fixups {
@@ -838,6 +847,11 @@ pub fn load_images(
                 image
                     .memory
                     .protect_range(seg.vmaddr + slide, seg.vmaddr + slide + seg.vmsize);
+            }
+            if seg.vmsize > 0 && seg.initprot & 4 != 0 {
+                image
+                    .exec_ranges
+                    .push((seg.vmaddr + slide, seg.vmaddr + slide + seg.vmsize));
             }
         }
         if let Some(range) = fw.chained_fixups {

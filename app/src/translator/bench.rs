@@ -42,7 +42,7 @@ fn guest_instrs(words: &[u32]) -> Vec<GuestInstr> {
 }
 
 /// Minimal synthetic thin Mach-O: __TEXT (r-x) + LC_MAIN at offset 128.
-fn synth_macho(words: &[u32]) -> Vec<u8> {
+pub(crate) fn synth_macho(words: &[u32]) -> Vec<u8> {
     let code_off = 128usize;
     let total = code_off + words.len() * 4;
     let mut b = vec![0u8; total];
@@ -183,6 +183,7 @@ pub fn run_bench_native() -> Result<String, String> {
     }
     let rust_calls_per_sec = native_calls as f64 / rust_elapsed.as_secs_f64();
 
+    let engine_text = engine_section()?;
     let speedup = native_instr_per_sec / interp_instr_per_sec;
     let code_hex = block
         .code_bytes()
@@ -200,6 +201,7 @@ pub fn run_bench_native() -> Result<String, String> {
          compiled-rust equivalent: {:.0} calls/s\n\
          native/interpreter speedup on this workload: {speedup:.1}x\n\
          verification: PASS (native, interpreter counts and rust equivalent all agree)\n\
+         {engine_text}\
          translated code hex: {code_hex}\n",
         std::env::consts::OS,
         std::env::consts::ARCH,
@@ -210,4 +212,262 @@ pub fn run_bench_native() -> Result<String, String> {
         interp_instr_per_sec,
         rust_calls_per_sec,
     ))
+}
+
+fn movz64(rd: u32, val: u64, out: &mut Vec<u32>) {
+    out.push(synth::movz(true, val as u16, 0, rd));
+    out.push(synth::movk(true, (val >> 16) as u16, 1, rd));
+    out.push(synth::movk(true, (val >> 32) as u16, 2, rd));
+    out.push(synth::movk(true, (val >> 48) as u16, 3, rd));
+}
+
+fn multiblock_words() -> Vec<u32> {
+    let mut w = vec![
+        synth::movz(true, 0, 0, 0),
+        synth::movz(true, 50, 0, 1),
+        synth::add_shifted(true, false, false, 1, 0, 0),
+    ];
+    w.extend(std::iter::repeat_n(0xD503_201F, 70));
+    w.push(synth::add_sub_imm(true, true, false, 1, false, 1, 1));
+    w.push(synth::cbnz(true, -72, 1));
+    w.push(synth::ret());
+    w
+}
+
+/// Run one engine workload 5 times (fresh engine each), median cold time,
+/// plus warm (second run on same engine) median. Returns report lines.
+fn engine_measure(
+    label: &str,
+    words: &[u32],
+    prefill: Option<(u64, Vec<u8>)>,
+    chaining: bool,
+    expect_x0: u64,
+) -> Result<String, String> {
+    use crate::translator::engine::{DynEngine, EngineOutcome};
+    let mut cold_times = Vec::new();
+    let mut warm_times = Vec::new();
+    let mut last_stats = String::new();
+    for _ in 0..5 {
+        let macho =
+            MachO::parse(synth_macho(words), "bench").map_err(|e| format!("synth macho: {e}"))?;
+        let entry = macho.entry_point();
+        let mut image =
+            loader::load_images(&macho, "bench", &[]).map_err(|e| format!("synth load: {e}"))?;
+        if let Some((off, bytes)) = &prefill {
+            image
+                .memory
+                .write_bytes(BASE + off, bytes)
+                .map_err(|e| format!("prefill: {e:?}"))?;
+        }
+        let mut engine = DynEngine::new(image).map_err(|e| e.to_string())?;
+        engine.config.chaining = chaining;
+        let mut st = GuestState::default();
+        let t = Instant::now();
+        let outcome = engine.run(entry, &mut st);
+        cold_times.push(t.elapsed());
+        if !matches!(outcome, EngineOutcome::MainReturned) {
+            return Err(format!("{label}: outcome {outcome}"));
+        }
+        if st.x[0] != expect_x0 {
+            return Err(format!("{label}: x0 {} != expected {expect_x0}", st.x[0]));
+        }
+        if let Some((off, bytes)) = &prefill {
+            // Workloads may overwrite their input buffer; restore it so
+            // the warm run executes the identical guest computation.
+            let va = engine.ctx().mem_va() + off;
+            engine
+                .ctx_mut()
+                .image
+                .memory
+                .write_bytes(va, bytes)
+                .map_err(|e| format!("warm prefill: {e:?}"))?;
+        }
+        let mut st2 = GuestState::default();
+        let t = Instant::now();
+        let outcome2 = engine.run(entry, &mut st2);
+        warm_times.push(t.elapsed());
+        if !matches!(outcome2, EngineOutcome::MainReturned) || st2.x[0] != expect_x0 {
+            return Err(format!("{label}: warm outcome {outcome2} x0={}", st2.x[0]));
+        }
+        if engine.stats.fallback_count != 0 {
+            return Err(format!("{label}: interpreter fallback used"));
+        }
+        last_stats = format!(
+            "blocks={} hits={} misses={} dispatcher={} entries={} callouts={}",
+            engine.stats.blocks_compiled,
+            engine.stats.cache_hits,
+            engine.stats.cache_misses,
+            engine.stats.dispatcher_entries,
+            engine.stats.block_entries,
+            engine.stats.callouts
+        );
+    }
+    Ok(format!(
+        "engine[{label} chaining={chaining}]: cold median {:.1}us warm median {:.1}us ({last_stats})\n",
+        median_us(cold_times),
+        median_us(warm_times),
+    ))
+}
+
+fn engine_section() -> Result<String, String> {
+    let mut out =
+        String::from("dynamic engine matrix (median of 5 fresh engines; outputs asserted):\n");
+    // Multi-block chained loop.
+    out.push_str(&engine_measure(
+        "multiblock-loop",
+        &multiblock_words(),
+        None,
+        true,
+        1275,
+    )?);
+    out.push_str(&engine_measure(
+        "multiblock-loop",
+        &multiblock_words(),
+        None,
+        false,
+        1275,
+    )?);
+
+    // Sequential memory: sum 64 qwords, storing running sum back.
+    let buf_off = 0x800u64;
+    let seq_words = {
+        let mut w = vec![
+            synth::movz(true, 0, 0, 0),                                 // sum
+            synth::movz(true, 64, 0, 1),                                // count
+            synth::adrp(2, 0),                                          // x2 = BASE page
+            synth::add_sub_imm(true, false, false, 0x800, false, 2, 2), // x2 += 0x800
+        ];
+        let loop_idx = w.len();
+        w.push(synth::ldst_unsigned(3, 1, 0, 2, 3)); // ldr x3,[x2]
+        w.push(synth::add_shifted(true, false, false, 3, 0, 0)); // add sum
+        w.push(synth::ldst_unsigned(3, 0, 0, 2, 0)); // str sum,[x2]
+        w.push(synth::add_sub_imm(true, false, false, 8, false, 2, 2));
+        w.push(synth::add_sub_imm(true, true, false, 1, false, 1, 1));
+        let cbnz_idx = w.len();
+        w.push(synth::cbnz(true, loop_idx as i32 - cbnz_idx as i32, 1));
+        w.push(synth::ret());
+        w
+    };
+    let mut buf = vec![0u8; 64 * 8];
+    for i in 0..64u64 {
+        buf[(i as usize) * 8..][..8].copy_from_slice(&(i + 1).to_le_bytes());
+    }
+    out.push_str(&engine_measure(
+        "sequential-memory",
+        &seq_words,
+        Some((buf_off, buf)),
+        true,
+        (1..=64u64).sum(),
+    )?);
+
+    // Random memory via LCG-indexed loads (madd + and-63 addressing).
+    let rnd_words = {
+        let mut w = vec![
+            synth::movz(true, 0, 0, 0),  // sum
+            synth::movz(true, 64, 0, 1), // count
+            synth::adrp(2, 0),
+            synth::add_sub_imm(true, false, false, 0x800, false, 2, 2), // x2=buf
+            synth::movz(true, 8, 0, 8),                                 // x8 = 8 (scale)
+        ];
+        movz64(5, 6364136223846793005, &mut w); // LCG multiplier
+        movz64(6, 1442695040888963407, &mut w); // LCG increment
+        movz64(4, 0x1234_5678_9ABC_DEF0, &mut w); // LCG state
+        let loop_idx = w.len();
+        w.push(synth::multiply(0xD8, true, false, 5, 6, 4, 4)); // state = state*mul+inc
+        w.push(synth::logical_imm_raw(true, 0, true, 0, 5, 4, 4)); // and #63 (N=1: 64-bit element)
+        w.push(synth::multiply(0xD8, true, false, 8, 2, 4, 7)); // addr = idx*8+buf
+        w.push(synth::ldst_unsigned(3, 1, 0, 7, 3)); // ldr x3,[addr]
+        w.push(synth::add_shifted(true, false, false, 3, 0, 0));
+        w.push(synth::add_sub_imm(true, true, false, 1, false, 1, 1));
+        let cbnz_idx = w.len();
+        w.push(synth::cbnz(true, loop_idx as i32 - cbnz_idx as i32, 1));
+        w.push(synth::ret());
+        w
+    };
+    let mut rbuf = vec![0u8; 64 * 8];
+    for i in 0..64u64 {
+        rbuf[(i as usize) * 8..][..8].copy_from_slice(&(i * 3 + 1).to_le_bytes());
+    }
+    let mut state: u64 = 0x1234_5678_9ABC_DEF0;
+    let mut expect_rand: u64 = 0;
+    for _ in 0..64 {
+        state = state
+            .wrapping_mul(6364136223846793005)
+            .wrapping_add(1442695040888963407);
+        let idx = (state & 63) as usize;
+        expect_rand += u64::from_le_bytes(rbuf[idx * 8..][..8].try_into().unwrap());
+    }
+    out.push_str(&engine_measure(
+        "random-memory",
+        &rnd_words,
+        Some((buf_off, rbuf)),
+        true,
+        expect_rand,
+    )?);
+
+    // Indirect branch through a guest function-pointer slot.
+    let ind_words = {
+        let mut w = vec![
+            synth::movz(true, 0, 0, 0),
+            synth::movz(true, 10, 0, 1),
+            synth::movz(true, 5, 0, 6),
+            synth::adrp(2, 0),
+            synth::add_sub_imm(true, false, false, 0x800, false, 2, 2),
+        ];
+        let loop_idx = w.len();
+        w.push(synth::ldst_unsigned(3, 1, 0, 2, 3)); // ldr x3,[x2] (target)
+        w.push(0xD61F_0060); // br x3
+        let target_idx = w.len();
+        w.push(synth::add_shifted(true, false, false, 6, 0, 0)); // add x0,#5
+        w.push(synth::add_sub_imm(true, true, false, 1, false, 1, 1));
+        let cbnz_idx = w.len();
+        w.push(synth::cbnz(true, loop_idx as i32 - cbnz_idx as i32, 1));
+        w.push(synth::ret());
+        let target_pc = BASE + 128 + (target_idx as u64) * 4;
+        let mut slot = vec![0u8; 8];
+        slot.copy_from_slice(&target_pc.to_le_bytes());
+        let _ = slot;
+        w
+    };
+    // Prefill slot with the target block PC (recompute target index):
+    // entry code is 128 bytes in synth_macho; target is guest instr idx 7.
+    let target_pc = BASE + 128 + 7 * 4;
+    out.push_str(&engine_measure(
+        "indirect-branch",
+        &ind_words,
+        Some((buf_off, target_pc.to_le_bytes().to_vec())),
+        true,
+        50,
+    )?);
+
+    // Direct call/return loop.
+    let call_words = {
+        let mut w = vec![
+            synth::mov_reg(19, 30), // save entry lr (0) like a real leaf frame
+            synth::movz(true, 0, 0, 0),
+            synth::movz(true, 100, 0, 1),
+            synth::movz(true, 3, 0, 6),
+        ];
+        let loop_idx = w.len();
+        // bl sub (patched below once sub index known)
+        w.push(0);
+        w.push(synth::add_sub_imm(true, true, false, 1, false, 1, 1));
+        let cbnz_idx = w.len();
+        w.push(synth::cbnz(true, loop_idx as i32 - cbnz_idx as i32, 1));
+        w.push(synth::mov_reg(30, 19)); // restore lr before returning
+        w.push(synth::ret());
+        let sub_idx = w.len();
+        w.push(synth::add_shifted(true, false, false, 6, 0, 0)); // add x0,x0,x6
+        w.push(synth::ret());
+        w[loop_idx] = synth::branch(true, sub_idx as i32 - loop_idx as i32);
+        w
+    };
+    out.push_str(&engine_measure(
+        "call-return-loop",
+        &call_words,
+        None,
+        true,
+        300,
+    )?);
+    Ok(out)
 }

@@ -55,7 +55,7 @@ pub(super) fn load_guest(buf: &mut CodeBuffer, dst: Reg, greg: u8, sp_aware: boo
 /// is overwritten. `sp_aware` distinguishes x31-as-SP from x31-as-ZR;
 /// ZR reads never forward.
 #[derive(Debug, Default)]
-pub(super) struct RegCache {
+pub(crate) struct RegCache {
     resident: Option<(u8, bool, Reg)>, // (greg, sp_aware, host)
 }
 

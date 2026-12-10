@@ -1,8 +1,6 @@
 use super::*;
 use crate::arm64::synth;
 
-use super::*;
-
 const BASE: u64 = 0x1_0000_0000;
 const MEM_VA: u64 = 0x2_0000_0000;
 
