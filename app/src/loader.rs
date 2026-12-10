@@ -930,10 +930,10 @@ pub fn load_images(
             .filter_map(|slot| image.trampolines.get(slot).map(|t| (*slot, *t)))
             .collect();
         for (slot, tramp) in slots {
-            if let Some(off) = slot.checked_sub(base) {
-                if let Some(dst) = image.memory.data.get_mut(off as usize..off as usize + 8) {
-                    dst.copy_from_slice(&tramp.to_le_bytes());
-                }
+            if let Some(off) = slot.checked_sub(base)
+                && let Some(dst) = image.memory.data.get_mut(off as usize..off as usize + 8)
+            {
+                dst.copy_from_slice(&tramp.to_le_bytes());
             }
         }
     }
