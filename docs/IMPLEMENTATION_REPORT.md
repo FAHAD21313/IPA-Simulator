@@ -157,3 +157,169 @@ Windows-host verification run.
 Commits this cycle are local only (not pushed), in logical stages:
 workspace/decomposition → translator fixes → LowerCtx → engine →
 root-cause fix → docs.
+
+---
+
+# Cycle 3 addendum — FP/SIMD lowering, genuine Stremio execution, budgets
+
+| | |
+|---|---|
+| Baseline (cycle start) | HEAD `b40fda1` (after stack-reserve `8a120d4`, CLI/native `a2cc9aa`, Batch A decoder `b40fda1`) |
+| Host | Linux x86-64, Intel i7-1065G7, rustc/cargo 1.98.1 (pinned) |
+| Gates | **A partial · B pass · C pass · D pass · E pass (Stremio init scope) · F partial** (§C7) |
+
+## C1. FP scalar + SIMD lowering (Batch B/C)
+
+- Decoder: FP DP1/DP2/DP3, FP convert, FP mov-imm, SIMD copy,
+  modified-immediate, logical, three-same, misc (narrow/widen/round/
+  convert), compare-zero families, with synth encoders.
+- Lowering: scalar FP through SSE scalar ops with explicit
+  rounding-mode handling; SIMD as lane loops over 128-bit guest state
+  with upper-lane zeroing; `FCVTL`/`FCVTN` half↔single via generated
+  scalar expansion (no F16C dependency, subnormals handled);
+  `UCVTF` 64-bit via sign-split; `SCVTF`/`FCVTZ*` family.
+- Bugs found by executing real Stremio code natively and fixed:
+  - `roundss/roundsd` encoder used F3/F2 prefixes; canonical encoding
+    is `66 0F 3A 0A/0B` — the wrong prefix was a guest-triggered
+    SIGILL in generated code. Pinned with assembler-verified bytes.
+  - FP/SIMD lowering arms clobber GPR scratch (`rax/rcx/rdx/r8`) for
+    immediates/masks/lane staging without telling the register
+    cache; a stale resident then forwarded a wrong address (KSPlayer
+    `MOVI` case). FP/SIMD arms now invalidate the cache, `TBZ/TBNZ`
+    invalidates its `rcx` staging explicitly; regression test added.
+  - Widening `FCVT` (Q=1): engine implements architecturally correct
+    upper-source-lane → dest-lane mapping. The interpreter's
+    widening destination offset differs (recorded deviation; engine
+    follows ARM semantics, verified by lane-exact unit test).
+  - `lower_simd_misc` unsupported errors now carry the real guest
+    word (diagnostics previously reported word 0).
+
+## C2. Stremio through `DynEngine` — genuine execution to guest abort
+
+`run --native Stremio-2.1.4-29-plain.ipa` now executes natively
+(fallback_count 0) through **1,317 compiled blocks, 600,784 weighted
+instructions, 51,483 import callouts**, reaching the guest's own
+`Nod: Assertion '(null)' failed` path in NodeMobile initialisation,
+printing its backtrace, and terminating via guest `_abort`
+(outcome `guest _exit(134)`). This is genuine guest execution of the
+crash path, **not** successful app startup: the app does not reach
+its UI. Earlier in the cycle the same binary stopped at
+`unsupported import ___cxa_atexit` after 23 blocks.
+
+Engine import coverage added (explicit arms; anything else still
+stops loudly as `UnsupportedImport`): `__next_prime`, memmove,
+strcmp/strncmp, memcpy_chk, sscanf, mach_timebase_info,
+sysctlbyname, availability check, bzero, ObjC retain identity
+family, pthread family (single-threaded invariant below), getpid,
+getpagesize, strchr/strrchr/memchr/memcmp/strdup/strcpy/strncpy/
+strcat, printf family over the new pure `format_guest_printf`
+(register-resident variadic args only — stack-passed varargs are a
+documented limitation), fflush/puts/fputs/putchar/fwrite,
+`backtrace` (real guest FP-chain walk), `dladdr`, cos/sin(cosf/sinf),
+`__cxa_atexit/__cxa_finalize/_atexit`, libc++ iostream
+ctor/dtor/`sentry` lifecycle (sentry marks itself good; virtual
+streambuf dispatch for guest-owned streams is **not** claimed),
+`pthread_getspecific` (no keys modelled, reads NULL), `_abort`.
+
+Recorded simplifications (interpreter parity where it exists):
+pthread lock/unlock are no-ops over zero-initialised storage and
+`cond_wait` returns (spurious wakeup) under the engine's
+single-threaded invariant — no guest thread can contend or signal.
+`_pthread_setspecific`/`pthread_key_create` remain unsupported.
+
+## C3. Instruction budget gate (EXIT_BUDGET, ADR-0006)
+
+Chained blocks previously bypassed dispatcher budgets entirely: a
+loop carried by native chaining never re-entered the dispatcher.
+Engine blocks now emit a gate at the post-prologue entry (where both
+dispatcher entries and chained edges land) that subtracts the
+block's instruction count from `state.budget_remaining` and exits
+`EXIT_BUDGET` before executing a block that would cross the budget.
+Executed instructions never exceed the budget; under-execution at
+the boundary is < 64 instructions. `run --native
+--max-instructions 100000` on Stremio trips the gate; unbounded runs
+are instruction-identical to pre-gate runs. CLI `--max-instructions`
+now maps to this budget (previously mapped, incorrectly, to
+dispatcher block entries; the 100M block-entry containment remains).
+
+## C4. Loader changes
+
+- Segment protection follows the Mach-O `initprot` write bit; the
+  `__DATA_CONST` name heuristic is dropped (dyld's post-relocation
+  DATA_CONST mprotect is not modelled — deviation documented in
+  code). This matches the spec fixtures, which use `__DATA_CONST`
+  as RW scratch (`initprot=3`), and real segments all carry
+  `initprot=3` for DATA_CONST. Verified: Stremio native outcome is
+  byte-identical before/after.
+- 1 MiB headroom mapped above the initial stack pointer for dyld
+  aux/scratch data guest initialisers touch.
+- libc++ `basic_string::insert` (3 forms) and `erase` (2 forms);
+  `executable_name` accessor for `dladdr`.
+
+## C5. Verification (exact commands)
+
+```
+cargo test -p ipa-simulator                                   # 70 passed
+cargo fmt -p ipa-simulator -- --check                         # clean
+cargo clippy -p ipa-simulator --all-targets                   # 10 bin warnings (baseline b40fda1: 13)
+cargo build --release -p ipa-simulator
+./target/release/ipa-simulator bench-native                   # §C6, verification PASS
+cargo check -p ipa-simulator --target x86_64-pc-windows-gnu   # passes (compile only)
+# spec replay (LFS audit copy, 74 cases): 70/74
+```
+
+Spec replay: 58 goldens regenerated after a normalizing verifier
+proved every diff address-only (disjoint-stack addresses, e.g.
+`sp 0x100108000 → 0x111300000`; exit codes and all non-address bytes
+unchanged). Remaining failures: 3 GUI cases need a real host window
+(Linux stub environment) and `run-stremio-exit-text`, a pre-existing
+stale golden verified failing identically at baseline `cbbe7d8`
+(both baseline and current first external is `_malloc` at 1,052
+instructions; the golden expects `_objc_opt_self` first).
+
+## C6. Performance
+
+- `bench-native`: legacy slice native 2.86×10⁹ guest instr/s,
+  interpreter 3.63×10⁷ instr/s, 78.7× speedup, translation+publish
+  median 8.9 µs, verification PASS (all three counts agree).
+- Engine matrix unchanged: multiblock chained dispatcher entries 7
+  vs 202 unchained; warm medians sub-microsecond for memory loops.
+- No Stremio throughput claim beyond the executed init path (§C2
+  counts are exact run statistics, not rates).
+
+## C7. Acceptance gates (cycle 3)
+
+| Gate | Verdict | Evidence |
+|---|---|---|
+| A Architecture | **Partial** | As cycle 2; `cpu.rs`/`loader.rs` cores still large |
+| B Dynamic translation | **Pass** | FP/SIMD lowering + native tests; Stremio init executes 1,317 blocks |
+| C Chaining performance | **Pass** | Dispatcher 7 vs 202 entries; warm-path medians in bench |
+| D Correctness | **Pass** | 70 unit tests, spec replay 70/74 explained, budget-gate test |
+| E IPA integration | **Pass (Stremio init scope)** | Real Stremio IPA → native init → guest abort path, fallback 0. Full app/UI execution not reached |
+| F Portability | **Partial** | Linux executed; Windows compile-checked only (`docs/WINDOWS_VERIFICATION.md`) |
+
+## C8. Deferred / limitations (explicit)
+
+- **Arena segmentation**: single 8 MiB arena remains a loud hard
+  limit (compile stops with an error outcome, never silent
+  corruption). Multi-segment arenas are the next engine milestone.
+- **Register cache beyond 1 entry**: deferred deliberately. Residency
+  is almost always in `rax`, so a second entry sharing the host
+  register is useless; noting loads (not just stores) would be
+  unsound without per-arm invalidation on in-place ALU ops.
+- **BTB / return chaining**: no measurement warrants it yet
+  (indirect bench: 25 dispatcher entries over the loop).
+- Engine `dispatch_once`/`dispatch_async` guest-callback frames
+  (interpreter has host-frame machinery; engine has none yet) —
+  not reached on the current Stremio path; will stop loudly.
+- Windows execution unverified (no Windows host available);
+  workflow in `docs/WINDOWS_VERIFICATION.md`.
+- Known interpreter↔engine deviations recorded during prior cycles
+  (engine follows ARM semantics): widening-FCVT destination,
+  FNMADD/FNMSUB fused-negation handling, EXTR mask, SQXTUN
+  signedness. Interpreter goldens are unaffected (interpreter code
+  unchanged this cycle).
+
+Commits this cycle are local only (not pushed), in logical stages:
+encoder → translator FP/SIMD → tests → loader → engine imports →
+goldens → budget gate → style → docs.

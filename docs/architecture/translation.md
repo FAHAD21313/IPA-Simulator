@@ -125,3 +125,11 @@ later milestone (directive §25), not an omission by accident.
   return an exit code in rax (EXIT_NEXT/RETURN/INDIRECT/FAULT) with
   `state.pc` precise at every exit; legacy `translate_block` keeps the
   cycle-1 contract (returns x0) for the bench slice.
+- **Budget gate** (ADR-0006): engine blocks emit a gate at the
+  post-prologue entry subtracting the block's instruction count from
+  `state.budget_remaining`; chained edges land on the gate, so
+  budgets hold through chaining (`EXIT_BUDGET`).
+- **FP/SIMD lowering** (cycle 3): scalar FP via SSE scalar ops; SIMD
+  via lane loops over 128-bit guest state. FP/SIMD arms clobber GPR
+  scratch (`rax/rcx/rdx/r8`) and invalidate the register cache.
+  `FCVTL/FCVTN` half↔single use generated expansion (no F16C).
