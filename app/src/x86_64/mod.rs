@@ -537,6 +537,18 @@ impl CodeBuffer {
     pub fn fp_arith(&mut self, prefix: u8, opcode: u8, dst: Reg, src: Operand) {
         self.emit_sse(prefix, opcode, dst.idx(), src, false);
     }
+    pub fn popcnt_reg(&mut self, dst: Reg, src: Reg) {
+        self.emit_sse(0xF3, 0xB8, dst.idx(), Operand::Reg(src), true);
+    }
+    pub fn lzcnt_reg(&mut self, dst: Reg, src: Reg) {
+        self.emit_sse(0xF3, 0xBD, dst.idx(), Operand::Reg(src), true);
+    }
+    pub fn andps(&mut self, dst: Reg, src: Operand) {
+        self.emit_sse(0x00, 0x54, dst.idx(), src, false);
+    }
+    pub fn andpd(&mut self, dst: Reg, src: Operand) {
+        self.emit_sse(0x66, 0x54, dst.idx(), src, false);
+    }
     pub fn pxor(&mut self, dst: Reg, src: Reg) {
         self.emit_sse(0x66, 0xEF, src.idx(), Operand::Reg(dst), false);
     }
@@ -581,15 +593,15 @@ impl CodeBuffer {
     /// `roundss/roundsd dst, src, imm8` (imm: 0=N 1=down 2=up 3=trunc).
     pub fn roundss(&mut self, dst: Reg, src: Operand, imm8: u8) {
         let info = rm_info(dst.idx(), &src);
-        self.emit_u8(0xF3);
+        self.emit_u8(0x66);
         self.emit_rex(false, OpSize::D, info.rex_r, info.rex_x, info.rex_b);
-        self.emit(&[0x0F, 0x3A, 0x0B]);
+        self.emit(&[0x0F, 0x3A, 0x0A]);
         self.emit(&info.bytes);
         self.emit_u8(imm8);
     }
     pub fn roundsd(&mut self, dst: Reg, src: Operand, imm8: u8) {
         let info = rm_info(dst.idx(), &src);
-        self.emit_u8(0xF2);
+        self.emit_u8(0x66);
         self.emit_rex(false, OpSize::D, info.rex_r, info.rex_x, info.rex_b);
         self.emit(&[0x0F, 0x3A, 0x0B]);
         self.emit(&info.bytes);
@@ -723,6 +735,17 @@ mod tests {
         c.jcc_label(Cc::Ne, 3);
         c.resolve().unwrap();
         assert_eq!(hex(&c), "90 90 0f 85 f8 ff ff ff");
+    }
+
+    #[test]
+    fn roundss_sd_canonical_bytes() {
+        // Assembler-canonical: 66 0F 3A 0A/0B (roundss/roundsd), not F3/F2.
+        let mut c = CodeBuffer::new();
+        c.roundsd(Reg::Rax, Operand::Reg(Reg::Rax), 2);
+        assert_eq!(hex(&c), "66 0f 3a 0b c0 02");
+        let mut c = CodeBuffer::new();
+        c.roundss(Reg::Rax, Operand::Reg(Reg::Rax), 3);
+        assert_eq!(hex(&c), "66 0f 3a 0a c0 03");
     }
 
     #[test]
