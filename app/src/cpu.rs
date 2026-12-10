@@ -91,6 +91,8 @@ pub struct Interpreter {
     init_queue: VecDeque<u64>,
     guest_trace_enabled: bool,
     guest_trace: VecDeque<String>,
+    /// Configurable execution budget (default INSTRUCTION_LIMIT).
+    instruction_limit: u64,
 }
 
 fn sign_extend(value: u64, bits: u32) -> i64 {
@@ -185,7 +187,18 @@ impl Interpreter {
             init_queue,
             guest_trace_enabled: std::env::var_os("IPA_SIM_GUEST_TRACE").is_some(),
             guest_trace: VecDeque::new(),
+            instruction_limit: INSTRUCTION_LIMIT,
         }
+    }
+
+    /// Override the execution budget (instruction limit) for this run.
+    /// The default (10,000,000) preserves historical spec behaviour.
+    pub fn set_instruction_limit(&mut self, limit: u64) {
+        self.instruction_limit = limit;
+    }
+
+    pub fn instruction_limit(&self) -> u64 {
+        self.instruction_limit
     }
 
     pub fn guest_trace_lines(&self) -> Vec<String> {
@@ -2781,10 +2794,13 @@ impl CpuBackend for Interpreter {
                 self.pc = va;
                 continue;
             }
-            if self.executed >= INSTRUCTION_LIMIT {
+            if self.sp < self.image.memory.stack_floor() {
+                return Err(self.fault(self.pc, self.sp));
+            }
+            if self.executed >= self.instruction_limit {
                 return Err(AppError::execution(format!(
-                    "instruction limit exceeded ({INSTRUCTION_LIMIT}) at pc 0x{:x}",
-                    self.pc
+                    "instruction limit exceeded ({}) at pc 0x{:x}",
+                    self.instruction_limit, self.pc
                 )));
             }
             {
@@ -2962,10 +2978,14 @@ impl CpuBackend for Interpreter {
                     }
                 }
             }
-            if self.executed >= INSTRUCTION_LIMIT {
+            if self.sp < self.image.memory.stack_floor() {
+                let err = self.fault(self.pc, self.sp);
+                return outcome(events, TraceStop::MemoryFault, self.executed, Some(err));
+            }
+            if self.executed >= self.instruction_limit {
                 let err = AppError::execution(format!(
-                    "instruction limit exceeded ({INSTRUCTION_LIMIT}) at pc 0x{:x}",
-                    self.pc
+                    "instruction limit exceeded ({}) at pc 0x{:x}",
+                    self.instruction_limit, self.pc
                 ));
                 return outcome(
                     events,

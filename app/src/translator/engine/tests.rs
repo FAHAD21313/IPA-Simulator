@@ -88,10 +88,11 @@ fn engine_sequential_memory_sum() {
     for i in 0..64u64 {
         buf[(i as usize) * 8..][..8].copy_from_slice(&(i + 1).to_le_bytes());
     }
-    image
-        .memory
-        .write_bytes(0x1_0000_0000 + 0x800, &buf)
-        .expect("prefill");
+    // Prefill via the backing store directly: the buffer lives inside
+    // the RX __TEXT segment, so protected guest writes would fault.
+    let base_va = image.memory.host_base().1;
+    let off = (0x1_0000_0000u64 + 0x800 - base_va) as usize;
+    image.memory.data[off..off + buf.len()].copy_from_slice(&buf);
     let mut engine = DynEngine::new(image).expect("engine");
     let mut st = GuestState::default();
     let outcome = engine.run(entry, &mut st);

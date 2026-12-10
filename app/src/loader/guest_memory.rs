@@ -19,6 +19,9 @@ pub struct GuestMemory {
     pub(crate) base: u64,
     pub(crate) data: Vec<u8>,
     pub(crate) stack_top: u64,
+    /// Lowest valid stack VA (first byte above heap/island/frameworks).
+    /// The descending stack must never cross below this address.
+    pub(crate) stack_floor: u64,
     /// Read-only VA ranges (dyld post-load protections: __TEXT,
     /// __DATA_CONST, __LINKEDIT ). Enforced only after
     /// `freeze_protection`, once loading is complete.
@@ -29,6 +32,10 @@ pub struct GuestMemory {
 impl GuestMemory {
     pub fn stack_top(&self) -> u64 {
         self.stack_top
+    }
+
+    pub fn stack_floor(&self) -> u64 {
+        self.stack_floor
     }
 
     /// Grow the backing store (zero-filled) to cover `end_va`.
@@ -112,11 +119,11 @@ impl GuestMemory {
         if !self.protection_frozen {
             return Ok(());
         }
-        // The guest stack grows down from stack_top and may overlap
-        // the tail of the last segment in our flat layout; writes
-        // inside the stack window are always allowed.
-        let stack_lo = self.stack_top.saturating_sub(16 * 1024 * 1024);
-        if va >= stack_lo && va < self.stack_top {
+        // The guest stack lives in its own disjoint range
+        // [stack_floor, stack_top) above all images; writes inside it
+        // are always allowed. There is no exemption into image ranges:
+        // crossing the floor is caught by sp checks in the backends.
+        if va >= self.stack_floor && va < self.stack_top {
             return Ok(());
         }
         let end = va.checked_add(len as u64).ok_or(MemoryFault { addr: va })?;
@@ -161,3 +168,8 @@ pub const HEAP_CAPACITY: u64 = 16 * 1024 * 1024;
 /// Reserved VA span for the bind-trampoline island (above the heap,
 /// below any embedded framework images).
 pub const ISLAND_CAPACITY: u64 = 1024 * 1024;
+
+/// Reserved VA span for the guest stack, placed above every loaded
+/// image (see `load_images` layout). Backed by the flat guest allocation;
+/// untouched pages cost no physical memory until the stack descends.
+pub const STACK_RESERVE_BYTES: u64 = 256 * 1024 * 1024;

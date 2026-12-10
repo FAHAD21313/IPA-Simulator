@@ -254,10 +254,10 @@ fn engine_measure(
         let mut image =
             loader::load_images(&macho, "bench", &[]).map_err(|e| format!("synth load: {e}"))?;
         if let Some((off, bytes)) = &prefill {
-            image
-                .memory
-                .write_bytes(BASE + off, bytes)
-                .map_err(|e| format!("prefill: {e:?}"))?;
+            // Prefill via backing store (buffer is inside the RX segment).
+            let base_va = image.memory.host_base().1;
+            let poff = (BASE + off - base_va) as usize;
+            image.memory.data[poff..poff + bytes.len()].copy_from_slice(bytes);
         }
         let mut engine = DynEngine::new(image).map_err(|e| e.to_string())?;
         engine.config.chaining = chaining;
@@ -275,12 +275,9 @@ fn engine_measure(
             // Workloads may overwrite their input buffer; restore it so
             // the warm run executes the identical guest computation.
             let va = engine.ctx().mem_va() + off;
-            engine
-                .ctx_mut()
-                .image
-                .memory
-                .write_bytes(va, bytes)
-                .map_err(|e| format!("warm prefill: {e:?}"))?;
+            let base_va = engine.ctx().mem_va();
+            let poff = (va - base_va) as usize;
+            engine.ctx_mut().image.memory.data[poff..poff + bytes.len()].copy_from_slice(bytes);
         }
         let mut st2 = GuestState::default();
         let t = Instant::now();

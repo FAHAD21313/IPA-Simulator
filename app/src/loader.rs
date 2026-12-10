@@ -4,7 +4,9 @@ use crate::error::{AppError, AppResult};
 use crate::macho::{LinkeditRange, MachO};
 
 pub mod guest_memory;
-pub use guest_memory::{BindInfo, GuestMemory, HEAP_CAPACITY, ISLAND_CAPACITY};
+pub use guest_memory::{
+    BindInfo, GuestMemory, HEAP_CAPACITY, ISLAND_CAPACITY, STACK_RESERVE_BYTES,
+};
 
 /// Bind symbols that denote data (classes, metaclasses, protocols, ivar
 /// offsets, the empty cache) rather than callable functions.
@@ -702,13 +704,48 @@ pub fn load_images(
         .map(|s| s.vmaddr + s.vmsize)
         .max()
         .ok_or_else(|| malformed(exe))?;
-    let stack_top = align_up(seg_end, 0x1000)
+    // Layout (VAs):
+    //   [images][1MiB][heap 16MiB][island 1MiB][frameworks][stack reserve]
+    // `image_top` keeps the historical heap/island/framework VAs; the
+    // stack lives in its own disjoint reserve above the frameworks so a
+    // descending stack can never reach image mappings. The reserve is
+    // inside the zero-initialised flat allocation (calloc-style pages:
+    // untouched reserve pages cost no physical memory).
+    let image_top = align_up(seg_end, 0x1000)
         .checked_add(0x100000)
         .ok_or_else(|| malformed(exe))?;
-    // Guest heap (16 MiB) lives directly above the stack top; the stack
-    // itself grows down from stack_top, so the two never collide early.
-    let heap_capacity: u64 = HEAP_CAPACITY;
-    let total = usize::try_from(stack_top - base + heap_capacity).map_err(|_| malformed(exe))?;
+    // Order frameworks by linked-library order up front so the stack
+    // floor (and therefore the total span) is known before allocation.
+    let mut ordered: Vec<&(String, MachO)> = frameworks.iter().collect();
+    ordered.sort_by_key(|(name, _)| {
+        macho
+            .linked_libraries
+            .iter()
+            .position(|l| l.contains(&format!("/{name}.framework/")))
+            .unwrap_or(usize::MAX)
+    });
+    let mut fw_cursor_pre = align_up(image_top + HEAP_CAPACITY + ISLAND_CAPACITY, 0x100000);
+    for (fw_name, fw) in &ordered {
+        let fw_included: Vec<_> = fw
+            .segments
+            .iter()
+            .filter(|s| s.name != "__PAGEZERO" && s.vmsize > 0)
+            .collect();
+        if fw_included.is_empty() {
+            continue;
+        }
+        let fw_pref_end = fw_included
+            .iter()
+            .map(|s| s.vmaddr + s.vmsize)
+            .max()
+            .ok_or_else(|| malformed(fw_name))?;
+        fw_cursor_pre = align_up(fw_cursor_pre + (fw_pref_end - fw.image_base), 0x100000);
+    }
+    let stack_floor = align_up(fw_cursor_pre, 0x1000);
+    let stack_top = stack_floor
+        .checked_add(STACK_RESERVE_BYTES)
+        .ok_or_else(|| malformed(exe))?;
+    let total = usize::try_from(stack_top - base).map_err(|_| malformed(exe))?;
     let mut data = vec![0u8; total];
 
     for seg in &included {
@@ -726,6 +763,7 @@ pub fn load_images(
             base,
             data,
             stack_top,
+            stack_floor,
             protected: Vec::new(),
             protection_frozen: false,
         },
@@ -733,11 +771,11 @@ pub fn load_images(
         stub_ranges: macho.stub_range().into_iter().collect(),
         exec_ranges: Vec::new(),
         initializers: Vec::new(),
-        heap_next: align_up(stack_top, 16),
+        heap_next: align_up(image_top, 16),
         external_classes: BTreeMap::new(),
         executable_name: exe.to_string(),
         argv_array: None,
-        heap_end: stack_top + HEAP_CAPACITY,
+        heap_end: image_top + HEAP_CAPACITY,
         trampolines: BTreeMap::new(),
         trampoline_symbols: BTreeMap::new(),
         island_range: (0, 0),
@@ -806,16 +844,7 @@ pub fn load_images(
     }
 
     // Embedded framework images, relocated above the island arena.
-    let mut fw_cursor = align_up(stack_top + HEAP_CAPACITY + ISLAND_CAPACITY, 0x100000);
-    // dyld initializes dependencies in load-command order.
-    let mut ordered: Vec<&(String, MachO)> = frameworks.iter().collect();
-    ordered.sort_by_key(|(name, _)| {
-        macho
-            .linked_libraries
-            .iter()
-            .position(|l| l.contains(&format!("/{name}.framework/")))
-            .unwrap_or(usize::MAX)
-    });
+    let mut fw_cursor = align_up(image_top + HEAP_CAPACITY + ISLAND_CAPACITY, 0x100000);
     for (fw_name, fw) in &ordered {
         let included: Vec<_> = fw
             .segments
@@ -880,7 +909,7 @@ pub fn load_images(
 
     // Assign trampoline addresses for function bind slots in the island
     // directly above the heap, extending guest memory to cover it.
-    let island_base = stack_top + HEAP_CAPACITY;
+    let island_base = image_top + HEAP_CAPACITY;
     let mut trampolines: BTreeMap<u64, u64> = BTreeMap::new();
     let mut trampoline_symbols: BTreeMap<u64, BindInfo> = BTreeMap::new();
     let mut next = island_base;

@@ -537,6 +537,9 @@ impl DynEngine {
     /// (materialised at every dispatcher boundary by construction).
     pub fn run(&mut self, entry: u64, state: &mut GuestState) -> EngineOutcome {
         let debug = std::env::var_os("IPA_SIM_ENGINE_DEBUG").is_some();
+        if state.sp == 0 {
+            state.sp = self.ctx.image.memory.stack_top();
+        }
         state.pc = entry;
         let mut pc = entry;
         loop {
@@ -549,6 +552,9 @@ impl DynEngine {
             self.stats.dispatcher_entries += 1;
             if self.stats.block_entries as u64 > self.config.max_block_entries {
                 return EngineOutcome::BudgetExceeded;
+            }
+            if state.sp < self.ctx.image.memory.stack_floor() {
+                return EngineOutcome::MemoryFault { pc };
             }
             if let Some((symbol, _lib)) = self.import_at(pc) {
                 return match self.handle_import(&symbol, state) {
