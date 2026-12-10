@@ -1176,13 +1176,11 @@ fn translate_instr(
                 return Err(unsupported("half-precision FP compare in slice"));
             }
             let is_d = ftype == 1;
-            load_fp_into(buf, Reg::Rax, rn, ftype);
-            if zero {
-                buf.pxor(Reg::Rcx, Reg::Rcx);
-            } else {
-                load_fp_into(buf, Reg::Rcx, rm, ftype);
-            }
             if ccmp {
+                // Evaluate the condition FIRST: emit_cond_true writes
+                // its 0/1 result into Rax, which is also xmm0 — loading
+                // Rn into xmm0 beforehand (previous order) destroyed
+                // the operand and compared the condition bits instead.
                 emit_cond_true(buf, cond);
                 ctx.cache.invalidate();
                 buf.test_reg(Operand::Reg(Reg::Rax), Reg::Rax, OpSize::Q);
@@ -1197,10 +1195,22 @@ fn translate_instr(
                 );
                 buf.jmp_label(done_label);
                 buf.mark_label(cmp_label);
+                load_fp_into(buf, Reg::Rax, rn, ftype);
+                if zero {
+                    buf.pxor(Reg::Rcx, Reg::Rcx);
+                } else {
+                    load_fp_into(buf, Reg::Rcx, rm, ftype);
+                }
                 emit_fp_compare_to_nzcv(buf, ctx, is_d);
                 buf.mark_label(done_label);
                 ctx.flags_pending = None;
                 return Ok(());
+            }
+            load_fp_into(buf, Reg::Rax, rn, ftype);
+            if zero {
+                buf.pxor(Reg::Rcx, Reg::Rcx);
+            } else {
+                load_fp_into(buf, Reg::Rcx, rm, ftype);
             }
             emit_fp_compare_to_nzcv(buf, ctx, is_d);
             ctx.flags_pending = None;

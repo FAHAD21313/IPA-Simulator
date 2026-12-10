@@ -340,6 +340,104 @@ pub fn format_guest_printf(
     out
 }
 
+/// libc++ iostream ctor/dtor symbols modelled as no-op `this`
+/// returns (both backends). Insertion/extraction operators are
+/// deliberately NOT claimed.
+pub fn is_iostream_ctor_dtor(s: &str) -> bool {
+    const P: [&str; 6] = [
+        "__ZNSt3__18ios_base4initEPv",
+        "__ZNSt3__115basic_streambufIcNS_11char_traitsIcEEE",
+        "__ZNSt3__113basic_ostreamIcNS_11char_traitsIcEEE",
+        "__ZNSt3__19basic_iosIcNS_11char_traitsIcEEE",
+        "__ZNSt3__113basic_istreamIcNS_11char_traitsIcEEE",
+        "__ZNSt3__18ios_base",
+    ];
+    if !P.iter().any(|p| s.starts_with(p)) {
+        return false;
+    }
+    s.contains("C1E")
+        || s.contains("C2E")
+        || s.contains("D1Ev")
+        || s.contains("D2Ev")
+        || s.contains("6sentryC1")
+        || s.contains("6sentryD1")
+        || s.contains("4initEPv")
+}
+
+/// Split Darwin-ABI variadic arguments into integer and FP vectors.
+/// On Darwin arm64, variadic arguments are passed on the stack in
+/// argument order (8-byte slots; FP args also occupy stack slots as
+/// promoted doubles) — NOT in x2-x7/v0-v7. The format string is
+/// scanned to assign each slot to the int or FP sequence (`*`
+/// width/precision consume int slots).
+pub fn darwin_varargs(img: &LoadedImage, sp: u64, fmt: &[u8]) -> (Vec<u64>, Vec<f64>) {
+    let text = String::from_utf8_lossy(fmt).into_owned();
+    let chs: Vec<char> = text.chars().collect();
+    let mut ints: Vec<u64> = Vec::new();
+    let mut fps: Vec<f64> = Vec::new();
+    let mut slot = 0u64;
+    let mut next = |slot: &mut u64| -> u64 {
+        let v = img.memory.read_u64(sp + *slot * 8).unwrap_or(0);
+        *slot += 1;
+        v
+    };
+    let mut i = 0usize;
+    while i < chs.len() {
+        if chs[i] != '%' {
+            i += 1;
+            continue;
+        }
+        i += 1;
+        if i < chs.len() && chs[i] == '%' {
+            i += 1;
+            continue;
+        }
+        while i < chs.len() && matches!(chs[i], '-' | '+' | ' ' | '0' | '#') {
+            i += 1;
+        }
+        if i < chs.len() && chs[i] == '*' {
+            ints.push(next(&mut slot));
+            i += 1;
+        } else {
+            while i < chs.len() && chs[i].is_ascii_digit() {
+                i += 1;
+            }
+        }
+        if i < chs.len() && chs[i] == '.' {
+            i += 1;
+            if i < chs.len() && chs[i] == '*' {
+                ints.push(next(&mut slot));
+                i += 1;
+            } else {
+                while i < chs.len() && chs[i].is_ascii_digit() {
+                    i += 1;
+                }
+            }
+        }
+        while i < chs.len() && matches!(chs[i], 'h' | 'l' | 'q' | 'z' | 't' | 'j' | 'L') {
+            i += 1;
+        }
+        if i >= chs.len() {
+            break;
+        }
+        let conv = chs[i];
+        i += 1;
+        match conv {
+            'f' | 'F' | 'e' | 'E' | 'g' | 'G' | 'a' | 'A' => {
+                fps.push(f64::from_bits(next(&mut slot)));
+            }
+            'n' => {
+                ints.push(next(&mut slot));
+            }
+            'd' | 'i' | 'u' | 'x' | 'X' | 'o' | 'c' | 's' | 'p' => {
+                ints.push(next(&mut slot));
+            }
+            _ => {}
+        }
+    }
+    (ints, fps)
+}
+
 /// Lexicographic byte comparison with libc `strcmp` return sign.
 pub fn cpp_bytes_cmp(a: &[u8], b: &[u8]) -> i64 {
     let n = a.len().min(b.len());

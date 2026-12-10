@@ -67,7 +67,7 @@ pub const BRIDGE_FROM_OBJECTIVE_C: &str =
 
 pub const BRIDGE_TO_OBJECTIVE_C: &str = "_$sSS10FoundationE19_bridgeToObjectiveCSo8NSStringCyF";
 
-const IMPLEMENTED_SYMBOLS: [&str; 141] = [
+const IMPLEMENTED_SYMBOLS: [&str; 167] = [
     "_objc_opt_self",
     COMMANDLINE_UNSAFE_ARGV,
     COMMANDLINE_ARGC,
@@ -183,6 +183,7 @@ const IMPLEMENTED_SYMBOLS: [&str; 141] = [
     "_sysctlbyname",
     "_$sSa28_allocateBufferUninitialized15minimumCapacitys06_ArrayB0VyxGSi_tFZ",
     "_memcpy",
+    "_memcmp",
     "_memmove",
     "_memset",
     "_strlen",
@@ -209,10 +210,38 @@ const IMPLEMENTED_SYMBOLS: [&str; 141] = [
     "_pthread_cond_signal",
     "_pthread_cond_broadcast",
     "_pthread_cond_wait",
+    "_memchr",
+    "_strchr",
+    "_strrchr",
+    "_strdup",
+    "_strcpy",
+    "_strncpy",
+    "_strcat",
+    "_getpid",
+    "_getpagesize",
+    "_toupper",
+    "_tolower",
+    "___toupper",
+    "___tolower",
+    "_dladdr",
+    "_backtrace",
+    "_printf",
+    "_fprintf",
+    "_sprintf",
+    "_snprintf",
+    "_fflush",
+    "_puts",
+    "_fputs",
+    "_putchar",
+    "_fwrite",
+    "_pthread_getspecific",
 ];
 
 pub fn return_policy_for(symbol: &str) -> ReturnPolicy {
-    if IMPLEMENTED_SYMBOLS.contains(&symbol) || crate::loader::cpp_string_symbol_known(symbol) {
+    if IMPLEMENTED_SYMBOLS.contains(&symbol)
+        || crate::loader::cpp_string_symbol_known(symbol)
+        || crate::loader::is_iostream_ctor_dtor(symbol)
+    {
         ReturnPolicy::Implemented
     } else if symbol == "_exit" {
         ReturnPolicy::NeverReturn

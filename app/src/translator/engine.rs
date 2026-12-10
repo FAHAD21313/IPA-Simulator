@@ -30,31 +30,6 @@ use crate::x86_64::exec_mem::CodeArena;
 #[cfg(test)]
 mod tests;
 
-/// libc++ iostream ctor/dtor symbols modelled as no-op `this` returns
-/// in the engine (see `handle_import`).
-fn is_iostream_ctor_dtor(s: &str) -> bool {
-    const P: [&str; 6] = [
-        "__ZNSt3__18ios_base4initEPv",
-        "__ZNSt3__115basic_streambufIcNS_11char_traitsIcEEE",
-        "__ZNSt3__113basic_ostreamIcNS_11char_traitsIcEEE",
-        "__ZNSt3__19basic_iosIcNS_11char_traitsIcEEE",
-        "__ZNSt3__113basic_istreamIcNS_11char_traitsIcEEE",
-        "__ZNSt3__18ios_base",
-    ];
-    if !P.iter().any(|p| s.starts_with(p)) {
-        return false;
-    }
-    // Constructors, destructors, and ostream::sentry lifecycle only;
-    // insertion/extraction operators are deliberately NOT claimed.
-    s.contains("C1E")
-        || s.contains("C2E")
-        || s.contains("D1Ev")
-        || s.contains("D2Ev")
-        || s.contains("6sentryC1")
-        || s.contains("6sentryD1")
-        || s.contains("4initEPv")
-}
-
 pub const MAX_BLOCK_INSTRS: usize = 64;
 const ARENA_CAP: usize = 8 * 1024 * 1024;
 
@@ -550,7 +525,7 @@ impl DynEngine {
             // Virtual streambuf dispatch through guest vtables for
             // objects whose storage this model does not own remains
             // unsupported and stops loudly.
-            s if is_iostream_ctor_dtor(s) => {
+            s if crate::loader::is_iostream_ctor_dtor(s) => {
                 if s.contains("6sentryC1") {
                     img.memory.write_bytes(a + 8, &[1]).ok();
                 }
@@ -587,7 +562,10 @@ impl DynEngine {
                 crate::loader::cpp_bytes_cmp(&x, &y) as u64
             }
             "_sscanf" => {
-                let args: Vec<u64> = state.x[2..8].to_vec();
+                // Darwin variadic: pointer args are stack slots from sp.
+                let args: Vec<u64> = (0..6)
+                    .map(|i| img.memory.read_u64(state.sp + i * 8).unwrap_or(0))
+                    .collect();
                 img.guest_sscanf(a, b, &args) as u64
             }
             "_mach_timebase_info" => {
@@ -619,53 +597,32 @@ impl DynEngine {
             | "_pthread_cond_broadcast"
             | "_pthread_cond_wait" => 0,
             "_printf" | "_fprintf" => {
-                // Variadic args beyond x7 live on the guest stack; this
-                // subset covers register-resident args only (documented
-                // limitation, same class as the interpreter's sscanf).
-                let (fmt_va, ints): (u64, &[u64]) = if symbol == "_printf" {
-                    (a, &state.x[1..8])
-                } else {
-                    (b, &state.x[2..8])
-                };
-                let fps: Vec<f64> = state.v[..8]
-                    .iter()
-                    .map(|v| f64::from_bits(*v as u64))
-                    .collect();
-                let bytes = crate::loader::format_guest_printf(
-                    &img.cstring_bytes(fmt_va),
-                    ints,
-                    &fps,
-                    &|p| img.cstring_bytes(p),
-                );
+                // Darwin variadic: args are stack slots from sp.
+                let fmt_va = if symbol == "_printf" { a } else { b };
+                let fmt = img.cstring_bytes(fmt_va);
+                let (ints, fps) = crate::loader::darwin_varargs(img, state.sp, &fmt);
+                let bytes = crate::loader::format_guest_printf(&fmt, &ints, &fps, &|p| {
+                    img.cstring_bytes(p)
+                });
                 eprint!("{}", String::from_utf8_lossy(&bytes));
                 bytes.len() as u64
             }
             "_sprintf" => {
-                let fps: Vec<f64> = state.v[..8]
-                    .iter()
-                    .map(|v| f64::from_bits(*v as u64))
-                    .collect();
-                let bytes = crate::loader::format_guest_printf(
-                    &img.cstring_bytes(b),
-                    &state.x[2..8],
-                    &fps,
-                    &|p| img.cstring_bytes(p),
-                );
+                let fmt = img.cstring_bytes(b);
+                let (ints, fps) = crate::loader::darwin_varargs(img, state.sp, &fmt);
+                let bytes = crate::loader::format_guest_printf(&fmt, &ints, &fps, &|p| {
+                    img.cstring_bytes(p)
+                });
                 img.memory.write_bytes(a, &bytes).ok();
                 img.memory.write_bytes(a + bytes.len() as u64, &[0]).ok();
                 bytes.len() as u64
             }
             "_snprintf" => {
-                let fps: Vec<f64> = state.v[..8]
-                    .iter()
-                    .map(|v| f64::from_bits(*v as u64))
-                    .collect();
-                let bytes = crate::loader::format_guest_printf(
-                    &img.cstring_bytes(c),
-                    &state.x[3..8],
-                    &fps,
-                    &|p| img.cstring_bytes(p),
-                );
+                let fmt = img.cstring_bytes(c);
+                let (ints, fps) = crate::loader::darwin_varargs(img, state.sp, &fmt);
+                let bytes = crate::loader::format_guest_printf(&fmt, &ints, &fps, &|p| {
+                    img.cstring_bytes(p)
+                });
                 if b > 0 {
                     let n = (bytes.len()).min((b - 1) as usize);
                     img.memory.write_bytes(a, &bytes[..n]).ok();

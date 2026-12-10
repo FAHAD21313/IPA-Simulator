@@ -631,6 +631,57 @@ fn addsub_imm_flagsetting_rn31_is_zr() {
 }
 
 #[test]
+fn cityhash17to32_guest_code_matches_reference() {
+    // Exact instruction sequence of libc++ __murmur2_or_cityhash
+    // HashLen17to32 path (from NodeMobile), x1=data, x2=len -> x0.
+    let words: [u32; 43] = [
+        0xd29e4e68, 0xf2b7d308, 0xf2d6cde8, 0xf2f69248, 0xa9402829, 0x9b087d28, 0x8b020029,
+        0xd28809eb, 0xf2a5f20b, 0xf2cd476b, 0xf2f35c2b, 0xa97f3129, 0x9b0b7d8b, 0xcb0a010c,
+        0x93ccad8c, 0x93cb796d, 0xd28624ee, 0xf2b2f96e, 0xf2d90b8e, 0xf2f874ae, 0x8b0c01ac,
+        0xd28caaed, 0xf2aa13cd, 0xf2daf8ed, 0xf2f9292d, 0xca0d014a, 0x93ca514a, 0x9b0e3129,
+        0x8b020108, 0x8b0a0108, 0xcb0b0108, 0xca080129, 0xd285ad2a, 0xf2bd670a, 0xf2dd410a,
+        0xf2f3bbea, 0x9b0a7d29, 0xca49bd08, 0xca090108, 0x9b0a7d08, 0xca48bd08, 0x9b0a7d00,
+        0xd65f03c0,
+    ];
+    let mut st = GuestState::default();
+    st.x[1] = MEM_VA + 0x100;
+    st.x[2] = 29;
+    let mut mem = fresh_mem();
+    mem[0x100..0x100 + 29].copy_from_slice(b"[has_policy_integrity_string]");
+    run(&words, &mut st, &mut mem);
+    assert_eq!(st.x[0], 0xe975_2a75_8656_7ecd);
+}
+
+#[test]
+fn fccmp_compares_operands_not_condition_bits() {
+    // fccmp d0, d1, #cond, #nzcv — cond evaluation must not clobber
+    // the FP operands (xmm0 is also Rax, the cond-result register).
+    let fccmp = |cond: u32, nzcv: u32| -> u32 {
+        (0b0001_1110 << 24) | (1 << 22) | (1 << 21) | (1 << 16) | (cond << 12) | (1 << 10) | nzcv
+    };
+    // cond=AL (always compare): 3.0 > 2.0 -> GT: NZCV = C only (0b0010).
+    let words = [fccmp(14, 0b1111), synth::ret()];
+    let mut st = GuestState::default();
+    st.v[0] = u128::from(3.0f64.to_bits());
+    st.v[1] = u128::from(2.0f64.to_bits());
+    let mut mem = fresh_mem();
+    run(&words, &mut st, &mut mem);
+    assert_eq!(st.nzcv, 0b0010, "fccmp AL 3.0 vs 2.0 must be GT");
+    // cond=NE with Z=1 (cmp x0,x0) -> not taken: NZCV = imm4.
+    let words = [
+        synth::add_shifted(true, true, true, 0, 0, 31), // subs xzr, x0, x0 -> Z=1
+        fccmp(1, 0b0101),
+        synth::ret(),
+    ];
+    let mut st = GuestState::default();
+    st.v[0] = u128::from(3.0f64.to_bits());
+    st.v[1] = u128::from(2.0f64.to_bits());
+    let mut mem = fresh_mem();
+    run(&words, &mut st, &mut mem);
+    assert_eq!(st.nzcv, 0b0101, "fccmp not-taken must install imm4 NZCV");
+}
+
+#[test]
 fn exclusive_ldxr_stxr_refcount_loop() {
     // ldxr x9,[x8]; add x9,x9,#1; stxr w10,x9,[x8]; cbnz w10,retry; ret
     // (the exact refcount-increment shape from NodeMobile init).

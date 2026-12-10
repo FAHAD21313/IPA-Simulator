@@ -3696,6 +3696,19 @@ impl CpuBackend for Interpreter {
                                     self.image.mem_copy(regs[0], regs[1], regs[2]);
                                     Some(regs[0])
                                 }
+                                "_memcmp" => {
+                                    let x = self
+                                        .image
+                                        .memory
+                                        .read_bytes(regs[0], regs[2] as usize)
+                                        .unwrap_or_default();
+                                    let y = self
+                                        .image
+                                        .memory
+                                        .read_bytes(regs[1], regs[2] as usize)
+                                        .unwrap_or_default();
+                                    Some(crate::loader::cpp_bytes_cmp(&x, &y) as u64)
+                                }
                                 "_memmove" => {
                                     let bytes = self
                                         .image
@@ -3748,9 +3761,239 @@ impl CpuBackend for Interpreter {
                                     Some(u64::from(r.to_bits()))
                                 }
                                 "_sscanf" => {
-                                    let args: Vec<u64> = regs[2..].to_vec();
+                                    // Darwin variadic: pointer args are
+                                    // stack slots from sp, not registers.
+                                    let args: Vec<u64> = (0..6)
+                                        .map(|i| {
+                                            self.image.memory.read_u64(self.sp + i * 8).unwrap_or(0)
+                                        })
+                                        .collect();
                                     let v = self.image.guest_sscanf(regs[0], regs[1], &args);
                                     Some(v as u64)
+                                }
+                                "_strchr" => {
+                                    let s = self.image.cstring_bytes(regs[0]);
+                                    let ch = regs[1] as u8;
+                                    if ch == 0 {
+                                        Some(regs[0] + s.len() as u64)
+                                    } else {
+                                        Some(match s.iter().position(|&x| x == ch) {
+                                            Some(i) => regs[0] + i as u64,
+                                            None => 0,
+                                        })
+                                    }
+                                }
+                                "_strrchr" => {
+                                    let s = self.image.cstring_bytes(regs[0]);
+                                    let ch = regs[1] as u8;
+                                    if ch == 0 {
+                                        Some(regs[0] + s.len() as u64)
+                                    } else {
+                                        Some(match s.iter().rposition(|&x| x == ch) {
+                                            Some(i) => regs[0] + i as u64,
+                                            None => 0,
+                                        })
+                                    }
+                                }
+                                "_memchr" => {
+                                    let s = self
+                                        .image
+                                        .memory
+                                        .read_bytes(regs[0], regs[2] as usize)
+                                        .unwrap_or_default();
+                                    Some(match s.iter().position(|&x| x == regs[1] as u8) {
+                                        Some(i) => regs[0] + i as u64,
+                                        None => 0,
+                                    })
+                                }
+                                "_strdup" => {
+                                    let s = self.image.cstring_bytes(regs[0]);
+                                    let p = self.image.host_malloc(s.len() as u64 + 1);
+                                    self.image.memory.write_bytes(p, &s).ok();
+                                    self.image.memory.write_bytes(p + s.len() as u64, &[0]).ok();
+                                    Some(p)
+                                }
+                                "_strcpy" => {
+                                    let s = self.image.cstring_bytes(regs[1]);
+                                    self.image.memory.write_bytes(regs[0], &s).ok();
+                                    self.image
+                                        .memory
+                                        .write_bytes(regs[0] + s.len() as u64, &[0])
+                                        .ok();
+                                    Some(regs[0])
+                                }
+                                "_strncpy" => {
+                                    let s = self.image.cstring_bytes(regs[1]);
+                                    let mut buf = vec![0u8; regs[2] as usize];
+                                    let n = s.len().min(regs[2] as usize);
+                                    buf[..n].copy_from_slice(&s[..n]);
+                                    self.image.memory.write_bytes(regs[0], &buf).ok();
+                                    Some(regs[0])
+                                }
+                                "_strcat" => {
+                                    let d = self.image.cstring_bytes(regs[0]);
+                                    let s = self.image.cstring_bytes(regs[1]);
+                                    self.image
+                                        .memory
+                                        .write_bytes(regs[0] + d.len() as u64, &s)
+                                        .ok();
+                                    self.image
+                                        .memory
+                                        .write_bytes(regs[0] + (d.len() + s.len()) as u64, &[0])
+                                        .ok();
+                                    Some(regs[0])
+                                }
+                                "___toupper" | "_toupper" => {
+                                    let c = regs[0] as u32;
+                                    Some(if c < 128 && (c as u8).is_ascii_lowercase() {
+                                        (c - 32) as u64
+                                    } else {
+                                        regs[0]
+                                    })
+                                }
+                                "___tolower" | "_tolower" => {
+                                    let c = regs[0] as u32;
+                                    Some(if c < 128 && (c as u8).is_ascii_uppercase() {
+                                        (c + 32) as u64
+                                    } else {
+                                        regs[0]
+                                    })
+                                }
+                                "_getpid" => Some(u64::from(std::process::id())),
+                                "_getpagesize" => Some(4096),
+                                "_pthread_getspecific" => Some(0),
+                                "_backtrace" => {
+                                    let want = (regs[1] as i64 as i32).max(0) as usize;
+                                    let mut fp = self.x[29];
+                                    let mut n = 0usize;
+                                    while n < want && fp != 0 && n < 1024 {
+                                        let Ok(saved_fp) = self.image.memory.read_u64(fp) else {
+                                            break;
+                                        };
+                                        let Ok(lr) = self.image.memory.read_u64(fp + 8) else {
+                                            break;
+                                        };
+                                        if self
+                                            .image
+                                            .memory
+                                            .write_u64(regs[0] + (n as u64) * 8, lr)
+                                            .is_err()
+                                        {
+                                            break;
+                                        }
+                                        n += 1;
+                                        if saved_fp <= fp {
+                                            break;
+                                        }
+                                        fp = saved_fp;
+                                    }
+                                    Some(n as u64)
+                                }
+                                "_dladdr" => {
+                                    let found = self
+                                        .image
+                                        .exec_ranges
+                                        .iter()
+                                        .find(|&&(lo, hi)| regs[0] >= lo && regs[0] < hi)
+                                        .copied();
+                                    match found {
+                                        Some((lo, _hi)) => {
+                                            let name =
+                                                self.image.executable_name().as_bytes().to_vec();
+                                            let fname =
+                                                self.image.host_malloc(name.len() as u64 + 1);
+                                            self.image.memory.write_bytes(fname, &name).ok();
+                                            self.image
+                                                .memory
+                                                .write_bytes(fname + name.len() as u64, &[0])
+                                                .ok();
+                                            self.image.memory.write_u64(regs[1], fname).ok();
+                                            self.image.memory.write_u64(regs[1] + 8, lo).ok();
+                                            self.image.memory.write_u64(regs[1] + 16, 0).ok();
+                                            self.image.memory.write_u64(regs[1] + 24, 0).ok();
+                                            Some(1)
+                                        }
+                                        None => Some(0),
+                                    }
+                                }
+                                "_printf" | "_fprintf" => {
+                                    let fmt_va = if action_symbol == "_printf" {
+                                        regs[0]
+                                    } else {
+                                        regs[1]
+                                    };
+                                    let fmt = self.image.cstring_bytes(fmt_va);
+                                    let (ints, fps) =
+                                        crate::loader::darwin_varargs(&self.image, self.sp, &fmt);
+                                    let bytes = crate::loader::format_guest_printf(
+                                        &fmt,
+                                        &ints,
+                                        &fps,
+                                        &|p| self.image.cstring_bytes(p),
+                                    );
+                                    eprint!("{}", String::from_utf8_lossy(&bytes));
+                                    Some(bytes.len() as u64)
+                                }
+                                "_sprintf" => {
+                                    let fmt = self.image.cstring_bytes(regs[1]);
+                                    let (ints, fps) =
+                                        crate::loader::darwin_varargs(&self.image, self.sp, &fmt);
+                                    let bytes = crate::loader::format_guest_printf(
+                                        &fmt,
+                                        &ints,
+                                        &fps,
+                                        &|p| self.image.cstring_bytes(p),
+                                    );
+                                    self.image.memory.write_bytes(regs[0], &bytes).ok();
+                                    self.image
+                                        .memory
+                                        .write_bytes(regs[0] + bytes.len() as u64, &[0])
+                                        .ok();
+                                    Some(bytes.len() as u64)
+                                }
+                                "_snprintf" => {
+                                    let fmt = self.image.cstring_bytes(regs[2]);
+                                    let (ints, fps) =
+                                        crate::loader::darwin_varargs(&self.image, self.sp, &fmt);
+                                    let bytes = crate::loader::format_guest_printf(
+                                        &fmt,
+                                        &ints,
+                                        &fps,
+                                        &|p| self.image.cstring_bytes(p),
+                                    );
+                                    if regs[1] > 0 {
+                                        let n = (bytes.len()).min((regs[1] - 1) as usize);
+                                        self.image.memory.write_bytes(regs[0], &bytes[..n]).ok();
+                                        self.image
+                                            .memory
+                                            .write_bytes(regs[0] + n as u64, &[0])
+                                            .ok();
+                                    }
+                                    Some(bytes.len() as u64)
+                                }
+                                "_fflush" => Some(0),
+                                "_puts" => {
+                                    let s = self.image.cstring_bytes(regs[0]);
+                                    eprintln!("{}", String::from_utf8_lossy(&s));
+                                    Some(0)
+                                }
+                                "_fputs" => {
+                                    let s = self.image.cstring_bytes(regs[0]);
+                                    eprint!("{}", String::from_utf8_lossy(&s));
+                                    Some(0)
+                                }
+                                "_putchar" => {
+                                    eprint!("{}", regs[0] as u8 as char);
+                                    Some(regs[0] & 0xFF)
+                                }
+                                "_fwrite" => {
+                                    let bytes = self
+                                        .image
+                                        .memory
+                                        .read_bytes(regs[0], (regs[1] * regs[2]) as usize)
+                                        .unwrap_or_default();
+                                    eprint!("{}", String::from_utf8_lossy(&bytes));
+                                    Some(regs[2])
                                 }
                                 "_mach_timebase_info" => {
                                     self.image
@@ -3781,6 +4024,12 @@ impl CpuBackend for Interpreter {
                                 | "_pthread_cond_signal"
                                 | "_pthread_cond_broadcast"
                                 | "_pthread_cond_wait" => Some(0),
+                                s if crate::loader::is_iostream_ctor_dtor(s) => {
+                                    if s.contains("6sentryC1") {
+                                        self.image.memory.write_bytes(regs[0] + 8, &[1]).ok();
+                                    }
+                                    Some(regs[0])
+                                }
                                 _ => self.image.cpp_string_call(
                                     action_symbol.as_str(),
                                     &regs,
