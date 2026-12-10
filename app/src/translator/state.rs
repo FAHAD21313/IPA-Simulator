@@ -13,6 +13,8 @@ pub struct GuestState {
     /// NZCV packed as N=8 Z=4 C=2 V=1 (all other bits zero).
     pub nzcv: u32,
     pub pc: u64,
+    /// V0..V31 as host u128s (appended after pc; existing offsets stable).
+    pub v: [u128; 32],
 }
 
 pub(super) const SP_DISP: i32 = std::mem::offset_of!(GuestState, sp) as i32;
@@ -21,6 +23,32 @@ pub(super) const PC_DISP: i32 = std::mem::offset_of!(GuestState, pc) as i32;
 
 pub(super) fn x_disp(reg: u8) -> i32 {
     (u32::from(reg) * 8) as i32
+}
+
+pub(super) const V_OFF: i32 = std::mem::offset_of!(GuestState, v) as i32;
+
+pub(super) fn v_disp(reg: u8) -> i32 {
+    V_OFF + (u32::from(reg) * 16) as i32
+}
+
+/// Load a full 128-bit vector register into host GPR pair (lo=dst_lo).
+pub(super) fn load_v128(buf: &mut CodeBuffer, lo: Reg, hi: Reg, vreg: u8) {
+    buf.mov_from(lo, Operand::Mem(Mem::new(STATE, v_disp(vreg))), OpSize::Q);
+    buf.mov_from(
+        hi,
+        Operand::Mem(Mem::new(STATE, v_disp(vreg) + 8)),
+        OpSize::Q,
+    );
+}
+
+/// Store GPR pair (lo,hi) into a full 128-bit vector register.
+pub(super) fn store_v128(buf: &mut CodeBuffer, vreg: u8, lo: Reg, hi: Reg) {
+    buf.mov_to(Operand::Mem(Mem::new(STATE, v_disp(vreg))), lo, OpSize::Q);
+    buf.mov_to(
+        Operand::Mem(Mem::new(STATE, v_disp(vreg) + 8)),
+        hi,
+        OpSize::Q,
+    );
 }
 
 pub(super) const STATE: Reg = Reg::Rbx;

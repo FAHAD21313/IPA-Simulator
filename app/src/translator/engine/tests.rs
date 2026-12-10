@@ -100,6 +100,44 @@ fn engine_sequential_memory_sum() {
     assert_eq!(st.x[0], (1..=64u64).sum::<u64>());
 }
 
+/// Stack-floor enforcement: setting sp below the floor must fault in
+/// both backends instead of scribbling over image mappings.
+#[test]
+fn stack_floor_enforced_in_both_backends() {
+    use crate::cpu::{CpuBackend, Interpreter};
+    // add sp, x0, x0 with x0=0 -> sp=0 (below floor), then cbz to a
+    // boundary block so the engine loop-top check fires.
+    let words = vec![
+        synth::movz(true, 0, 0, 0),
+        synth::add_shifted(true, false, false, 0, 0, 31), // add sp,x0,x0
+        synth::cbz(true, 2, 0),
+        synth::movz(true, 1, 0, 0),
+        synth::ret(),
+        synth::movz(true, 2, 0, 0),
+        synth::ret(),
+    ];
+    // Interpreter: must fault (memory fault) rather than continue.
+    {
+        let (image, entry) = image_from_words(&words);
+        let mut interp = Interpreter::new(image, entry, None);
+        let err = interp
+            .run_to_first_external()
+            .expect_err("stack floor fault");
+        assert!(err.to_string().contains("memory fault"), "{err}");
+    }
+    // Engine: dispatcher loop-top check must stop with MemoryFault.
+    {
+        let (image, entry) = image_from_words(&words);
+        let mut engine = DynEngine::new(image).expect("engine");
+        let mut st = GuestState::default();
+        let outcome = engine.run(entry, &mut st);
+        assert!(
+            matches!(outcome, EngineOutcome::MemoryFault { .. }),
+            "{outcome}"
+        );
+    }
+}
+
 #[test]
 fn engine_memory_fault_is_precise() {
     // ldr x0,[x1] with x1 far outside the guest span.

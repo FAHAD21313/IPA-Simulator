@@ -110,6 +110,7 @@ pub enum AluOp {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ShiftOp {
     Rol = 0,
+    Ror = 1,
     Shl = 4,
     Shr = 5,
     Sar = 7,
@@ -456,6 +457,150 @@ impl CodeBuffer {
             Operand::Reg(src),
             OpSize::Q,
         );
+    }
+
+    /// Shift by CL (`op reg, cl`). Count is implicit in RCX.
+    pub fn shift_cl(&mut self, op: ShiftOp, dst: Reg, size: OpSize) {
+        let opcode = self.opcode_for(0xD3, size);
+        self.emit_rm(&[opcode], op as u32, Operand::Reg(dst), size);
+    }
+
+    /// `mul r/m` unsigned full multiply: RDX:RAX = RAX * src (width-sized).
+    pub fn mul_reg(&mut self, src: Reg, size: OpSize) {
+        let opcode = self.opcode_for(0xF7, size);
+        self.emit_rm(&[opcode], 4, Operand::Reg(src), size);
+    }
+
+    /// `imul r/m` signed full multiply: RDX:RAX = RAX * src.
+    pub fn imul_full_reg(&mut self, src: Reg, size: OpSize) {
+        let opcode = self.opcode_for(0xF7, size);
+        self.emit_rm(&[opcode], 5, Operand::Reg(src), size);
+    }
+
+    /// `div r/m` unsigned divide of RDX:RAX by src -> RAX quotient.
+    pub fn div_reg(&mut self, src: Reg, size: OpSize) {
+        let opcode = self.opcode_for(0xF7, size);
+        self.emit_rm(&[opcode], 6, Operand::Reg(src), size);
+    }
+
+    /// `idiv r/m` signed divide of RDX:RAX by src -> RAX quotient.
+    pub fn idiv_reg(&mut self, src: Reg, size: OpSize) {
+        let opcode = self.opcode_for(0xF7, size);
+        self.emit_rm(&[opcode], 7, Operand::Reg(src), size);
+    }
+
+    /// `cqo` (64-bit) / `cdq` (32-bit): sign-extend RAX/EAX into RDX/EDX.
+    pub fn cqo(&mut self, size: OpSize) {
+        if size == OpSize::Q {
+            self.emit_u8(0x48);
+        }
+        self.emit_u8(0x99);
+    }
+
+    /// `neg r/m` (group-3 /3).
+    pub fn neg_reg(&mut self, dst: Reg, size: OpSize) {
+        let opcode = self.opcode_for(0xF7, size);
+        self.emit_rm(&[opcode], 3, Operand::Reg(dst), size);
+    }
+
+    // ---- SSE scalar / packed helpers (prefix, opcode, reg, rm) ----
+    fn emit_sse(&mut self, prefix: u8, opcode: u8, reg_field: u32, rm: Operand, w: bool) {
+        let info = rm_info(reg_field, &rm);
+        if prefix != 0 {
+            self.emit_u8(prefix);
+        }
+        self.emit_rex(w, OpSize::D, info.rex_r, info.rex_x, info.rex_b);
+        self.emit(&[0x0F, opcode]);
+        self.emit(&info.bytes);
+    }
+
+    /// Scalar move load into XMM reg (index via `dst.idx()`).
+    pub fn movss_load(&mut self, dst: Reg, src: Operand) {
+        self.emit_sse(0xF3, 0x10, dst.idx(), src, false);
+    }
+    pub fn movsd_load(&mut self, dst: Reg, src: Operand) {
+        self.emit_sse(0xF2, 0x10, dst.idx(), src, false);
+    }
+    pub fn movups_load(&mut self, dst: Reg, src: Operand) {
+        self.emit_sse(0x00, 0x10, dst.idx(), src, false);
+    }
+    pub fn movss_store(&mut self, dst: Operand, src: Reg) {
+        self.emit_sse(0xF3, 0x11, src.idx(), dst, false);
+    }
+    pub fn movsd_store(&mut self, dst: Operand, src: Reg) {
+        self.emit_sse(0xF2, 0x11, src.idx(), dst, false);
+    }
+    pub fn movups_store(&mut self, dst: Operand, src: Reg) {
+        self.emit_sse(0x00, 0x11, src.idx(), dst, false);
+    }
+    /// Scalar FP arithmetic: `op dst, src` (dst is XMM reg, src XMM/mem).
+    pub fn fp_arith(&mut self, prefix: u8, opcode: u8, dst: Reg, src: Operand) {
+        self.emit_sse(prefix, opcode, dst.idx(), src, false);
+    }
+    pub fn pxor(&mut self, dst: Reg, src: Reg) {
+        self.emit_sse(0x66, 0xEF, src.idx(), Operand::Reg(dst), false);
+    }
+    pub fn xorps(&mut self, dst: Reg, src: Operand) {
+        self.emit_sse(0x00, 0x57, dst.idx(), src, false);
+    }
+    /// `ucomiss/comisd xmm, xmm/mem` (prefix 0 = SS, 0x66 = SD).
+    pub fn comiss(&mut self, a: Reg, b: Operand, is_double: bool) {
+        self.emit_sse(if is_double { 0x66 } else { 0x00 }, 0x2F, a.idx(), b, false);
+    }
+    pub fn ucomiss(&mut self, a: Reg, b: Operand, is_double: bool) {
+        self.emit_sse(if is_double { 0x66 } else { 0x00 }, 0x2E, a.idx(), b, false);
+    }
+    /// `cvtss2sd/cvtsd2ss dst_xmm, src_xmm`.
+    pub fn cvtss2sd(&mut self, dst: Reg, src: Reg) {
+        self.emit_sse(0xF3, 0x5A, dst.idx(), Operand::Reg(src), false);
+    }
+    pub fn cvtsd2ss(&mut self, dst: Reg, src: Reg) {
+        self.emit_sse(0xF2, 0x5A, dst.idx(), Operand::Reg(src), false);
+    }
+    /// `cvtsi2ss/cvtsi2sd dst_xmm, src_gpr/mem` (`w` for 64-bit source).
+    pub fn cvtsi2ss(&mut self, dst: Reg, src: Operand, w: bool) {
+        self.emit_sse(0xF3, 0x2A, dst.idx(), src, w);
+    }
+    pub fn cvtsi2sd(&mut self, dst: Reg, src: Operand, w: bool) {
+        self.emit_sse(0xF2, 0x2A, dst.idx(), src, w);
+    }
+    /// `cvttss2si/cvttsd2si dst_gpr, src_xmm` (truncate).
+    pub fn cvttss2si(&mut self, dst: Reg, src: Operand, w: bool) {
+        self.emit_sse(0xF3, 0x2C, dst.idx(), src, w);
+    }
+    pub fn cvttsd2si(&mut self, dst: Reg, src: Operand, w: bool) {
+        self.emit_sse(0xF2, 0x2C, dst.idx(), src, w);
+    }
+    /// `cvtss2si/cvtsd2si dst_gpr, src_xmm` (round nearest-even).
+    pub fn cvtss2si(&mut self, dst: Reg, src: Operand, w: bool) {
+        self.emit_sse(0xF3, 0x2D, dst.idx(), src, w);
+    }
+    pub fn cvtsd2si(&mut self, dst: Reg, src: Operand, w: bool) {
+        self.emit_sse(0xF2, 0x2D, dst.idx(), src, w);
+    }
+    /// `roundss/roundsd dst, src, imm8` (imm: 0=N 1=down 2=up 3=trunc).
+    pub fn roundss(&mut self, dst: Reg, src: Operand, imm8: u8) {
+        let info = rm_info(dst.idx(), &src);
+        self.emit_u8(0xF3);
+        self.emit_rex(false, OpSize::D, info.rex_r, info.rex_x, info.rex_b);
+        self.emit(&[0x0F, 0x3A, 0x0B]);
+        self.emit(&info.bytes);
+        self.emit_u8(imm8);
+    }
+    pub fn roundsd(&mut self, dst: Reg, src: Operand, imm8: u8) {
+        let info = rm_info(dst.idx(), &src);
+        self.emit_u8(0xF2);
+        self.emit_rex(false, OpSize::D, info.rex_r, info.rex_x, info.rex_b);
+        self.emit(&[0x0F, 0x3A, 0x0B]);
+        self.emit(&info.bytes);
+        self.emit_u8(imm8);
+    }
+    /// `movq xmm, gpr` / `movq gpr, xmm` (64-bit) and `movd` (32-bit, w=false).
+    pub fn movq_xmm_gpr(&mut self, dst: Reg, src: Reg, w: bool) {
+        self.emit_sse(0x66, 0x6E, dst.idx(), Operand::Reg(src), w);
+    }
+    pub fn movq_gpr_xmm(&mut self, dst: Reg, src: Reg, w: bool) {
+        self.emit_sse(0x66, 0x7E, src.idx(), Operand::Reg(dst), w);
     }
 
     pub fn push_reg(&mut self, r: Reg) {

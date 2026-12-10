@@ -161,10 +161,74 @@ pub enum Decoded {
         rn: u8,
         rt: u8,
         fp: bool,
+        /// Access size in bytes (FP 128-bit forms use 16 with size_log2=0).
+        access: u32,
+    },
+    LoadPair {
+        fp: bool,
+        load: bool,
+        /// Operand access size in bytes (LDPSW: 4, sign-extended to 64).
+        access: u32,
+        ldpsw: bool,
+        /// 1 = post-index, 3 = pre-index, 2 = signed offset.
+        mode: u32,
+        /// Signed byte offset (imm7 already scaled).
+        offset: i64,
+        rn: u8,
+        rt: u8,
+        rt2: u8,
+    },
+    Bitfield {
+        sf: bool,
+        opc: u32,
+        immr: u32,
+        imms: u32,
+        rn: u8,
+        rd: u8,
+    },
+    Extr {
+        sf: bool,
+        rm: u8,
+        imms: u32,
+        rn: u8,
+        rd: u8,
+    },
+    Ccmp {
+        sf: bool,
+        is_add: bool,
+        imm_form: bool,
+        rm_or_imm5: u32,
+        cond: u32,
+        nzcv_imm: u32,
+        rn: u8,
+    },
+    Dp2Source {
+        sf: bool,
+        opcode: u32,
+        rm: u8,
+        rn: u8,
+        rd: u8,
+    },
+    MulHigh {
+        signed: bool,
+        rm: u8,
+        rn: u8,
+        rd: u8,
+    },
+    LoadStoreRegOffset {
+        kind: LdStKind,
+        access: u32,
+        rm: u8,
+        option: u32,
+        shift: u32,
+        rn: u8,
+        rt: u8,
+        fp: bool,
     },
     LoadStoreUnscaled {
         size_log2: u32,
         kind: LdStKind,
+        access: u32,
         imm9: i64,
         /// 0 = unscaled offset (only form the slice lowers).
         mode: u32,
@@ -193,6 +257,18 @@ impl std::fmt::Display for DecodeError {
                 write!(f, "reserved instruction encoding 0x{word:08x}: {why}")
             }
         }
+    }
+}
+
+/// FP scalar transfer access size in bytes by (size, opc), mirroring the
+/// reference interpreter's `scalar_io_fp` table.
+fn fp_access(size_log2: u32, opc: u32) -> u32 {
+    match (size_log2, opc) {
+        (0, 0) | (0, 1) => 1,
+        (0, _) => 16,
+        (1, _) => 2,
+        (2, _) => 4,
+        _ => 8,
     }
 }
 
@@ -272,6 +348,58 @@ pub fn decode(word: u32) -> Result<Decoded, DecodeError> {
             sub: word >> 30 & 1 == 1,
             set_flags: word >> 29 & 1 == 1,
             imm: imm12 << (sh * 12),
+            rn,
+            rd,
+        });
+    }
+
+    // Bitfield moves: sf opc(2) 100110 N immr imms Rn Rd
+    if word & 0x1F80_0000 == 0x1300_0000 {
+        let opc = (word >> 29) & 0x3;
+        let n = word >> 22 & 1;
+        let immr = (word >> 16) & 0x3F;
+        let imms = (word >> 10) & 0x3F;
+        if n != u32::from(sf) || opc == 3 {
+            return Err(DecodeError::Reserved {
+                word,
+                why: "bitfield N/opc mismatch",
+            });
+        }
+        if !sf && (immr >> 5 == 1 || imms >> 5 == 1) {
+            return Err(DecodeError::Reserved {
+                word,
+                why: "32-bit bitfield immr/imms must be < 32",
+            });
+        }
+        return Ok(Decoded::Bitfield {
+            sf,
+            opc,
+            immr,
+            imms,
+            rn,
+            rd,
+        });
+    }
+
+    // EXTR: sf 00 100111 N 0 Rm imms Rn Rd
+    if word & 0x1FA0_0000 == 0x1380_0000 {
+        if (word >> 22) & 1 != u32::from(sf) {
+            return Err(DecodeError::Reserved {
+                word,
+                why: "EXTR N must equal sf",
+            });
+        }
+        let imms = (word >> 10) & 0x3F;
+        if !sf && imms >> 5 == 1 {
+            return Err(DecodeError::Reserved {
+                word,
+                why: "32-bit EXTR imms must be < 32",
+            });
+        }
+        return Ok(Decoded::Extr {
+            sf,
+            rm: ((word >> 16) & 0x1F) as u8,
+            imms,
             rn,
             rd,
         });
@@ -360,7 +488,7 @@ pub fn decode(word: u32) -> Result<Decoded, DecodeError> {
     // Multiply-add family: sf 00 11011 xxx Rm o0 Ra Rn Rd
     // (bits 28:21 = 0xD8 MADD, 0xD9 SMADDL, 0xDD UMADDL; 0xDA/0xDE are
     // SMULH/UMULH, left unsupported in this slice).
-    if matches!((word >> 21) & 0xFF, 0xD8 | 0xD9 | 0xDD) {
+    if matches!((word >> 21) & 0xFF, 0xD8..=0xDE) {
         if word >> 29 & 0x3 != 0 {
             return Err(DecodeError::Reserved {
                 word,
@@ -375,6 +503,27 @@ pub fn decode(word: u32) -> Result<Decoded, DecodeError> {
             });
         }
         let sub = word >> 15 & 1 == 1;
+        if grp == 0xDA || grp == 0xDE {
+            let ra = (word >> 10) & 0x1F;
+            if !sf || ra != 31 {
+                return Err(DecodeError::Reserved {
+                    word,
+                    why: "SMULH/UMULH require sf=1 and Ra=XZR",
+                });
+            }
+            return Ok(Decoded::MulHigh {
+                signed: grp == 0xDA,
+                rm: ((word >> 16) & 0x1F) as u8,
+                rn,
+                rd,
+            });
+        }
+        if grp != 0xD8 && grp != 0xD9 && grp != 0xDD {
+            return Err(DecodeError::Reserved {
+                word,
+                why: "reserved multiply group",
+            });
+        }
         return Ok(Decoded::Multiply {
             sf,
             kind: match grp {
@@ -384,6 +533,30 @@ pub fn decode(word: u32) -> Result<Decoded, DecodeError> {
             },
             rm: ((word >> 16) & 0x1F) as u8,
             ra: ((word >> 10) & 0x1F) as u8,
+            rn,
+            rd,
+        });
+    }
+
+    // Conditional compare: sf op S=1 11010010 Rm/imm5 cond o3 Rn nzcv
+    if (word >> 21) & 0xFF == 0xD2 && word >> 29 & 1 == 1 {
+        return Ok(Decoded::Ccmp {
+            sf,
+            is_add: word >> 30 & 1 == 0,
+            imm_form: word >> 11 & 1 == 1,
+            rm_or_imm5: (word >> 16) & 0x1F,
+            cond: (word >> 12) & 0xF,
+            nzcv_imm: word & 0xF,
+            rn,
+        });
+    }
+
+    // Data-processing 2-source: sf 0 0 11010110 Rm opcode Rn Rd
+    if word & 0x7FE0_0000 == 0x1AC0_0000 {
+        return Ok(Decoded::Dp2Source {
+            sf,
+            opcode: (word >> 10) & 0x3F,
+            rm: ((word >> 16) & 0x1F) as u8,
             rn,
             rd,
         });
@@ -482,16 +655,145 @@ pub fn decode(word: u32) -> Result<Decoded, DecodeError> {
         return Ok(Decoded::Hint);
     }
 
+    // Load/store pair (GPR): opc 101 V=0 mode L imm7 Rt2 Rn Rt
+    if word & 0x3E00_0000 == 0x2800_0000 {
+        let opc = (word >> 30) & 0x3;
+        let mode = (word >> 23) & 0x3;
+        if mode == 0 {
+            return Err(DecodeError::Reserved {
+                word,
+                why: "load/store pair mode 00 is not a pair form",
+            });
+        }
+        let (access, ldpsw) = match opc {
+            0 => (4, false),
+            2 => (8, false),
+            3 => (4, true), // LDPSW (load only)
+            _ => {
+                return Err(DecodeError::Reserved {
+                    word,
+                    why: "load/store pair opc=01 is reserved",
+                });
+            }
+        };
+        if ldpsw && (word >> 22) & 1 == 0 {
+            return Err(DecodeError::Reserved {
+                word,
+                why: "LDPSW requires load",
+            });
+        }
+        let imm7 = crate::isa::sign_extend(u64::from((word >> 15) & 0x7F), 7);
+        return Ok(Decoded::LoadPair {
+            fp: false,
+            load: word >> 22 & 1 == 1,
+            access,
+            ldpsw,
+            mode,
+            offset: imm7 * access as i64,
+            rn,
+            rt: rd,
+            rt2: ((word >> 10) & 0x1F) as u8,
+        });
+    }
+
+    // Load/store pair (FP): bits27-25=101, V=1, bit25=0 template.
+    if word >> 27 & 0x7 == 0b101 && word >> 26 & 1 == 1 && word >> 25 & 1 == 0 {
+        let opc = (word >> 30) & 0x3;
+        let mode = (word >> 23) & 0x3;
+        if mode == 0 {
+            return Err(DecodeError::Reserved {
+                word,
+                why: "FP load/store pair mode 00 is reserved",
+            });
+        }
+        let access = match opc {
+            0 => 4,
+            1 => 8,
+            2 => 16,
+            _ => {
+                return Err(DecodeError::Reserved {
+                    word,
+                    why: "FP load/store pair opc=11 is reserved",
+                });
+            }
+        };
+        let imm7 = crate::isa::sign_extend(u64::from((word >> 15) & 0x7F), 7);
+        return Ok(Decoded::LoadPair {
+            fp: true,
+            load: word >> 22 & 1 == 1,
+            access,
+            ldpsw: false,
+            mode,
+            offset: imm7 * access as i64,
+            rn,
+            rt: rd,
+            rt2: ((word >> 10) & 0x1F) as u8,
+        });
+    }
+
     // Load/store unsigned immediate: size 111 V 01 opc imm12 Rn Rt
     if word & 0x3B00_0000 == 0x3900_0000 {
         let size_log2 = word >> 30;
         let opc = (word >> 22) & 0x3;
         let fp = word >> 26 & 1 == 1;
         let imm12 = ((word >> 10) & 0xFFF) as u64;
+        if fp {
+            // FP scalar transfers: access size by (size, opc) incl. 128-bit
+            // forms at size=00 opc=1x; opc lsb selects load.
+            let access = fp_access(size_log2, opc);
+            return Ok(Decoded::LoadStoreUnsigned {
+                size_log2,
+                kind: if opc & 1 == 1 {
+                    LdStKind::LoadZeroExtend
+                } else {
+                    LdStKind::Store
+                },
+                offset: imm12 * access as u64,
+                rn,
+                rt: rd,
+                fp,
+                access,
+            });
+        }
         return Ok(Decoded::LoadStoreUnsigned {
             size_log2,
             kind: ldst_kind(size_log2, opc, word)?,
             offset: imm12 << size_log2,
+            rn,
+            rt: rd,
+            fp,
+            access: 1 << size_log2,
+        });
+    }
+
+    // Load/store register offset: size 111 V 00 opc 1 Rm option S Rn Rt
+    if (word & 0x3F00_0000 == 0x3800_0000 || word & 0x3F00_0000 == 0x3C00_0000)
+        && word >> 21 & 1 == 1
+    {
+        let size_log2 = word >> 30;
+        let opc = (word >> 22) & 0x3;
+        let fp = word >> 26 & 1 == 1;
+        let (kind, access) = if fp {
+            let access = fp_access(size_log2, opc);
+            let kind = if opc & 1 == 1 {
+                LdStKind::LoadZeroExtend
+            } else {
+                LdStKind::Store
+            };
+            (kind, access)
+        } else {
+            (ldst_kind(size_log2, opc, word)?, 1u32 << size_log2)
+        };
+        return Ok(Decoded::LoadStoreRegOffset {
+            kind,
+            access,
+            rm: ((word >> 16) & 0x1F) as u8,
+            option: (word >> 13) & 0x7,
+            shift: if word >> 12 & 1 == 1 {
+                access.trailing_zeros()
+            } else {
+                0
+            },
             rn,
             rt: rd,
             fp,
@@ -502,14 +804,27 @@ pub fn decode(word: u32) -> Result<Decoded, DecodeError> {
     if word & 0x3B20_0000 == 0x3800_0000 && word >> 21 & 1 == 0 {
         let size_log2 = word >> 30;
         let opc = (word >> 22) & 0x3;
+        let fp = word >> 26 & 1 == 1;
+        let (kind, access) = if fp {
+            let access = fp_access(size_log2, opc);
+            let kind = if opc & 1 == 1 {
+                LdStKind::LoadZeroExtend
+            } else {
+                LdStKind::Store
+            };
+            (kind, access)
+        } else {
+            (ldst_kind(size_log2, opc, word)?, 1u32 << size_log2)
+        };
         return Ok(Decoded::LoadStoreUnscaled {
             size_log2,
-            kind: ldst_kind(size_log2, opc, word)?,
+            kind,
+            access,
             imm9: crate::isa::sign_extend(u64::from((word >> 12) & 0x1FF), 9),
             mode: (word >> 10) & 0x3,
             rn,
             rt: rd,
-            fp: word >> 26 & 1 == 1,
+            fp,
         });
     }
 
@@ -634,6 +949,72 @@ pub(crate) mod synth {
             | ((imms & 0x3F) << 10)
             | ((rn & 0x1F) << 5)
             | (rd & 0x1F)
+    }
+    pub fn stp_pair(load: bool, mode: u32, imm7: i32, rt2: u32, rn: u32, rt: u32) -> u32 {
+        (2 << 30)
+            | (0b101 << 27)
+            | (mode << 23)
+            | (u32::from(load) << 22)
+            | (((imm7 as u32) & 0x7F) << 15)
+            | ((rt2 & 0x1F) << 10)
+            | ((rn & 0x1F) << 5)
+            | (rt & 0x1F)
+    }
+    pub fn bitfield(sf: bool, opc: u32, immr: u32, imms: u32, rn: u32, rd: u32) -> u32 {
+        (u32::from(sf) << 31)
+            | ((opc & 3) << 29)
+            | (0b100110 << 23)
+            | (u32::from(sf) << 22)
+            | ((immr & 0x3F) << 16)
+            | ((imms & 0x3F) << 10)
+            | ((rn & 0x1F) << 5)
+            | (rd & 0x1F)
+    }
+    pub fn dp2source(sf: bool, opcode: u32, rm: u32, rn: u32, rd: u32) -> u32 {
+        (u32::from(sf) << 31)
+            | 0x1AC0_0000
+            | ((rm & 0x1F) << 16)
+            | ((opcode & 0x3F) << 10)
+            | ((rn & 0x1F) << 5)
+            | (rd & 0x1F)
+    }
+    pub fn mulhigh(signed: bool, rm: u32, rn: u32, rd: u32) -> u32 {
+        let grp = if signed { 0xDA } else { 0xDE };
+        (1 << 31)
+            | (grp << 21)
+            | ((rm & 0x1F) << 16)
+            | (31 << 10)
+            | ((rn & 0x1F) << 5)
+            | (rd & 0x1F)
+    }
+    pub fn ldst_reg_offset(
+        size_log2: u32,
+        opc: u32,
+        rm: u32,
+        option: u32,
+        shift: bool,
+        rn: u32,
+        rt: u32,
+    ) -> u32 {
+        (size_log2 << 30)
+            | (0b111 << 27)
+            | ((opc & 3) << 22)
+            | (1 << 21)
+            | ((rm & 0x1F) << 16)
+            | ((option & 7) << 13)
+            | (u32::from(shift) << 12)
+            | ((rn & 0x1F) << 5)
+            | (rt & 0x1F)
+    }
+    pub fn ccmp_reg(sf: bool, is_add: bool, rm: u32, cond: u32, rn: u32, nzcv: u32) -> u32 {
+        (u32::from(sf) << 31)
+            | (u32::from(!is_add) << 30)
+            | (1 << 29)
+            | (0xD2 << 21)
+            | ((rm & 0x1F) << 16)
+            | ((cond & 0xF) << 12)
+            | ((rn & 0x1F) << 5)
+            | (nzcv & 0xF)
     }
     pub fn ret() -> u32 {
         0xD65F_03C0

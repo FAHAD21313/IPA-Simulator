@@ -416,6 +416,9 @@ fn translate_instr(
             },
             ..
         } => FlagClass::Producer,
+        Decoded::AddSubExtended {
+            set_flags: true, ..
+        } => FlagClass::Producer,
         Decoded::ShiftedReg {
             kind: ShiftKind::Logical { opc: 3 },
             ..
@@ -615,8 +618,56 @@ fn translate_instr(
             }
             Ok(())
         }
-        Decoded::AddSubExtended { .. } => {
-            Err(unsupported("ADD/SUB extended register (later lowering)"))
+        Decoded::AddSubExtended {
+            sf,
+            sub,
+            set_flags,
+            rm,
+            option,
+            imm3,
+            rn,
+            rd,
+        } => {
+            load_guest_c(buf, &mut ctx.cache, Reg::Rcx, rm, false);
+            match option {
+                0b000 => {
+                    buf.movzx(Reg::Rcx, Operand::Reg(Reg::Rcx), OpSize::B);
+                }
+                0b001 => {
+                    buf.movzx(Reg::Rcx, Operand::Reg(Reg::Rcx), OpSize::W);
+                }
+                0b010 => {
+                    buf.mov_reg(Reg::Rcx, Operand::Reg(Reg::Rcx), OpSize::D);
+                }
+                0b011 => {}
+                0b100 => {
+                    buf.movsx(Reg::Rcx, Operand::Reg(Reg::Rcx), OpSize::B);
+                }
+                0b101 => {
+                    buf.movsx(Reg::Rcx, Operand::Reg(Reg::Rcx), OpSize::W);
+                }
+                0b110 => {
+                    buf.movsxd(Reg::Rcx, Operand::Reg(Reg::Rcx));
+                }
+                _ => {}
+            }
+            if imm3 > 0 {
+                buf.shift_imm(ShiftOp::Shl, Reg::Rcx, imm3 as u8, OpSize::Q);
+            }
+            load_guest_c(buf, &mut ctx.cache, Reg::Rax, rn, !set_flags);
+            let op = if sub { AluOp::Sub } else { AluOp::Add };
+            buf.alu_reg(op, Operand::Reg(Reg::Rax), Reg::Rcx, size(sf));
+            if set_flags {
+                ctx.flags_pending = Some(sub);
+                store_guest(buf, Reg::Rax, rd, false);
+                if rd != 31 {
+                    ctx.cache.note_store(rd, false, Reg::Rax);
+                }
+            } else {
+                store_guest(buf, Reg::Rax, rd, true);
+                ctx.cache.note_store(rd, true, Reg::Rax);
+            }
+            Ok(())
         }
         Decoded::Multiply {
             sf,
@@ -855,90 +906,463 @@ fn translate_instr(
             emit_return_x0(buf);
             Ok(())
         }
-        Decoded::LoadStoreUnsigned {
-            size_log2,
-            kind,
+        Decoded::LoadPair {
+            fp,
+            load,
+            access,
+            ldpsw,
+            mode,
             offset,
+            rn,
+            rt,
+            rt2,
+        } => lower_pair(
+            buf, ctx, pc, idx, fp, load, access, ldpsw, mode, offset, rn, rt, rt2,
+        ),
+        Decoded::Bitfield {
+            sf,
+            opc,
+            immr,
+            imms,
+            rn,
+            rd,
+        } => {
+            let datasize: u32 = if sf { 64 } else { 32 };
+            let w = size(sf);
+            load_guest_c(buf, &mut ctx.cache, Reg::Rax, rn, false);
+            // Helper closures emit inline sequences on rax/rcx/rdx.
+            match opc {
+                0 => {
+                    // UBFM
+                    if imms >= immr {
+                        let width = imms - immr + 1;
+                        if immr > 0 {
+                            buf.shift_imm(ShiftOp::Shr, Reg::Rax, immr as u8, w);
+                        }
+                        emit_and_mask(buf, Reg::Rax, width, sf);
+                    } else {
+                        emit_and_mask(buf, Reg::Rax, imms + 1, sf);
+                        buf.shift_imm(ShiftOp::Shl, Reg::Rax, (datasize - immr) as u8, w);
+                    }
+                }
+                2 => {
+                    // SBFM
+                    if imms >= immr {
+                        let width = imms - immr + 1;
+                        if immr > 0 {
+                            buf.shift_imm(ShiftOp::Shr, Reg::Rax, immr as u8, w);
+                        }
+                        emit_and_mask(buf, Reg::Rax, width, sf);
+                        if width < datasize {
+                            buf.shift_imm(ShiftOp::Shl, Reg::Rax, (datasize - width) as u8, w);
+                            buf.shift_imm(ShiftOp::Sar, Reg::Rax, (datasize - width) as u8, w);
+                        }
+                    } else {
+                        let width = imms + 1;
+                        let lsb = datasize - immr;
+                        // rdx = sign-fill mask from field sign bit.
+                        buf.mov_reg(Reg::Rdx, Operand::Reg(Reg::Rax), w);
+                        buf.shift_imm(ShiftOp::Shr, Reg::Rdx, imms as u8, w);
+                        buf.alu_imm(AluOp::And, Reg::Rdx, 1, w);
+                        buf.neg_reg(Reg::Rdx, w);
+                        buf.shift_imm(ShiftOp::Shl, Reg::Rdx, (lsb + width) as u8, w);
+                        emit_and_mask(buf, Reg::Rax, width, sf);
+                        buf.shift_imm(ShiftOp::Shl, Reg::Rax, lsb as u8, w);
+                        buf.alu_reg(AluOp::Or, Operand::Reg(Reg::Rax), Reg::Rdx, w);
+                    }
+                }
+                _ => {
+                    // BFM: dst in rdx (loaded before rax is consumed).
+                    load_guest_c(buf, &mut ctx.cache, Reg::Rdx, rd, false);
+                    if imms >= immr {
+                        let width = imms - immr + 1;
+                        buf.mov_reg(Reg::Rcx, Operand::Reg(Reg::Rax), w);
+                        if immr > 0 {
+                            buf.shift_imm(ShiftOp::Shr, Reg::Rcx, immr as u8, w);
+                        }
+                        emit_and_mask(buf, Reg::Rcx, width, sf);
+                        // rdx &= ~mask(width)
+                        buf.mov_imm(Reg::R8, (!mask_for(width, sf)) as i64, OpSize::Q);
+                        buf.alu_reg(AluOp::And, Operand::Reg(Reg::Rdx), Reg::R8, w);
+                        buf.alu_reg(AluOp::Or, Operand::Reg(Reg::Rdx), Reg::Rcx, w);
+                    } else {
+                        let width = imms + 1;
+                        let lsb = datasize - immr;
+                        let full_mask = mask_for(width, sf) << lsb;
+                        buf.mov_reg(Reg::Rcx, Operand::Reg(Reg::Rax), w);
+                        emit_and_mask(buf, Reg::Rcx, width, sf);
+                        buf.shift_imm(ShiftOp::Shl, Reg::Rcx, lsb as u8, w);
+                        buf.mov_imm(Reg::R8, (!full_mask) as i64, OpSize::Q);
+                        buf.alu_reg(AluOp::And, Operand::Reg(Reg::Rdx), Reg::R8, w);
+                        buf.alu_reg(AluOp::Or, Operand::Reg(Reg::Rdx), Reg::Rcx, w);
+                    }
+                    buf.mov_reg(Reg::Rax, Operand::Reg(Reg::Rdx), OpSize::Q);
+                }
+            }
+            store_guest(buf, Reg::Rax, rd, false);
+            if rd != 31 {
+                ctx.cache.note_store(rd, false, Reg::Rax);
+            }
+            Ok(())
+        }
+        Decoded::Extr {
+            sf,
+            rm,
+            imms,
+            rn,
+            rd,
+        } => {
+            load_guest_c(buf, &mut ctx.cache, Reg::Rax, rn, false);
+            if imms > 0 {
+                let datasize: u32 = if sf { 64 } else { 32 };
+                load_guest_c(buf, &mut ctx.cache, Reg::Rcx, rm, false);
+                buf.shift_imm(ShiftOp::Shl, Reg::Rcx, (datasize - imms) as u8, size(sf));
+                buf.shift_imm(ShiftOp::Shr, Reg::Rax, imms as u8, size(sf));
+                buf.alu_reg(AluOp::Or, Operand::Reg(Reg::Rax), Reg::Rcx, size(sf));
+            }
+            store_guest(buf, Reg::Rax, rd, false);
+            if rd != 31 {
+                ctx.cache.note_store(rd, false, Reg::Rax);
+            }
+            Ok(())
+        }
+        Decoded::Ccmp {
+            sf,
+            is_add,
+            imm_form,
+            rm_or_imm5,
+            cond,
+            nzcv_imm,
+            rn,
+        } => {
+            // cmp path materialises flags directly; not-taken path stores
+            // the imm4 NZCV. Both paths leave pending=None afterwards.
+            let cmp_label = 50_000 + (idx as u32) * 2;
+            let done_label = cmp_label + 1;
+            emit_cond_true(buf, cond);
+            ctx.cache.invalidate();
+            buf.test_reg(Operand::Reg(Reg::Rax), Reg::Rax, OpSize::Q);
+            buf.jcc_label(Cc::Ne, cmp_label);
+            buf.mov_imm(Reg::Rax, nzcv_imm as i64, OpSize::D);
+            buf.mov_to(
+                Operand::Mem(Mem::new(STATE, NZCV_DISP)),
+                Reg::Rax,
+                OpSize::D,
+            );
+            buf.jmp_label(done_label);
+            buf.mark_label(cmp_label);
+            load_guest_c(buf, &mut ctx.cache, Reg::Rax, rn, false);
+            if imm_form {
+                buf.mov_imm(Reg::Rcx, rm_or_imm5 as i64, OpSize::Q);
+            } else {
+                load_guest_c(buf, &mut ctx.cache, Reg::Rcx, rm_or_imm5 as u8, false);
+            }
+            let op = if is_add { AluOp::Add } else { AluOp::Sub };
+            buf.alu_reg(op, Operand::Reg(Reg::Rax), Reg::Rcx, size(sf));
+            emit_capture_flags(buf, !is_add);
+            ctx.flags_pending = None;
+            buf.mark_label(done_label);
+            Ok(())
+        }
+        Decoded::Dp2Source {
+            sf,
+            opcode,
+            rm,
+            rn,
+            rd,
+        } => {
+            load_guest_c(buf, &mut ctx.cache, Reg::Rax, rn, false);
+            load_guest_c(buf, &mut ctx.cache, Reg::Rcx, rm, false);
+            let w = size(sf);
+            let done_label = 60_000 + (idx as u32) * 4;
+            let do_op_label = done_label + 1;
+            match opcode {
+                0b000010 => {
+                    // UDIV: div by zero -> 0.
+                    buf.test_reg(Operand::Reg(Reg::Rcx), Reg::Rcx, w);
+                    buf.jcc_label(Cc::Ne, do_op_label);
+                    buf.alu_reg(AluOp::Xor, Operand::Reg(Reg::Rax), Reg::Rax, w);
+                    buf.jmp_label(done_label);
+                    buf.mark_label(do_op_label);
+                    buf.alu_reg(AluOp::Xor, Operand::Reg(Reg::Rdx), Reg::Rdx, w);
+                    buf.div_reg(Reg::Rcx, w);
+                }
+                0b000011 => {
+                    // SDIV: div by zero -> 0; INT_MIN/-1 wraps to INT_MIN.
+                    buf.test_reg(Operand::Reg(Reg::Rcx), Reg::Rcx, w);
+                    buf.jcc_label(Cc::Ne, do_op_label);
+                    buf.alu_reg(AluOp::Xor, Operand::Reg(Reg::Rax), Reg::Rax, w);
+                    buf.jmp_label(done_label);
+                    buf.mark_label(do_op_label);
+                    // overflow guard: divisor == -1 and dividend == INT_MIN
+                    let guard_label = done_label + 2;
+                    buf.alu_imm(AluOp::Cmp, Reg::Rcx, -1, w);
+                    buf.jcc_label(Cc::Ne, guard_label);
+                    if sf {
+                        buf.mov_imm(Reg::Rdx, i64::MIN, OpSize::Q);
+                    } else {
+                        buf.mov_imm(Reg::Rdx, i32::MIN as i64, OpSize::Q);
+                    }
+                    buf.alu_reg(AluOp::Cmp, Operand::Reg(Reg::Rax), Reg::Rdx, w);
+                    buf.jcc_label(Cc::Ne, guard_label);
+                    buf.mov_reg(Reg::Rax, Operand::Reg(Reg::Rdx), OpSize::Q);
+                    buf.jmp_label(done_label);
+                    buf.mark_label(guard_label);
+                    buf.cqo(w);
+                    buf.idiv_reg(Reg::Rcx, w);
+                }
+                0b001000 | 0b001001 | 0b001010 | 0b001011 => {
+                    // Variable shifts: count = rm & (width-1) in CL.
+                    let shift_mask: i64 = if sf { 63 } else { 31 };
+                    buf.alu_imm(AluOp::And, Reg::Rcx, shift_mask, OpSize::Q);
+                    let sop = match opcode {
+                        0b001000 => ShiftOp::Shl,
+                        0b001001 => ShiftOp::Shr,
+                        0b001010 => ShiftOp::Sar,
+                        _ => ShiftOp::Ror,
+                    };
+                    buf.shift_cl(sop, Reg::Rax, w);
+                }
+                _ => {
+                    return Err(unsupported(
+                        "data-processing 2-source opcode (CRC etc. not in slice)",
+                    ));
+                }
+            }
+            buf.mark_label(done_label);
+            store_guest(buf, Reg::Rax, rd, false);
+            if rd != 31 {
+                ctx.cache.note_store(rd, false, Reg::Rax);
+            }
+            Ok(())
+        }
+        Decoded::MulHigh { signed, rm, rn, rd } => {
+            load_guest_c(buf, &mut ctx.cache, Reg::Rax, rn, false);
+            load_guest_c(buf, &mut ctx.cache, Reg::Rcx, rm, false);
+            if signed {
+                buf.imul_full_reg(Reg::Rcx, OpSize::Q);
+            } else {
+                buf.mul_reg(Reg::Rcx, OpSize::Q);
+            }
+            buf.mov_reg(Reg::Rax, Operand::Reg(Reg::Rdx), OpSize::Q);
+            store_guest(buf, Reg::Rax, rd, false);
+            if rd != 31 {
+                ctx.cache.note_store(rd, false, Reg::Rax);
+            }
+            Ok(())
+        }
+        Decoded::LoadStoreRegOffset {
+            kind,
+            access,
+            rm,
+            option,
+            shift,
             rn,
             rt,
             fp,
         } => {
             if fp {
-                return Err(unsupported("FP/SIMD load/store in baseline slice"));
+                return Err(unsupported("FP/SIMD register-offset load/store in slice"));
             }
-            lower_ldst(buf, ctx, pc, idx, size_log2, kind, rn, rt, offset as i64)
+            // Offset register into rcx (extended per option, then << shift).
+            load_guest_c(buf, &mut ctx.cache, Reg::Rcx, rm, false);
+            match option {
+                0b000 | 0b001 => {
+                    // RESERVED/LSL-prefixed forms share the UXTX path below
+                    // for option 011; 000/001 are not valid extend encodings
+                    // for the interpreter-shared path — mirror: only 011 counts
+                    // as plain LSL. 000/001 fall to unsupported in interpreter
+                    // register-offset handling (option match arms).
+                    return Err(unsupported("load/store register-offset option 000/001"));
+                }
+                0b010 => {
+                    buf.mov_reg(Reg::Rcx, Operand::Reg(Reg::Rcx), OpSize::D);
+                } // UXTW
+                0b011 => {} // UXTX (LSL)
+                0b110 => {
+                    buf.movsxd(Reg::Rcx, Operand::Reg(Reg::Rcx));
+                } // SXTW
+                0b111 => {} // SXTX
+                0b000 => unreachable!(),
+                _ => {
+                    return Err(unsupported("load/store register-offset extend option"));
+                }
+            }
+            if shift > 0 {
+                buf.shift_imm(ShiftOp::Shl, Reg::Rcx, shift as u8, OpSize::Q);
+            }
+            load_guest_c(buf, &mut ctx.cache, Reg::Rax, rn, true);
+            buf.alu_reg(AluOp::Add, Operand::Reg(Reg::Rax), Reg::Rcx, OpSize::Q);
+            ctx.cache.invalidate_host(Reg::Rax);
+            lower_ldst_access(buf, ctx, pc, idx, kind, access, rt, false)
         }
-        Decoded::LoadStoreUnscaled {
-            size_log2,
+        Decoded::LoadStoreUnsigned {
             kind,
+            access,
+            offset,
+            rn,
+            rt,
+            fp,
+            ..
+        } => lower_ldst(
+            buf,
+            ctx,
+            pc,
+            idx,
+            kind,
+            access,
+            rn,
+            rt,
+            offset as i64,
+            0,
+            fp,
+        ),
+        Decoded::LoadStoreUnscaled {
+            kind,
+            access,
             imm9,
             mode,
             rn,
             rt,
             fp,
-        } => {
-            if fp {
-                return Err(unsupported("FP/SIMD load/store in baseline slice"));
-            }
-            if mode != 0 {
-                return Err(unsupported("pre/post-index load/store in baseline slice"));
-            }
-            lower_ldst(buf, ctx, pc, idx, size_log2, kind, rn, rt, imm9)
-        }
+            ..
+        } => lower_ldst(buf, ctx, pc, idx, kind, access, rn, rt, imm9, mode, fp),
     }
 }
 
-/// Lower a GPR load/store with a constant signed byte offset from `rn`.
-/// Host address = MEM_BASE + (guest_addr - MEM_VA), computed in rax.
-/// In engine mode with a known memory length, the guest address is
-/// bounds-checked natively first (`(addr - mem_va) <= len - access`,
-/// unsigned, which also rejects below-base wraps); a violation exits via
-/// EXIT_MEMORY_FAULT with `state.pc` set to this instruction.
-#[allow(clippy::too_many_arguments)]
-fn lower_ldst(
+fn mask_for(width: u32, sf: bool) -> u64 {
+    let datasize: u32 = if sf { 64 } else { 32 };
+    if width >= datasize {
+        if sf { u64::MAX } else { 0xFFFF_FFFF }
+    } else {
+        (1u64 << width) - 1
+    }
+}
+
+/// `and reg, mask(width)` using r8 as the immediate temp.
+fn emit_and_mask(buf: &mut CodeBuffer, reg: Reg, width: u32, sf: bool) {
+    let datasize: u32 = if sf { 64 } else { 32 };
+    if width >= datasize {
+        return;
+    }
+    let m = mask_for(width, sf);
+    if sf {
+        buf.mov_imm(Reg::R8, m as i64, OpSize::Q);
+        buf.alu_reg(AluOp::And, Operand::Reg(reg), Reg::R8, OpSize::Q);
+    } else {
+        buf.alu_imm(AluOp::And, reg, m as i64, OpSize::D);
+    }
+}
+
+/// Bounds-check the guest address in rax against `[mem_va, mem_va+len)`:
+/// fault-exits (EXIT_MEMORY_FAULT, pc := this instruction) when the
+/// access footprint would leave the span. Unsigned compare after
+/// subtracting mem_va also rejects below-base wrap-around.
+fn emit_bounds_check(
     buf: &mut CodeBuffer,
     ctx: &mut LowerCtx,
     pc: u64,
     idx: usize,
-    size_log2: u32,
+    footprint: u64,
+) {
+    let Some(mem_len) = ctx.mem_len else { return };
+    debug_assert_eq!(ctx.mode, LowerMode::Engine);
+    let max_off = mem_len.saturating_sub(footprint);
+    ctx.cache.invalidate_host(Reg::Rcx);
+    buf.mov_reg(Reg::Rcx, Operand::Reg(Reg::Rax), OpSize::Q);
+    buf.alu_reg(AluOp::Sub, Operand::Reg(Reg::Rcx), MEM_VA, OpSize::Q);
+    if max_off <= i32::MAX as u64 {
+        buf.alu_imm(AluOp::Cmp, Reg::Rcx, max_off as i64, OpSize::Q);
+    } else {
+        buf.mov_imm(Reg::Rdx, max_off as i64, OpSize::Q);
+        buf.alu_reg(AluOp::Cmp, Operand::Reg(Reg::Rcx), Reg::Rdx, OpSize::Q);
+    }
+    let ok_label = 40_000 + (idx as u32) * 2;
+    buf.jcc_label(Cc::Be, ok_label);
+    ctx.emit_exit_imm(buf, EXIT_MEMORY_FAULT, pc);
+    buf.mark_label(ok_label);
+}
+
+/// Store an FP scalar result held in xmm `src` (Reg idx used as xmm number)
+/// into vector register `vreg`, zeroing the lanes above the access size.
+fn store_fp_scalar_from_xmm(buf: &mut CodeBuffer, vreg: u8, src: Reg, access: u32) {
+    let base = Operand::Mem(Mem::new(STATE, v_disp(vreg)));
+    match access {
+        4 => {
+            buf.movss_store(base, src);
+            buf.pxor(Reg::Rdx, Reg::Rdx);
+            buf.movsd_store(Operand::Mem(Mem::new(STATE, v_disp(vreg) + 4)), Reg::Rdx);
+            buf.movsd_store(Operand::Mem(Mem::new(STATE, v_disp(vreg) + 8)), Reg::Rdx);
+        }
+        8 => {
+            buf.movsd_store(base, src);
+            buf.pxor(Reg::Rdx, Reg::Rdx);
+            buf.movsd_store(Operand::Mem(Mem::new(STATE, v_disp(vreg) + 8)), Reg::Rdx);
+        }
+        _ => {
+            buf.movups_store(base, src);
+        }
+    }
+}
+
+/// Load an FP scalar operand from guest memory into xmm0 (and xmm1 for the
+/// second operand via `second`), returning registers by index convention:
+/// xmm0 = Reg::Rax(idx0), xmm1 = Reg::Rcx(idx1).
+fn fp_load_xmm0(buf: &mut CodeBuffer, addr: Operand, access: u32) {
+    match access {
+        4 => buf.movss_load(Reg::Rax, addr),
+        8 => buf.movsd_load(Reg::Rax, addr),
+        _ => buf.movups_load(Reg::Rax, addr),
+    }
+}
+
+/// Access the guest memory at the host address in rax. Bounds-check,
+/// translate, then perform the transfer. `fp` selects FP scalar transfers
+/// (result in xmm0 for loads; value loaded from v[rt] for stores).
+#[allow(clippy::too_many_arguments)]
+fn lower_ldst_access(
+    buf: &mut CodeBuffer,
+    ctx: &mut LowerCtx,
+    pc: u64,
+    idx: usize,
     kind: LdStKind,
-    rn: u8,
+    access: u32,
     rt: u8,
-    offset: i64,
+    fp: bool,
 ) -> Result<(), TranslateError> {
-    let access = 1usize << size_log2;
+    emit_bounds_check(buf, ctx, pc, idx, access as u64);
+    buf.alu_reg(AluOp::Sub, Operand::Reg(Reg::Rax), MEM_VA, OpSize::Q);
+    buf.alu_reg(AluOp::Add, Operand::Reg(Reg::Rax), MEM_BASE, OpSize::Q);
+    ctx.cache.invalidate_host(Reg::Rax);
+    let addr = Operand::Mem(Mem::new(Reg::Rax, 0));
     let access_size = match access {
         1 => OpSize::B,
         2 => OpSize::W,
         4 => OpSize::D,
         _ => OpSize::Q,
     };
-    load_guest_c(buf, &mut ctx.cache, Reg::Rax, rn, true);
-    if offset != 0 {
-        buf.alu_imm(AluOp::Add, Reg::Rax, offset, OpSize::Q);
-        ctx.cache.invalidate_host(Reg::Rax);
-    }
-    if let Some(mem_len) = ctx.mem_len {
-        debug_assert_eq!(ctx.mode, LowerMode::Engine);
-        let max_off = mem_len.saturating_sub(access as u64);
-        ctx.cache.invalidate_host(Reg::Rcx);
-        buf.mov_reg(Reg::Rcx, Operand::Reg(Reg::Rax), OpSize::Q);
-        buf.alu_reg(AluOp::Sub, Operand::Reg(Reg::Rcx), MEM_VA, OpSize::Q);
-        if max_off <= i32::MAX as u64 {
-            buf.alu_imm(AluOp::Cmp, Reg::Rcx, max_off as i64, OpSize::Q);
-        } else {
-            buf.mov_imm(Reg::Rdx, max_off as i64, OpSize::Q);
-            buf.alu_reg(AluOp::Cmp, Operand::Reg(Reg::Rcx), Reg::Rdx, OpSize::Q);
+    if fp {
+        match kind {
+            LdStKind::Store => {
+                let vaddr = Operand::Mem(Mem::new(STATE, v_disp(rt)));
+                match access {
+                    4 => buf.movss_load(Reg::Rax, vaddr),
+                    8 => buf.movsd_load(Reg::Rax, vaddr),
+                    _ => buf.movups_load(Reg::Rax, vaddr),
+                }
+                match access {
+                    4 => buf.movss_store(addr, Reg::Rax),
+                    8 => buf.movsd_store(addr, Reg::Rax),
+                    _ => buf.movups_store(addr, Reg::Rax),
+                }
+            }
+            _ => {
+                fp_load_xmm0(buf, addr, access);
+                store_fp_scalar_from_xmm(buf, rt, Reg::Rax, access);
+            }
         }
-        let ok_label = 40_000 + (idx as u32) * 2;
-        buf.jcc_label(Cc::Be, ok_label);
-        ctx.emit_exit_imm(buf, EXIT_MEMORY_FAULT, pc);
-        buf.mark_label(ok_label);
+        return Ok(());
     }
-    buf.alu_reg(AluOp::Sub, Operand::Reg(Reg::Rax), MEM_VA, OpSize::Q);
-    buf.alu_reg(AluOp::Add, Operand::Reg(Reg::Rax), MEM_BASE, OpSize::Q);
-    ctx.cache.invalidate_host(Reg::Rax);
-    let addr = Operand::Mem(Mem::new(Reg::Rax, 0));
     match kind {
         LdStKind::Store => {
             load_guest_c(buf, &mut ctx.cache, Reg::Rcx, rt, false);
@@ -966,6 +1390,168 @@ fn lower_ldst(
                 ctx.cache.note_store(rt, false, Reg::Rcx);
             }
         }
+    }
+    Ok(())
+}
+
+/// Lower a GPR/FP load/store with a constant offset from `rn`.
+/// mode: 0 = offset (no writeback), 1 = post-index, 3 = pre-index.
+#[allow(clippy::too_many_arguments)]
+fn lower_ldst(
+    buf: &mut CodeBuffer,
+    ctx: &mut LowerCtx,
+    pc: u64,
+    idx: usize,
+    kind: LdStKind,
+    access: u32,
+    rn: u8,
+    rt: u8,
+    offset: i64,
+    mode: u32,
+    fp: bool,
+) -> Result<(), TranslateError> {
+    load_guest_c(buf, &mut ctx.cache, Reg::Rax, rn, true);
+    if mode == 1 {
+        buf.mov_reg(Reg::R10, Operand::Reg(Reg::Rax), OpSize::Q);
+    } else if offset != 0 {
+        buf.alu_imm(AluOp::Add, Reg::Rax, offset, OpSize::Q);
+        ctx.cache.invalidate_host(Reg::Rax);
+        if mode == 3 {
+            buf.mov_reg(Reg::R10, Operand::Reg(Reg::Rax), OpSize::Q);
+        }
+    }
+    lower_ldst_access(buf, ctx, pc, idx, kind, access, rt, fp)?;
+    if mode == 3 {
+        store_guest(buf, Reg::R10, rn, true);
+        ctx.cache.invalidate();
+    } else if mode == 1 {
+        buf.mov_reg(Reg::Rax, Operand::Reg(Reg::R10), OpSize::Q);
+        if offset != 0 {
+            buf.alu_imm(AluOp::Add, Reg::Rax, offset, OpSize::Q);
+        }
+        store_guest(buf, Reg::Rax, rn, true);
+        ctx.cache.invalidate();
+    }
+    Ok(())
+}
+
+/// Lower a pair load/store (GPR, LDPSW, or FP).
+#[allow(clippy::too_many_arguments)]
+fn lower_pair(
+    buf: &mut CodeBuffer,
+    ctx: &mut LowerCtx,
+    pc: u64,
+    idx: usize,
+    fp: bool,
+    load: bool,
+    access: u32,
+    ldpsw: bool,
+    mode: u32,
+    offset: i64,
+    rn: u8,
+    rt: u8,
+    rt2: u8,
+) -> Result<(), TranslateError> {
+    let access_size = match access {
+        4 => OpSize::D,
+        8 => OpSize::Q,
+        _ => OpSize::Q, // 16-byte FP via movups below
+    };
+    let footprint = 2 * access as u64;
+    load_guest_c(buf, &mut ctx.cache, Reg::Rax, rn, true);
+    if mode == 1 {
+        buf.mov_reg(Reg::R10, Operand::Reg(Reg::Rax), OpSize::Q);
+    } else if offset != 0 {
+        buf.alu_imm(AluOp::Add, Reg::Rax, offset, OpSize::Q);
+        ctx.cache.invalidate_host(Reg::Rax);
+        if mode == 3 {
+            buf.mov_reg(Reg::R10, Operand::Reg(Reg::Rax), OpSize::Q);
+        }
+    }
+    emit_bounds_check(buf, ctx, pc, idx, footprint);
+    buf.alu_reg(AluOp::Sub, Operand::Reg(Reg::Rax), MEM_VA, OpSize::Q);
+    buf.alu_reg(AluOp::Add, Operand::Reg(Reg::Rax), MEM_BASE, OpSize::Q);
+    ctx.cache.invalidate_host(Reg::Rax);
+    let addr0 = Operand::Mem(Mem::new(Reg::Rax, 0));
+    let addr1 = Operand::Mem(Mem::new(Reg::Rax, access as i32));
+    if load {
+        if fp {
+            match access {
+                4 => {
+                    buf.movss_load(Reg::Rax, addr0);
+                    buf.movss_load(Reg::Rcx, addr1);
+                }
+                8 => {
+                    buf.movsd_load(Reg::Rax, addr0);
+                    buf.movsd_load(Reg::Rcx, addr1);
+                }
+                _ => {
+                    buf.movups_load(Reg::Rax, addr0);
+                    buf.movups_load(Reg::Rcx, addr1);
+                }
+            }
+            store_fp_scalar_from_xmm(buf, rt, Reg::Rax, access);
+            store_fp_scalar_from_xmm(buf, rt2, Reg::Rcx, access);
+        } else if ldpsw {
+            buf.movsxd(Reg::Rcx, addr0);
+            buf.movsxd(Reg::Rdx, addr1);
+            store_guest(buf, Reg::Rcx, rt, false);
+            store_guest(buf, Reg::Rdx, rt2, false);
+            if rt != 31 && rt != rt2 {
+                ctx.cache.note_store(rt, false, Reg::Rcx);
+            }
+            if rt2 != 31 {
+                ctx.cache.note_store(rt2, false, Reg::Rdx);
+            }
+        } else {
+            buf.mov_from(Reg::Rcx, addr0, access_size);
+            buf.mov_from(Reg::Rdx, addr1, access_size);
+            store_guest(buf, Reg::Rcx, rt, false);
+            store_guest(buf, Reg::Rdx, rt2, false);
+            if rt != 31 && rt != rt2 {
+                ctx.cache.note_store(rt, false, Reg::Rcx);
+            }
+            if rt2 != 31 {
+                ctx.cache.note_store(rt2, false, Reg::Rdx);
+            }
+        }
+    } else if fp {
+        match access {
+            4 => {
+                buf.movss_load(Reg::Rax, Operand::Mem(Mem::new(STATE, v_disp(rt))));
+                buf.movss_load(Reg::Rcx, Operand::Mem(Mem::new(STATE, v_disp(rt2))));
+                buf.movss_store(addr0, Reg::Rax);
+                buf.movss_store(addr1, Reg::Rcx);
+            }
+            8 => {
+                buf.movsd_load(Reg::Rax, Operand::Mem(Mem::new(STATE, v_disp(rt))));
+                buf.movsd_load(Reg::Rcx, Operand::Mem(Mem::new(STATE, v_disp(rt2))));
+                buf.movsd_store(addr0, Reg::Rax);
+                buf.movsd_store(addr1, Reg::Rcx);
+            }
+            _ => {
+                buf.movups_load(Reg::Rax, Operand::Mem(Mem::new(STATE, v_disp(rt))));
+                buf.movups_load(Reg::Rcx, Operand::Mem(Mem::new(STATE, v_disp(rt2))));
+                buf.movups_store(addr0, Reg::Rax);
+                buf.movups_store(addr1, Reg::Rcx);
+            }
+        }
+    } else {
+        load_guest_c(buf, &mut ctx.cache, Reg::Rcx, rt, false);
+        load_guest_c(buf, &mut ctx.cache, Reg::Rdx, rt2, false);
+        buf.mov_to(addr0, Reg::Rcx, access_size);
+        buf.mov_to(addr1, Reg::Rdx, access_size);
+    }
+    if mode == 3 {
+        store_guest(buf, Reg::R10, rn, true);
+        ctx.cache.invalidate();
+    } else if mode == 1 {
+        buf.mov_reg(Reg::Rax, Operand::Reg(Reg::R10), OpSize::Q);
+        if offset != 0 {
+            buf.alu_imm(AluOp::Add, Reg::Rax, offset, OpSize::Q);
+        }
+        store_guest(buf, Reg::Rax, rn, true);
+        ctx.cache.invalidate();
     }
     Ok(())
 }
