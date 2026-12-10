@@ -173,3 +173,9 @@ pub const ISLAND_CAPACITY: u64 = 1024 * 1024;
 /// image (see `load_images` layout). Backed by the flat guest allocation;
 /// untouched pages cost no physical memory until the stack descends.
 pub const STACK_RESERVE_BYTES: u64 = 256 * 1024 * 1024;
+
+/// Extra mapped span above the initial stack pointer. dyld places
+/// aux/scratch data above the initial sp, and some guest initializer
+/// code writes just above sp before allocating its frame; the flat
+/// span accommodates that without reaching host-unmapped memory.
+pub const STACK_HEADROOM_BYTES: u64 = 1024 * 1024;

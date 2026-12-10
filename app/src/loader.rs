@@ -5,7 +5,8 @@ use crate::macho::{LinkeditRange, MachO};
 
 pub mod guest_memory;
 pub use guest_memory::{
-    BindInfo, GuestMemory, HEAP_CAPACITY, ISLAND_CAPACITY, STACK_RESERVE_BYTES,
+    BindInfo, GuestMemory, HEAP_CAPACITY, ISLAND_CAPACITY, STACK_HEADROOM_BYTES,
+    STACK_RESERVE_BYTES,
 };
 
 /// Bind symbols that denote data (classes, metaclasses, protocols, ivar
@@ -62,6 +63,283 @@ pub fn is_data_symbol(symbol: &str) -> bool {
     false
 }
 
+/// Format a guest C format string against variadic arguments
+/// (subset: flags/width/precision, h/hh/l/ll/q/z/t/j lengths,
+/// `%d %i %u %x %X %o %c %s %p %f %e %E %g %G %%`). Integer args come
+/// from GPRs, floating args from SIMD/FP registers, each in order.
+/// This is a pure formatter; callers perform the actual output.
+pub fn format_guest_printf(
+    fmt: &[u8],
+    ints: &[u64],
+    fps: &[f64],
+    resolve_str: &dyn Fn(u64) -> Vec<u8>,
+) -> Vec<u8> {
+    let s = String::from_utf8_lossy(fmt).into_owned();
+    let chs: Vec<char> = s.chars().collect();
+    let mut out: Vec<u8> = Vec::new();
+    let mut i = 0usize;
+    let mut ai = 0usize;
+    let mut fi = 0usize;
+    while i < chs.len() {
+        if chs[i] != '%' {
+            let mut buf = [0u8; 4];
+            out.extend_from_slice(chs[i].encode_utf8(&mut buf).as_bytes());
+            i += 1;
+            continue;
+        }
+        i += 1;
+        if i < chs.len() && chs[i] == '%' {
+            out.push(b'%');
+            i += 1;
+            continue;
+        }
+        let mut flags = String::new();
+        while i < chs.len() && matches!(chs[i], '-' | '+' | ' ' | '0' | '#') {
+            flags.push(chs[i]);
+            i += 1;
+        }
+        let mut width: Option<usize> = None;
+        if i < chs.len() && chs[i] == '*' {
+            let wv = ints.get(ai).copied().unwrap_or(0) as i64;
+            width = Some(wv.unsigned_abs() as usize);
+            if wv < 0 && !flags.contains('-') {
+                flags.push('-');
+            }
+            ai += 1;
+            i += 1;
+        } else {
+            let start = i;
+            while i < chs.len() && chs[i].is_ascii_digit() {
+                i += 1;
+            }
+            if i > start {
+                width = chs[start..i].iter().collect::<String>().parse().ok();
+            }
+        }
+        let mut prec: Option<usize> = None;
+        if i < chs.len() && chs[i] == '.' {
+            i += 1;
+            if i < chs.len() && chs[i] == '*' {
+                prec = Some((ints.get(ai).copied().unwrap_or(0) as i64).max(0) as usize);
+                ai += 1;
+                i += 1;
+            } else {
+                let start = i;
+                while i < chs.len() && chs[i].is_ascii_digit() {
+                    i += 1;
+                }
+                prec = Some(
+                    chs[start..i]
+                        .iter()
+                        .collect::<String>()
+                        .parse()
+                        .unwrap_or(0),
+                );
+                if start == i {
+                    prec = Some(0);
+                }
+            }
+        }
+        let mut lenmod = String::new();
+        while i < chs.len() && matches!(chs[i], 'h' | 'l' | 'q' | 'z' | 't' | 'j' | 'L') {
+            lenmod.push(chs[i]);
+            i += 1;
+        }
+        if i >= chs.len() {
+            break;
+        }
+        let conv = chs[i];
+        i += 1;
+        let left = flags.contains('-');
+        let zero = flags.contains('0') && !left;
+        let plus = flags.contains('+');
+        let space = flags.contains(' ') && !plus;
+        let alt = flags.contains('#');
+        let w = width.unwrap_or(0);
+        let pad = |out: &mut Vec<u8>, text: &[u8], zero_ok: bool| {
+            let cur = text.len();
+            if left {
+                out.extend_from_slice(text);
+                if cur < w {
+                    out.extend(std::iter::repeat_n(b' ', w - cur));
+                }
+            } else if cur >= w {
+                out.extend_from_slice(text);
+            } else if zero && zero_ok {
+                let zeros = w - cur;
+                let mut split = 0usize;
+                if !text.is_empty() && (text[0] == b'-' || text[0] == b'+' || text[0] == b' ') {
+                    split = 1;
+                }
+                if text.len() > split + 1 && text[split] == b'0' && text[split + 1] == b'x' {
+                    split += 2;
+                }
+                out.extend_from_slice(&text[..split]);
+                out.extend(std::iter::repeat_n(b'0', zeros));
+                out.extend_from_slice(&text[split..]);
+            } else {
+                out.extend(std::iter::repeat_n(b' ', w - cur));
+                out.extend_from_slice(text);
+            }
+        };
+        match conv {
+            'd' | 'i' => {
+                let raw = ints.get(ai).copied().unwrap_or(0);
+                ai += 1;
+                let v: i64 = match lenmod.as_str() {
+                    "hh" => i64::from(raw as u8 as i8),
+                    "h" => i64::from(raw as u16 as i16),
+                    "l" | "ll" | "q" | "z" | "t" | "j" => raw as i64,
+                    _ => i64::from(raw as u32 as i32),
+                };
+                let mut text = format!("{v}");
+                if let Some(p) = prec {
+                    let neg = text.starts_with('-');
+                    let digits = if neg { &text[1..] } else { &text[..] };
+                    let digits = if digits == "0" && p == 0 {
+                        String::new()
+                    } else if digits.len() < p {
+                        format!("{}{digits}", "0".repeat(p - digits.len()))
+                    } else {
+                        digits.to_string()
+                    };
+                    text = format!(
+                        "{}{digits}",
+                        if neg {
+                            "-"
+                        } else if plus {
+                            "+"
+                        } else if space {
+                            " "
+                        } else {
+                            ""
+                        }
+                    );
+                } else if plus {
+                    text = format!("+{text}");
+                } else if space && !text.starts_with('-') {
+                    text = format!(" {text}");
+                }
+                pad(&mut out, text.as_bytes(), prec.is_none());
+            }
+            'u' | 'x' | 'X' | 'o' => {
+                let raw = ints.get(ai).copied().unwrap_or(0);
+                ai += 1;
+                let v: u64 = match lenmod.as_str() {
+                    "hh" => u64::from(raw as u8),
+                    "h" => u64::from(raw as u16),
+                    "l" | "ll" | "q" | "z" | "t" | "j" => raw,
+                    _ => u64::from(raw as u32),
+                };
+                let mut digits = match conv {
+                    'u' => format!("{v}"),
+                    'x' => format!("{v:x}"),
+                    'X' => format!("{v:X}"),
+                    _ => format!("{v:o}"),
+                };
+                if let Some(p) = prec {
+                    if digits == "0" && p == 0 {
+                        digits.clear();
+                    } else if digits.len() < p {
+                        digits = format!("{}{digits}", "0".repeat(p - digits.len()));
+                    }
+                }
+                let mut prefix = String::new();
+                if alt && v != 0 && matches!(conv, 'x' | 'X') {
+                    prefix = if conv == 'x' {
+                        "0x".into()
+                    } else {
+                        "0X".into()
+                    };
+                }
+                if alt && conv == 'o' && !digits.starts_with('0') {
+                    prefix = "0".into();
+                }
+                let text = format!("{prefix}{digits}");
+                pad(&mut out, text.as_bytes(), prec.is_none());
+            }
+            'c' => {
+                let raw = ints.get(ai).copied().unwrap_or(0);
+                ai += 1;
+                pad(&mut out, &[(raw as u8)], false);
+            }
+            's' => {
+                let raw = ints.get(ai).copied().unwrap_or(0);
+                ai += 1;
+                let text: Vec<u8> = if raw == 0 {
+                    b"(null)".to_vec()
+                } else {
+                    resolve_str(raw)
+                };
+                let text = match prec {
+                    Some(p) => text[..text.len().min(p)].to_vec(),
+                    None => text,
+                };
+                pad(&mut out, &text, false);
+            }
+            'p' => {
+                let raw = ints.get(ai).copied().unwrap_or(0);
+                ai += 1;
+                let text = if raw == 0 {
+                    "(nil)".to_string()
+                } else {
+                    format!("0x{raw:x}")
+                };
+                pad(&mut out, text.as_bytes(), false);
+            }
+            'f' | 'F' | 'e' | 'E' | 'g' | 'G' => {
+                let v = fps.get(fi).copied().unwrap_or(0.0);
+                fi += 1;
+                let p = prec.unwrap_or(6);
+                let mut text = match conv {
+                    'f' | 'F' => format!("{v:.p$}"),
+                    'e' | 'E' => {
+                        let s = format!("{v:.p$e}", p = p);
+                        if conv == 'E' { s.to_uppercase() } else { s }
+                    }
+                    _ => {
+                        // C %g: shortest round-trip, trimmed; precision
+                        // semantics approximated with Rust Display/exponent.
+                        let s = format!("{v:.p$e}", p = p.saturating_sub(1));
+                        // fall back to trimmed decimal when exponent form
+                        // would be longer than fixed for moderate values
+                        let fixed = format!("{v:.p$}", p = p.min(6));
+                        if fixed.len() <= s.len() + 2 {
+                            let t = fixed
+                                .trim_end_matches('0')
+                                .trim_end_matches('.')
+                                .to_string();
+                            if t.is_empty() || t == "-" {
+                                "0".to_string()
+                            } else {
+                                t
+                            }
+                        } else if conv == 'G' {
+                            s.to_uppercase()
+                        } else {
+                            s
+                        }
+                    }
+                };
+                if plus && !text.starts_with('-') {
+                    text = format!("+{text}");
+                } else if space && !text.starts_with('-') {
+                    text = format!(" {text}");
+                }
+                if conv == 'F' || conv == 'E' || conv == 'G' {
+                    text = text.to_uppercase();
+                }
+                pad(&mut out, text.as_bytes(), true);
+            }
+            other => {
+                out.push(b'%');
+                out.extend_from_slice(other.to_string().as_bytes());
+            }
+        }
+    }
+    out
+}
+
 /// Lexicographic byte comparison with libc `strcmp` return sign.
 pub fn cpp_bytes_cmp(a: &[u8], b: &[u8]) -> i64 {
     let n = a.len().min(b.len());
@@ -112,6 +390,11 @@ pub fn cpp_string_symbol_known(symbol: &str) -> bool {
             | "6appendERKS5_"
             | "6appendEmc"
             | "9push_backEc"
+            | "6insertEmPKc"
+            | "6insertEmPKcm"
+            | "6insertEmmc"
+            | "5eraseEm"
+            | "5eraseEmm"
             | "5c_strEv"
             | "4dataEv"
             | "4sizeEv"
@@ -745,7 +1028,8 @@ pub fn load_images(
     let stack_top = stack_floor
         .checked_add(STACK_RESERVE_BYTES)
         .ok_or_else(|| malformed(exe))?;
-    let total = usize::try_from(stack_top - base).map_err(|_| malformed(exe))?;
+    let total =
+        usize::try_from(stack_top - base + STACK_HEADROOM_BYTES).map_err(|_| malformed(exe))?;
     let mut data = vec![0u8; total];
 
     for seg in &included {
@@ -818,7 +1102,12 @@ pub fn load_images(
     };
 
     for seg in &macho.segments {
-        if seg.vmsize > 0 && (seg.initprot & 2 == 0 || seg.name == "__DATA_CONST") {
+        // Protection follows the Mach-O initprot write bit. dyld's
+        // post-relocation mprotect of __DATA_CONST is NOT modelled:
+        // real __DATA_CONST segments carry initprot=RW (fixups write
+        // through them pre-freeze here), and the spec fixtures use
+        // __DATA_CONST as writable scratch. Deviation recorded.
+        if seg.vmsize > 0 && seg.initprot & 2 == 0 {
             image
                 .memory
                 .protect_range(seg.vmaddr, seg.vmaddr + seg.vmsize);
@@ -872,7 +1161,7 @@ pub fn load_images(
             image.memory.data[guest_start..guest_start + copy_len].copy_from_slice(bytes);
         }
         for seg in &included {
-            if seg.vmsize > 0 && (seg.initprot & 2 == 0 || seg.name == "__DATA_CONST") {
+            if seg.vmsize > 0 && seg.initprot & 2 == 0 {
                 image
                     .memory
                     .protect_range(seg.vmaddr + slide, seg.vmaddr + slide + seg.vmsize);
@@ -1610,6 +1899,10 @@ impl LoadedImage {
     /// Host `malloc` over the guest heap (bump allocator; freed
     /// blocks are leaked, which is sound for the single-shot guest
     /// process model). Sizes are tracked for `realloc` copies.
+    pub fn executable_name(&self) -> &str {
+        &self.executable_name
+    }
+
     pub fn host_malloc(&mut self, size: u64) -> u64 {
         let size = if size == 0 { 16 } else { size };
         let Some(ptr) = self.alloc(size, 8) else {
@@ -1911,6 +2204,44 @@ impl LoadedImage {
             "9push_backEc" => {
                 let mut cur = self.cpp_string_read(this);
                 cur.push(regs[1] as u8);
+                self.cpp_string_write(this, &cur);
+                Some(this)
+            }
+            "6insertEmPKc" | "6insertEmPKcm" => {
+                let mut cur = self.cpp_string_read(this);
+                let pos = (regs[1] as usize).min(cur.len());
+                let add = if suffix == "6insertEmPKcm" {
+                    self.memory
+                        .read_bytes(regs[2], regs[3] as usize)
+                        .unwrap_or_default()
+                } else {
+                    self.cstring_bytes(regs[2])
+                };
+                let tail = cur.split_off(pos);
+                cur.extend_from_slice(&add);
+                cur.extend_from_slice(&tail);
+                self.cpp_string_write(this, &cur);
+                Some(this)
+            }
+            "6insertEmmc" => {
+                let mut cur = self.cpp_string_read(this);
+                let pos = (regs[1] as usize).min(cur.len());
+                let count = (regs[2] as usize).min(1 << 24);
+                let tail = cur.split_off(pos);
+                cur.resize(cur.len() + count, regs[3] as u8);
+                cur.extend_from_slice(&tail);
+                self.cpp_string_write(this, &cur);
+                Some(this)
+            }
+            "5eraseEm" | "5eraseEmm" => {
+                let mut cur = self.cpp_string_read(this);
+                let pos = (regs[1] as usize).min(cur.len());
+                let end = if suffix == "5eraseEmm" {
+                    (pos + regs[2] as usize).min(cur.len())
+                } else {
+                    cur.len()
+                };
+                cur.drain(pos..end);
                 self.cpp_string_write(this, &cur);
                 Some(this)
             }
@@ -3491,9 +3822,30 @@ impl LoadedImage {
 #[cfg(test)]
 mod tests {
     use super::{
-        CaNode, displaylink_due, flatten_nodes, parse_nominal_name, repair_utf8, timer_next_fire,
+        CaNode, displaylink_due, flatten_nodes, format_guest_printf, parse_nominal_name,
+        repair_utf8, timer_next_fire,
     };
     use std::collections::BTreeMap;
+
+    #[test]
+    fn guest_printf_subset() {
+        let resolve = |p: u64| -> Vec<u8> {
+            match p {
+                7 => b"hi".to_vec(),
+                _ => Vec::new(),
+            }
+        };
+        let out = format_guest_printf(
+            b"%d %05u %x %s %c %f %% %ld %-6s|",
+            &[0xFFFF_FFFFu64, 42, 0xAB, 7, 65, 0xFFFF_FFFF_FFFF_FFFFu64, 7],
+            &[1.5],
+            &resolve,
+        );
+        assert_eq!(
+            String::from_utf8(out).unwrap(),
+            "-1 00042 ab hi A 1.500000 % -1 hi    |"
+        );
+    }
 
     #[test]
     fn nominal_names_from_descriptor_symbols() {
