@@ -44,6 +44,66 @@ pub(super) fn load_guest(buf: &mut CodeBuffer, dst: Reg, greg: u8, sp_aware: boo
     }
 }
 
+/// Single-entry guest-register residency cache for the baseline lowering.
+///
+/// Tracks one guest register whose current value is known to live in a host
+/// register (written by the previous instruction's store). Loads of that
+/// register become a register-register move (or nothing). The cache is
+/// deliberately tiny and conservative: it is invalidated at branch-target
+/// labels (different paths may hold different values), across condition
+/// evaluation (clobbers scratch), and whenever the holding host register
+/// is overwritten. `sp_aware` distinguishes x31-as-SP from x31-as-ZR;
+/// ZR reads never forward.
+#[derive(Debug, Default)]
+pub(super) struct RegCache {
+    resident: Option<(u8, bool, Reg)>, // (greg, sp_aware, host)
+}
+
+impl RegCache {
+    pub(super) fn new() -> Self {
+        Self { resident: None }
+    }
+
+    pub(super) fn invalidate(&mut self) {
+        self.resident = None;
+    }
+
+    pub(super) fn invalidate_host(&mut self, host: Reg) {
+        if self.resident.is_some_and(|(_, _, h)| h == host) {
+            self.resident = None;
+        }
+    }
+
+    /// Record that `host` now holds the just-stored value of `greg`.
+    pub(super) fn note_store(&mut self, greg: u8, sp_aware: bool, host: Reg) {
+        self.resident = Some((greg, sp_aware, host));
+    }
+}
+
+/// Cache-aware guest-register load. Falls back to a memory load on miss.
+pub(super) fn load_guest_c(
+    buf: &mut CodeBuffer,
+    cache: &mut RegCache,
+    dst: Reg,
+    greg: u8,
+    sp_aware: bool,
+) {
+    if let Some((g, sp, h)) = cache.resident {
+        if g == greg && sp == sp_aware && !(greg == 31 && !sp_aware) {
+            if h != dst {
+                buf.mov_reg(dst, Operand::Reg(h), OpSize::Q);
+            }
+            return;
+        }
+        // Loading a different guest register into the resident host
+        // register destroys the cached value.
+        if h == dst {
+            cache.invalidate();
+        }
+    }
+    load_guest(buf, dst, greg, sp_aware);
+}
+
 /// Store host `src` (full 64-bit value) to guest register `greg`.
 /// `sp_aware`: x31 writes SP (otherwise writes to ZR are discarded).
 pub(super) fn store_guest(buf: &mut CodeBuffer, src: Reg, greg: u8, sp_aware: bool) {

@@ -26,9 +26,9 @@ mod state;
 pub use state::GuestState;
 use state::*;
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
-use crate::arm64::{CselKind, Decoded, LdStKind, ShiftKind, decode};
+use crate::arm64::{CselKind, Decoded, LdStKind, MovKind, MulKind, ShiftKind, decode};
 use crate::x86_64::exec_mem::ExecMem;
 use crate::x86_64::{AluOp, Cc, CodeBuffer, Mem, OpSize, Operand, Reg, ShiftOp};
 
@@ -75,7 +75,91 @@ pub struct GuestInstr {
     pub word: u32,
 }
 
-type NativeFn = unsafe extern "system" fn(*mut GuestState, *const u8, u64) -> u64;
+type NativeFn = unsafe extern "system" fn(*mut GuestState, *const u8, u64, u64) -> u64;
+
+/// Engine exit codes returned in rax by engine-mode blocks.
+pub(super) const EXIT_NEXT: u32 = 0;
+pub(super) const EXIT_RETURN: u32 = 1;
+pub(super) const EXIT_INDIRECT: u32 = 2;
+pub(super) const EXIT_MEMORY_FAULT: u32 = 3;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum LowerMode {
+    Legacy,
+    Engine,
+}
+
+/// A `jmp [rip+disp32]` linkage site awaiting slot resolution by the engine.
+#[derive(Debug, Clone, Copy)]
+pub(super) struct SlotSite {
+    /// Offset of the disp32 field within the block's emitted bytes.
+    pub disp_pos: usize,
+    pub target: u64,
+}
+
+/// Per-block lowering context: lazy NZCV, register cache, mode-specific
+/// terminators. See `docs/architecture/translation.md`.
+pub(super) struct LowerCtx {
+    pub mode: LowerMode,
+    /// Producer pending capture: `Some(invert_carry)` while host flags from
+    /// the last flag-setting guest instruction are still live only in the
+    /// CPU flags. Materialised into `state.nzcv` at consumers, before
+    /// clobbering ops, and at every block exit.
+    pub flags_pending: Option<bool>,
+    pub cache: RegCache,
+    /// Guest memory length for bounds-checked accesses (engine mode).
+    pub mem_len: Option<u64>,
+    pub pc_to_label: HashMap<u64, u32>,
+    pub end_label: u32,
+    pub end_pc: u64,
+    pub slot_sites: Vec<SlotSite>,
+    /// Arena host base address (engine mode; epilogue stub lives at +0).
+    pub arena_base: u64,
+    pub block_off: usize,
+}
+
+impl LowerCtx {
+    pub(super) fn flush_flags(&mut self, buf: &mut CodeBuffer) {
+        if let Some(invert) = self.flags_pending.take() {
+            emit_capture_flags(buf, invert);
+            // Capture uses rcx/rdx as temps (rax is preserved).
+            self.cache.invalidate_host(Reg::Rcx);
+            self.cache.invalidate_host(Reg::Rdx);
+        }
+    }
+
+    fn epi_jmp(&self, buf: &mut CodeBuffer) {
+        let cur = self.arena_base + self.block_off as u64 + buf.len() as u64;
+        let rel = self.arena_base as i64 - (cur as i64 + 5);
+        debug_assert!(rel >= i32::MIN as i64 && rel <= i32::MAX as i64);
+        buf.emit_u8(0xE9);
+        buf.emit(&(rel as i32).to_le_bytes());
+    }
+
+    /// Exit to dispatcher with `state.pc := pcval` (immediate form).
+    pub(super) fn emit_exit_imm(&self, buf: &mut CodeBuffer, code: u32, pcval: u64) {
+        buf.mov_imm(Reg::Rax, pcval as i64, OpSize::Q);
+        buf.mov_to(Operand::Mem(Mem::new(STATE, PC_DISP)), Reg::Rax, OpSize::Q);
+        buf.mov_imm(Reg::Rax, code as i64, OpSize::D);
+        self.epi_jmp(buf);
+    }
+
+    /// Exit to dispatcher with `state.pc := rax` (value already in rax).
+    pub(super) fn emit_exit_in_rax(&self, buf: &mut CodeBuffer, code: u32) {
+        buf.mov_to(Operand::Mem(Mem::new(STATE, PC_DISP)), Reg::Rax, OpSize::Q);
+        buf.mov_imm(Reg::Rax, code as i64, OpSize::D);
+        self.epi_jmp(buf);
+    }
+
+    /// Emit `jmp [rip+disp32]` placeholder; engine patches disp32 to a
+    /// linkage slot after arena placement.
+    pub(super) fn emit_slot_jmp(&mut self, buf: &mut CodeBuffer, target: u64) {
+        buf.emit(&[0xFF, 0x25]);
+        let disp_pos = buf.len();
+        buf.emit(&[0, 0, 0, 0]);
+        self.slot_sites.push(SlotSite { disp_pos, target });
+    }
+}
 
 /// A translated block published in RX executable memory.
 pub struct TranslatedBlock {
@@ -105,13 +189,14 @@ impl TranslatedBlock {
         // the caller upholds the mem/state invariants documented above.
         let f: NativeFn = unsafe { std::mem::transmute(self.code.as_ptr()) };
         // SAFETY: as above.
-        unsafe { f(state as *mut GuestState, mem_base, self.mem_va) }
+        unsafe { f(state as *mut GuestState, mem_base, self.mem_va, 0) }
     }
 }
 
 /// Translate a straight-line guest block (with internal branches) to native
 /// x86-64. Branch targets must land inside the block (or exactly at its end,
 /// which exits the block). `guest_mem_va` is the guest VA of `mem_base`.
+/// Legacy contract: returns guest x0 in rax; accesses are unchecked.
 pub fn translate_block(
     instrs: &[GuestInstr],
     guest_mem_va: u64,
@@ -119,12 +204,88 @@ pub fn translate_block(
     if instrs.is_empty() {
         return Err(TranslateError::Empty);
     }
-    let end_label = instrs.len() as u32;
-    let end_pc = instrs.last().unwrap().pc + 4;
-    let mut pc_to_label: HashMap<u64, u32> = HashMap::new();
-    for (i, ins) in instrs.iter().enumerate() {
-        pc_to_label.insert(ins.pc, i as u32);
+    let mut decoded = Vec::with_capacity(instrs.len());
+    for ins in instrs {
+        let d = decode(ins.word).map_err(|e| TranslateError::Decode {
+            pc: ins.pc,
+            word: ins.word,
+            why: e.to_string(),
+        })?;
+        decoded.push((ins.pc, ins.word, d));
     }
+    let lowered = lower_block_inner(
+        &decoded,
+        LowerMode::Legacy,
+        None,
+        0,
+        0,
+        BlockEnd::LegacyFallthrough,
+    )?;
+    let code = ExecMem::publish(&lowered.bytes).map_err(TranslateError::Encode)?;
+    Ok(TranslatedBlock {
+        code,
+        mem_va: guest_mem_va,
+        guest_start: instrs[0].pc,
+    })
+}
+
+/// What follows the last lowered instruction.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum BlockEnd {
+    /// Legacy: fallthrough epilogue returning x0.
+    LegacyFallthrough,
+    /// Engine: slot-jump to the next guest PC (chaining when linked).
+    EngineFallthrough,
+    /// Engine: block already terminated (branch/ret/indirect emitted its
+    /// own exit); nothing follows.
+    EngineTerminated,
+}
+
+pub(super) struct LoweredBlock {
+    pub bytes: Vec<u8>,
+    pub slot_sites: Vec<SlotSite>,
+}
+
+/// Shared lowering core for the legacy block API and the dynamic engine.
+#[allow(clippy::too_many_arguments)]
+pub(super) fn lower_block_inner(
+    instrs: &[(u64, u32, Decoded)],
+    mode: LowerMode,
+    mem_len: Option<u64>,
+    arena_base: u64,
+    block_off: usize,
+    end: BlockEnd,
+) -> Result<LoweredBlock, TranslateError> {
+    if instrs.is_empty() {
+        return Err(TranslateError::Empty);
+    }
+    let end_label = instrs.len() as u32;
+    let end_pc = instrs.last().unwrap().0 + 4;
+    let mut pc_to_label: HashMap<u64, u32> = HashMap::new();
+    for (i, (pc, _, _)) in instrs.iter().enumerate() {
+        pc_to_label.insert(*pc, i as u32);
+    }
+    // Branch-target indices: register cache is invalid at merge points.
+    let mut target_idxs: HashSet<usize> = HashSet::new();
+    for (pc, _, d) in instrs {
+        if let Some(t) = branch_target_of(*pc, *d) {
+            if let Some(&ti) = pc_to_label.get(&t) {
+                target_idxs.insert(ti as usize);
+            }
+        }
+    }
+    let mut ctx = LowerCtx {
+        mode,
+        flags_pending: None,
+        cache: RegCache::new(),
+        mem_len,
+        pc_to_label,
+        end_label,
+        end_pc,
+        slot_sites: Vec::new(),
+        arena_base,
+        block_off,
+    };
     let mut buf = CodeBuffer::new();
     // Prologue (internal calling convention).
     buf.push_reg(STATE);
@@ -142,41 +303,43 @@ pub fn translate_block(
         buf.mov_reg(MEM_BASE, Operand::Reg(Reg::Rsi), OpSize::Q);
         buf.mov_reg(MEM_VA, Operand::Reg(Reg::Rdx), OpSize::Q);
     }
-
-    for (idx, ins) in instrs.iter().enumerate() {
+    for (idx, (pc, word, d)) in instrs.iter().enumerate() {
         buf.mark_label(idx as u32);
-        let pc = ins.pc;
-        let word = ins.word;
-        let decoded = decode(word).map_err(|e| TranslateError::Decode {
-            pc,
-            word,
-            why: e.to_string(),
-        })?;
-        translate_instr(
-            &mut buf,
-            decoded,
-            pc,
-            word,
-            idx,
-            &pc_to_label,
-            end_label,
-            end_pc,
-        )?;
+        if target_idxs.contains(&idx) {
+            ctx.cache.invalidate();
+        }
+        translate_instr(&mut buf, &mut ctx, *d, *pc, *word, idx)?;
     }
-
-    // Fallthrough / branch-to-end exit: pc := end_pc, return x0.
-    buf.mark_label(end_label);
-    buf.mov_imm(Reg::Rax, end_pc as i64, OpSize::Q);
-    buf.mov_to(Operand::Mem(Mem::new(STATE, PC_DISP)), Reg::Rax, OpSize::Q);
-    emit_return_x0(&mut buf);
-
+    match end {
+        BlockEnd::LegacyFallthrough => {
+            ctx.flush_flags(&mut buf);
+            buf.mark_label(end_label);
+            buf.mov_imm(Reg::Rax, end_pc as i64, OpSize::Q);
+            buf.mov_to(Operand::Mem(Mem::new(STATE, PC_DISP)), Reg::Rax, OpSize::Q);
+            emit_return_x0(&mut buf);
+        }
+        BlockEnd::EngineFallthrough => {
+            ctx.flush_flags(&mut buf);
+            ctx.emit_slot_jmp(&mut buf, end_pc);
+        }
+        BlockEnd::EngineTerminated => {}
+    }
     buf.resolve().map_err(TranslateError::Encode)?;
-    let code = ExecMem::publish(buf.as_bytes()).map_err(TranslateError::Encode)?;
-    Ok(TranslatedBlock {
-        code,
-        mem_va: guest_mem_va,
-        guest_start: instrs[0].pc,
+    Ok(LoweredBlock {
+        bytes: buf.as_bytes().to_vec(),
+        slot_sites: ctx.slot_sites,
     })
+}
+
+fn branch_target_of(pc: u64, d: Decoded) -> Option<u64> {
+    let off = match d {
+        Decoded::Branch { imm_words, .. }
+        | Decoded::BranchCond { imm_words, .. }
+        | Decoded::CompareBranch { imm_words, .. }
+        | Decoded::TestBranch { imm_words, .. } => i64::from(imm_words) * 4,
+        _ => return None,
+    };
+    Some(pc.wrapping_add(off as u64))
 }
 
 fn emit_return_x0(buf: &mut CodeBuffer) {
@@ -211,15 +374,79 @@ fn resolve_target(
 #[allow(clippy::too_many_arguments)]
 fn translate_instr(
     buf: &mut CodeBuffer,
+    ctx: &mut LowerCtx,
     d: Decoded,
     pc: u64,
     word: u32,
     idx: usize,
-    pc_to_label: &HashMap<u64, u32>,
-    end_label: u32,
-    end_pc: u64,
 ) -> Result<(), TranslateError> {
     let unsupported = |what: &'static str| TranslateError::Unsupported { pc, word, what };
+
+    // Flag classification at instruction entry (lazy NZCV):
+    // - consumers materialise pending flags first;
+    // - clobberers materialise pending flags before their first
+    //   flag-modifying host op;
+    // - a new producer drops the previous pending capture (dead flags:
+    //   nothing consumed them in between, by construction of the paths);
+    // - neutrals (moves to registers/memory, plain branches) leave both
+    //   host flags and the pending state untouched.
+    enum FlagClass {
+        Consumer,
+        Producer { invert: bool },
+        Clobberer,
+        Neutral,
+    }
+    let class = match &d {
+        Decoded::BranchCond { .. } | Decoded::Csel { .. } => FlagClass::Consumer,
+        Decoded::AddSubImm {
+            set_flags: true,
+            sub,
+            ..
+        } => FlagClass::Producer { invert: *sub },
+        Decoded::LogicalImm { opc: 3, .. } => FlagClass::Producer { invert: false },
+        Decoded::ShiftedReg {
+            kind:
+                ShiftKind::AddSub {
+                    set_flags: true,
+                    sub,
+                },
+            ..
+        } => FlagClass::Producer { invert: *sub },
+        Decoded::ShiftedReg {
+            kind: ShiftKind::Logical { opc: 3 },
+            ..
+        } => FlagClass::Producer { invert: false },
+        Decoded::MovWide {
+            kind: MovKind::Movz,
+            ..
+        }
+        | Decoded::Adr { imm: 0, .. }
+        | Decoded::Branch { .. }
+        | Decoded::BranchReg { .. }
+        | Decoded::Hint => FlagClass::Neutral,
+        _ => FlagClass::Clobberer,
+    };
+    match class {
+        FlagClass::Consumer | FlagClass::Clobberer => ctx.flush_flags(buf),
+        FlagClass::Producer { .. } => {
+            ctx.flags_pending = None;
+        }
+        FlagClass::Neutral => {}
+    }
+
+    // Helper for conditional-boundary exits (engine mode): taken edge via
+    // a local trampoline to a linkage slot; not-taken falls through to the
+    // dispatcher exit for the next guest PC.
+    macro_rules! engine_cond_boundary {
+        ($cc:expr, $target:expr, $next_pc:expr) => {{
+            let tramp = 30_000 + (idx as u32) * 2;
+            buf.jcc_label($cc, tramp);
+            ctx.emit_exit_imm(buf, EXIT_NEXT, $next_pc);
+            buf.mark_label(tramp);
+            ctx.emit_slot_jmp(buf, $target);
+        }};
+    }
+
     match d {
         Decoded::Hint => {
             buf.nop();
@@ -234,21 +461,20 @@ fn translate_instr(
         } => {
             let shifted = u64::from(imm16) << (hw * 16);
             match kind {
-                crate::arm64::MovKind::Movz => {
+                MovKind::Movz => {
                     buf.mov_imm(Reg::Rax, shifted as i64, OpSize::Q);
                 }
-                crate::arm64::MovKind::Movn => {
+                MovKind::Movn => {
                     buf.mov_imm(Reg::Rcx, shifted as i64, OpSize::Q);
                     buf.alu_imm(AluOp::Xor, Reg::Rcx, -1, OpSize::Q);
                     if sf {
                         buf.mov_reg(Reg::Rax, Operand::Reg(Reg::Rcx), OpSize::Q);
                     } else {
-                        // 32-bit MOVN zero-extends the inverted low word.
                         buf.mov_reg(Reg::Rax, Operand::Reg(Reg::Rcx), OpSize::D);
                     }
                 }
-                crate::arm64::MovKind::Movk => {
-                    load_guest(buf, Reg::Rax, rd, false);
+                MovKind::Movk => {
+                    load_guest_c(buf, &mut ctx.cache, Reg::Rax, rd, false);
                     buf.mov_imm(Reg::Rcx, !(0xFFFFu64 << (hw * 16)) as i64, OpSize::Q);
                     buf.alu_reg(AluOp::And, Operand::Reg(Reg::Rax), Reg::Rcx, OpSize::Q);
                     buf.mov_imm(Reg::Rcx, shifted as i64, OpSize::Q);
@@ -259,6 +485,9 @@ fn translate_instr(
                 }
             }
             store_guest(buf, Reg::Rax, rd, false);
+            if rd != 31 {
+                ctx.cache.note_store(rd, false, Reg::Rax);
+            }
             Ok(())
         }
         Decoded::AddSubImm {
@@ -269,7 +498,7 @@ fn translate_instr(
             rn,
             rd,
         } => {
-            load_guest(buf, Reg::Rax, rn, true);
+            load_guest_c(buf, &mut ctx.cache, Reg::Rax, rn, true);
             let op = if sub { AluOp::Sub } else { AluOp::Add };
             if imm <= i32::MAX as u64 {
                 buf.alu_imm(op, Reg::Rax, imm as i64, size(sf));
@@ -278,10 +507,14 @@ fn translate_instr(
                 buf.alu_reg(op, Operand::Reg(Reg::Rax), Reg::Rcx, size(sf));
             }
             if set_flags {
-                emit_capture_flags(buf, sub);
+                ctx.flags_pending = Some(sub);
                 store_guest(buf, Reg::Rax, rd, false);
+                if rd != 31 {
+                    ctx.cache.note_store(rd, false, Reg::Rax);
+                }
             } else {
                 store_guest(buf, Reg::Rax, rd, true);
+                ctx.cache.note_store(rd, true, Reg::Rax);
             }
             Ok(())
         }
@@ -292,7 +525,7 @@ fn translate_instr(
             rn,
             rd,
         } => {
-            load_guest(buf, Reg::Rax, rn, false);
+            load_guest_c(buf, &mut ctx.cache, Reg::Rax, rn, false);
             buf.mov_imm(Reg::Rcx, imm as i64, OpSize::Q);
             let op = match opc {
                 0 | 3 => AluOp::And,
@@ -301,9 +534,12 @@ fn translate_instr(
             };
             buf.alu_reg(op, Operand::Reg(Reg::Rax), Reg::Rcx, size(sf));
             if opc == 3 {
-                emit_capture_flags(buf, false);
+                ctx.flags_pending = Some(false);
             }
             store_guest(buf, Reg::Rax, rd, false);
+            if rd != 31 {
+                ctx.cache.note_store(rd, false, Reg::Rax);
+            }
             Ok(())
         }
         Decoded::ShiftedReg {
@@ -315,9 +551,11 @@ fn translate_instr(
             rn,
             rd,
         } => {
-            // Shifted operand into rcx first (preserves rax for rn load).
-            load_guest(buf, Reg::Rcx, rm, false);
+            load_guest_c(buf, &mut ctx.cache, Reg::Rcx, rm, false);
             let width = if sf { 64 } else { 32 };
+            if imm6 > 0 {
+                ctx.cache.invalidate_host(Reg::Rcx);
+            }
             match shift_type {
                 0 => {
                     if imm6 > 0 {
@@ -362,12 +600,15 @@ fn translate_instr(
                     false,
                 ),
             };
-            load_guest(buf, Reg::Rax, rn, sp_aware);
+            load_guest_c(buf, &mut ctx.cache, Reg::Rax, rn, sp_aware);
             buf.alu_reg(op, Operand::Reg(Reg::Rax), Reg::Rcx, size(sf));
             if set_flags {
-                emit_capture_flags(buf, invert_carry);
+                ctx.flags_pending = Some(invert_carry);
             }
             store_guest(buf, Reg::Rax, rd, sp_aware);
+            if rd != 31 || sp_aware {
+                ctx.cache.note_store(rd, sp_aware, Reg::Rax);
+            }
             Ok(())
         }
         Decoded::AddSubExtended { .. } => {
@@ -381,15 +622,13 @@ fn translate_instr(
             rn,
             rd,
         } => {
-            use crate::arm64::MulKind;
             let (sub, wide) = match kind {
                 MulKind::Madd { sub } => (sub, false),
                 MulKind::Smaddl { sub } => (sub, true),
                 MulKind::Umaddl { sub } => (sub, true),
             };
-            // Accumulator into rdx first (mov doesn't clobber rax/result).
-            load_guest(buf, Reg::Rdx, ra, false);
-            load_guest(buf, Reg::Rax, rn, false);
+            load_guest_c(buf, &mut ctx.cache, Reg::Rdx, ra, false);
+            load_guest_c(buf, &mut ctx.cache, Reg::Rax, rn, false);
             if wide {
                 match kind {
                     MulKind::Smaddl { .. } => {
@@ -398,7 +637,7 @@ fn translate_instr(
                     _ => buf.mov_reg(Reg::Rax, Operand::Reg(Reg::Rax), OpSize::D),
                 }
             }
-            load_guest(buf, Reg::Rcx, rm, false);
+            load_guest_c(buf, &mut ctx.cache, Reg::Rcx, rm, false);
             if wide {
                 match kind {
                     MulKind::Smaddl { .. } => {
@@ -416,6 +655,9 @@ fn translate_instr(
                 buf.alu_reg(AluOp::Add, Operand::Reg(Reg::Rax), Reg::Rdx, w);
             }
             store_guest(buf, Reg::Rax, rd, false);
+            if rd != 31 {
+                ctx.cache.note_store(rd, false, Reg::Rax);
+            }
             Ok(())
         }
         Decoded::Csel {
@@ -429,21 +671,21 @@ fn translate_instr(
             let taken_label = 10_000 + (idx as u32) * 2;
             let done_label = taken_label + 1;
             emit_cond_true(buf, cond);
+            ctx.cache.invalidate();
             buf.test_reg(Operand::Reg(Reg::Rax), Reg::Rax, OpSize::Q);
             buf.jcc_label(Cc::Ne, taken_label);
-            // Not-taken value into rax.
             match kind {
-                CselKind::Sel => load_guest(buf, Reg::Rax, rm, false),
+                CselKind::Sel => load_guest_c(buf, &mut ctx.cache, Reg::Rax, rm, false),
                 CselKind::Inc => {
-                    load_guest(buf, Reg::Rax, rn, false);
+                    load_guest_c(buf, &mut ctx.cache, Reg::Rax, rn, false);
                     buf.alu_imm(AluOp::Add, Reg::Rax, 1, size(sf));
                 }
                 CselKind::Inv => {
-                    load_guest(buf, Reg::Rax, rm, false);
+                    load_guest_c(buf, &mut ctx.cache, Reg::Rax, rm, false);
                     buf.alu_imm(AluOp::Xor, Reg::Rax, -1, size(sf));
                 }
                 CselKind::Neg => {
-                    load_guest(buf, Reg::Rax, rm, false);
+                    load_guest_c(buf, &mut ctx.cache, Reg::Rax, rm, false);
                     buf.alu_imm(AluOp::Xor, Reg::Rax, -1, size(sf));
                     buf.alu_imm(AluOp::Add, Reg::Rax, 1, size(sf));
                 }
@@ -452,15 +694,18 @@ fn translate_instr(
             buf.mark_label(taken_label);
             match kind {
                 CselKind::Sel | CselKind::Inv | CselKind::Neg => {
-                    load_guest(buf, Reg::Rax, rn, false)
+                    load_guest_c(buf, &mut ctx.cache, Reg::Rax, rn, false)
                 }
-                CselKind::Inc => load_guest(buf, Reg::Rax, rm, false),
+                CselKind::Inc => load_guest_c(buf, &mut ctx.cache, Reg::Rax, rm, false),
             }
             buf.mark_label(done_label);
             if !sf {
                 buf.mov_reg(Reg::Rax, Operand::Reg(Reg::Rax), OpSize::D);
             }
             store_guest(buf, Reg::Rax, rd, false);
+            if rd != 31 {
+                ctx.cache.note_store(rd, false, Reg::Rax);
+            }
             Ok(())
         }
         Decoded::Adr { adrp, imm, rd } => {
@@ -475,24 +720,53 @@ fn translate_instr(
                 }
             }
             store_guest(buf, Reg::Rax, rd, false);
+            if rd != 31 {
+                ctx.cache.note_store(rd, false, Reg::Rax);
+            }
             Ok(())
         }
         Decoded::Branch { link, imm_words } => {
             let target = pc.wrapping_add((i64::from(imm_words) * 4) as u64);
-            let label = resolve_target(pc_to_label, end_label, end_pc, pc, target)?;
             if link {
                 buf.mov_imm(Reg::Rax, (pc + 4) as i64, OpSize::Q);
                 store_guest(buf, Reg::Rax, 30, false);
+                ctx.cache.note_store(30, false, Reg::Rax);
             }
-            buf.jmp_label(label);
+            match ctx.mode {
+                LowerMode::Legacy => {
+                    let label =
+                        resolve_target(&ctx.pc_to_label, ctx.end_label, ctx.end_pc, pc, target)?;
+                    ctx.flush_flags(buf);
+                    buf.jmp_label(label);
+                }
+                LowerMode::Engine => {
+                    ctx.flush_flags(buf);
+                    if let Some(&label) = ctx.pc_to_label.get(&target) {
+                        buf.jmp_label(label);
+                    } else {
+                        ctx.emit_slot_jmp(buf, target);
+                    }
+                }
+            }
             Ok(())
         }
         Decoded::BranchCond { cond, imm_words } => {
             let target = pc.wrapping_add((i64::from(imm_words) * 4) as u64);
-            let label = resolve_target(pc_to_label, end_label, end_pc, pc, target)?;
+            let internal = ctx.pc_to_label.get(&target).copied();
             emit_cond_true(buf, cond);
+            ctx.cache.invalidate();
             buf.test_reg(Operand::Reg(Reg::Rax), Reg::Rax, OpSize::Q);
-            buf.jcc_label(Cc::Ne, label);
+            match (ctx.mode, internal) {
+                (_, Some(label)) => buf.jcc_label(Cc::Ne, label),
+                (LowerMode::Engine, None) => {
+                    engine_cond_boundary!(Cc::Ne, target, pc + 4);
+                }
+                (LowerMode::Legacy, None) => {
+                    let label =
+                        resolve_target(&ctx.pc_to_label, ctx.end_label, ctx.end_pc, pc, target)?;
+                    buf.jcc_label(Cc::Ne, label);
+                }
+            }
             Ok(())
         }
         Decoded::CompareBranch {
@@ -502,10 +776,21 @@ fn translate_instr(
             rt,
         } => {
             let target = pc.wrapping_add((i64::from(imm_words) * 4) as u64);
-            let label = resolve_target(pc_to_label, end_label, end_pc, pc, target)?;
-            load_guest(buf, Reg::Rax, rt, false);
+            let internal = ctx.pc_to_label.get(&target).copied();
+            let cc = if nonzero { Cc::Ne } else { Cc::E };
+            load_guest_c(buf, &mut ctx.cache, Reg::Rax, rt, false);
             buf.test_reg(Operand::Reg(Reg::Rax), Reg::Rax, size(sf));
-            buf.jcc_label(if nonzero { Cc::Ne } else { Cc::E }, label);
+            match (ctx.mode, internal) {
+                (_, Some(label)) => buf.jcc_label(cc, label),
+                (LowerMode::Engine, None) => {
+                    engine_cond_boundary!(cc, target, pc + 4);
+                }
+                (LowerMode::Legacy, None) => {
+                    let label =
+                        resolve_target(&ctx.pc_to_label, ctx.end_label, ctx.end_pc, pc, target)?;
+                    buf.jcc_label(cc, label);
+                }
+            }
             Ok(())
         }
         Decoded::TestBranch {
@@ -515,23 +800,53 @@ fn translate_instr(
             rt,
         } => {
             let target = pc.wrapping_add((i64::from(imm_words) * 4) as u64);
-            let label = resolve_target(pc_to_label, end_label, end_pc, pc, target)?;
-            load_guest(buf, Reg::Rax, rt, false);
+            let internal = ctx.pc_to_label.get(&target).copied();
+            let cc = if nonzero { Cc::Ne } else { Cc::E };
+            load_guest_c(buf, &mut ctx.cache, Reg::Rax, rt, false);
             buf.mov_reg(Reg::Rcx, Operand::Reg(Reg::Rax), OpSize::Q);
             if bit > 0 {
                 buf.shift_imm(ShiftOp::Shr, Reg::Rcx, bit as u8, OpSize::Q);
             }
             buf.test_imm(Reg::Rcx, 1, OpSize::Q);
-            buf.jcc_label(if nonzero { Cc::Ne } else { Cc::E }, label);
+            match (ctx.mode, internal) {
+                (_, Some(label)) => buf.jcc_label(cc, label),
+                (LowerMode::Engine, None) => {
+                    engine_cond_boundary!(cc, target, pc + 4);
+                }
+                (LowerMode::Legacy, None) => {
+                    let label =
+                        resolve_target(&ctx.pc_to_label, ctx.end_label, ctx.end_pc, pc, target)?;
+                    buf.jcc_label(cc, label);
+                }
+            }
             Ok(())
         }
-        Decoded::BranchReg { is_ret, rn, .. } => {
+        Decoded::BranchReg { link, is_ret, rn } => {
+            if ctx.mode == LowerMode::Engine {
+                ctx.flush_flags(buf);
+                if is_ret {
+                    let ret_reg = if rn == 31 { 30 } else { rn };
+                    load_guest_c(buf, &mut ctx.cache, Reg::Rax, ret_reg, false);
+                    ctx.emit_exit_in_rax(buf, EXIT_RETURN);
+                } else {
+                    if link {
+                        load_guest_c(buf, &mut ctx.cache, Reg::Rcx, rn, false);
+                        buf.mov_imm(Reg::Rax, (pc + 4) as i64, OpSize::Q);
+                        store_guest(buf, Reg::Rax, 30, false);
+                        buf.mov_reg(Reg::Rax, Operand::Reg(Reg::Rcx), OpSize::Q);
+                    } else {
+                        load_guest_c(buf, &mut ctx.cache, Reg::Rax, rn, false);
+                    }
+                    ctx.emit_exit_in_rax(buf, EXIT_INDIRECT);
+                }
+                return Ok(());
+            }
             if !is_ret {
                 return Err(unsupported("indirect branch BR/BLR in baseline slice"));
             }
-            // RET (interpreter treats Rn=31 as x30; mirror that here).
+            ctx.flush_flags(buf);
             let ret_reg = if rn == 31 { 30 } else { rn };
-            load_guest(buf, Reg::Rax, ret_reg, false);
+            load_guest_c(buf, &mut ctx.cache, Reg::Rax, ret_reg, false);
             buf.mov_to(Operand::Mem(Mem::new(STATE, PC_DISP)), Reg::Rax, OpSize::Q);
             emit_return_x0(buf);
             Ok(())
@@ -547,7 +862,7 @@ fn translate_instr(
             if fp {
                 return Err(unsupported("FP/SIMD load/store in baseline slice"));
             }
-            lower_ldst(buf, size_log2, kind, rn, rt, offset as i64)
+            lower_ldst(buf, ctx, pc, idx, size_log2, kind, rn, rt, offset as i64)
         }
         Decoded::LoadStoreUnscaled {
             size_log2,
@@ -564,15 +879,23 @@ fn translate_instr(
             if mode != 0 {
                 return Err(unsupported("pre/post-index load/store in baseline slice"));
             }
-            lower_ldst(buf, size_log2, kind, rn, rt, imm9)
+            lower_ldst(buf, ctx, pc, idx, size_log2, kind, rn, rt, imm9)
         }
     }
 }
 
 /// Lower a GPR load/store with a constant signed byte offset from `rn`.
 /// Host address = MEM_BASE + (guest_addr - MEM_VA), computed in rax.
+/// In engine mode with a known memory length, the guest address is
+/// bounds-checked natively first (`(addr - mem_va) <= len - access`,
+/// unsigned, which also rejects below-base wraps); a violation exits via
+/// EXIT_MEMORY_FAULT with `state.pc` set to this instruction.
+#[allow(clippy::too_many_arguments)]
 fn lower_ldst(
     buf: &mut CodeBuffer,
+    ctx: &mut LowerCtx,
+    pc: u64,
+    idx: usize,
     size_log2: u32,
     kind: LdStKind,
     rn: u8,
@@ -586,18 +909,35 @@ fn lower_ldst(
         4 => OpSize::D,
         _ => OpSize::Q,
     };
-    if kind == LdStKind::Store {
-        load_guest(buf, Reg::Rcx, rt, false);
-    }
-    load_guest(buf, Reg::Rax, rn, true);
+    load_guest_c(buf, &mut ctx.cache, Reg::Rax, rn, true);
     if offset != 0 {
         buf.alu_imm(AluOp::Add, Reg::Rax, offset, OpSize::Q);
+        ctx.cache.invalidate_host(Reg::Rax);
+    }
+    if let Some(mem_len) = ctx.mem_len {
+        debug_assert_eq!(ctx.mode, LowerMode::Engine);
+        let max_off = mem_len.saturating_sub(access as u64);
+        ctx.cache.invalidate_host(Reg::Rcx);
+        buf.mov_reg(Reg::Rcx, Operand::Reg(Reg::Rax), OpSize::Q);
+        buf.alu_reg(AluOp::Sub, Operand::Reg(Reg::Rcx), MEM_VA, OpSize::Q);
+        if max_off <= i32::MAX as u64 {
+            buf.alu_imm(AluOp::Cmp, Reg::Rcx, max_off as i64, OpSize::Q);
+        } else {
+            buf.mov_imm(Reg::Rdx, max_off as i64, OpSize::Q);
+            buf.alu_reg(AluOp::Cmp, Operand::Reg(Reg::Rcx), Reg::Rdx, OpSize::Q);
+        }
+        let ok_label = 40_000 + (idx as u32) * 2;
+        buf.jcc_label(Cc::Be, ok_label);
+        ctx.emit_exit_imm(buf, EXIT_MEMORY_FAULT, pc);
+        buf.mark_label(ok_label);
     }
     buf.alu_reg(AluOp::Sub, Operand::Reg(Reg::Rax), MEM_VA, OpSize::Q);
     buf.alu_reg(AluOp::Add, Operand::Reg(Reg::Rax), MEM_BASE, OpSize::Q);
+    ctx.cache.invalidate_host(Reg::Rax);
     let addr = Operand::Mem(Mem::new(Reg::Rax, 0));
     match kind {
         LdStKind::Store => {
+            load_guest_c(buf, &mut ctx.cache, Reg::Rcx, rt, false);
             buf.mov_to(addr, Reg::Rcx, access_size);
         }
         LdStKind::LoadZeroExtend => {
@@ -607,6 +947,9 @@ fn lower_ldst(
                 _ => buf.mov_from(Reg::Rcx, addr, access_size),
             }
             store_guest(buf, Reg::Rcx, rt, false);
+            if rt != 31 {
+                ctx.cache.note_store(rt, false, Reg::Rcx);
+            }
         }
         LdStKind::LoadSignExtend64 => {
             match access {
@@ -615,6 +958,9 @@ fn lower_ldst(
                 _ => buf.movsxd(Reg::Rcx, addr),
             }
             store_guest(buf, Reg::Rcx, rt, false);
+            if rt != 31 {
+                ctx.cache.note_store(rt, false, Reg::Rcx);
+            }
         }
     }
     Ok(())
