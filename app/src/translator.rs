@@ -83,6 +83,9 @@ pub(super) const EXIT_NEXT: u32 = 0;
 pub(super) const EXIT_RETURN: u32 = 1;
 pub(super) const EXIT_INDIRECT: u32 = 2;
 pub(super) const EXIT_MEMORY_FAULT: u32 = 3;
+/// Block-entry budget gate tripped: `state.budget_remaining` went
+/// negative before executing the block at `state.pc`.
+pub(super) const EXIT_BUDGET: u32 = 4;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) enum LowerMode {
@@ -246,7 +249,8 @@ pub(super) enum BlockEnd {
 pub(super) struct LoweredBlock {
     pub bytes: Vec<u8>,
     pub slot_sites: Vec<SlotSite>,
-    /// Offset of the first guest instruction (after the prologue).
+    /// Offset just after the prologue (engine mode: the budget gate,
+    /// which falls through to the first guest instruction).
     /// Chained edges enter here: jumping to offset 0 would re-run the
     /// prologue (re-pushing pinned registers and re-reading ABI argument
     /// registers the predecessor block was free to clobber).
@@ -312,6 +316,30 @@ pub(super) fn lower_block_inner(
         buf.mov_reg(MEM_VA, Operand::Reg(Reg::Rdx), OpSize::Q);
     }
     let entry_disp = buf.len();
+    if mode == LowerMode::Engine {
+        // Budget gate at the post-prologue entry: chained edges and
+        // dispatcher entries both land here, so looping through
+        // chained blocks still decrements. Block-granular: the gate
+        // refuses to start a block that would cross the budget, so
+        // executed instructions never exceed it (under-execution at
+        // the boundary is < MAX_BLOCK_INSTRS). rax is scratch here
+        // (register cache is invalid at block entry by construction).
+        let body_label = ctx.fresh_label();
+        buf.mov_from(
+            Reg::Rax,
+            Operand::Mem(Mem::new(STATE, BUDGET_DISP)),
+            OpSize::Q,
+        );
+        buf.alu_imm(AluOp::Sub, Reg::Rax, instrs.len() as i64, OpSize::Q);
+        buf.mov_to(
+            Operand::Mem(Mem::new(STATE, BUDGET_DISP)),
+            Reg::Rax,
+            OpSize::Q,
+        );
+        buf.jcc_label(Cc::Ns, body_label);
+        ctx.emit_exit_imm(&mut buf, EXIT_BUDGET, instrs[0].0);
+        buf.mark_label(body_label);
+    }
     for (idx, (pc, word, d)) in instrs.iter().enumerate() {
         buf.mark_label(idx as u32);
         if target_idxs.contains(&idx) {

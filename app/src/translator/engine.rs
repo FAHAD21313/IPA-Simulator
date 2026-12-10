@@ -22,8 +22,8 @@ use crate::arm64::{Decoded, decode};
 use crate::loader::LoadedImage;
 use crate::translator::state::GuestState;
 use crate::translator::{
-    BlockEnd, EXIT_INDIRECT, EXIT_MEMORY_FAULT, EXIT_NEXT, EXIT_RETURN, LowerMode, SlotSite,
-    TranslateError, lower_block_inner,
+    BlockEnd, EXIT_BUDGET, EXIT_INDIRECT, EXIT_MEMORY_FAULT, EXIT_NEXT, EXIT_RETURN, LowerMode,
+    SlotSite, TranslateError, lower_block_inner,
 };
 use crate::x86_64::exec_mem::CodeArena;
 
@@ -177,6 +177,10 @@ pub struct EngineStats {
 pub struct EngineConfig {
     pub chaining: bool,
     pub max_block_entries: u64,
+    /// Guest-instruction budget enforced by the generated block-entry
+    /// gate (chained loops included). `u64::MAX` effectively disables.
+    /// Reset into `state.budget_remaining` at every `run()` call.
+    pub max_instructions: u64,
 }
 
 impl Default for EngineConfig {
@@ -184,6 +188,7 @@ impl Default for EngineConfig {
         EngineConfig {
             chaining: true,
             max_block_entries: 100_000_000,
+            max_instructions: u64::MAX,
         }
     }
 }
@@ -878,6 +883,7 @@ impl DynEngine {
     /// `state` carries architectural registers in/out across block exits
     /// (materialised at every dispatcher boundary by construction).
     pub fn run(&mut self, entry: u64, state: &mut GuestState) -> EngineOutcome {
+        state.budget_remaining = self.config.max_instructions.min(i64::MAX as u64) as i64;
         let debug = std::env::var_os("IPA_SIM_ENGINE_DEBUG").is_some();
         if state.sp == 0 {
             state.sp = self.ctx.image.memory.stack_top();
@@ -950,6 +956,9 @@ impl DynEngine {
                     if pc == 0 {
                         return EngineOutcome::MainReturned;
                     }
+                }
+                EXIT_BUDGET => {
+                    return EngineOutcome::BudgetExceeded;
                 }
                 EXIT_MEMORY_FAULT => {
                     return EngineOutcome::MemoryFault { pc: state.pc };

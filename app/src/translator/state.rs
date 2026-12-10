@@ -15,11 +15,17 @@ pub struct GuestState {
     pub pc: u64,
     /// V0..V31 as host u128s (appended after pc; existing offsets stable).
     pub v: [u128; 32],
+    /// Remaining guest-instruction budget (engine mode). Decremented
+    /// by each compiled block's gate (block-granular, never exceeded);
+    /// negative means exhausted. Appended last to keep offsets stable.
+    /// `DynEngine::run` resets it from `EngineConfig::max_instructions`.
+    pub budget_remaining: i64,
 }
 
 pub(super) const SP_DISP: i32 = std::mem::offset_of!(GuestState, sp) as i32;
 pub(super) const NZCV_DISP: i32 = std::mem::offset_of!(GuestState, nzcv) as i32;
 pub(super) const PC_DISP: i32 = std::mem::offset_of!(GuestState, pc) as i32;
+pub(super) const BUDGET_DISP: i32 = std::mem::offset_of!(GuestState, budget_remaining) as i32;
 
 pub(super) fn x_disp(reg: u8) -> i32 {
     (u32::from(reg) * 8) as i32

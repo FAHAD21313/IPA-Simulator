@@ -47,6 +47,32 @@ fn engine_multiblock_loop_chains_without_dispatcher() {
 }
 
 #[test]
+fn engine_instruction_budget_is_enforced_through_chaining() {
+    // The multiblock loop runs ~3,800 guest instructions through
+    // chained edges. A 100-instruction budget must trip the block
+    // gate even though the dispatcher barely re-enters.
+    let (image, entry) = image_from_words(&multiblock_words());
+    let mut engine = DynEngine::new(image).expect("engine");
+    engine.config.max_instructions = 100;
+    let mut st = GuestState::default();
+    let outcome = engine.run(entry, &mut st);
+    assert!(
+        matches!(outcome, EngineOutcome::BudgetExceeded),
+        "expected BudgetExceeded through chained loop, got {outcome}"
+    );
+    assert!(st.budget_remaining < 0, "gate leaves counter negative");
+    // Same program with a generous budget completes (gate is exact
+    // block-granular accounting, not a spurious trip).
+    let (image, entry) = image_from_words(&multiblock_words());
+    let mut engine = DynEngine::new(image).expect("engine");
+    engine.config.max_instructions = 1_000_000;
+    let mut st = GuestState::default();
+    let outcome = engine.run(entry, &mut st);
+    assert!(matches!(outcome, EngineOutcome::MainReturned), "{outcome}");
+    assert_eq!(st.x[0], 1275);
+}
+
+#[test]
 fn engine_unchained_uses_dispatcher_per_edge() {
     let run = |chaining: bool| {
         let (image, entry) = image_from_words(&multiblock_words());
