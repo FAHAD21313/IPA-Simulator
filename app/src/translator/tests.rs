@@ -257,8 +257,8 @@ fn bitfield_extract_insert_and_sign_extend() {
     let words = [
         synth::movz(true, 0xAB00, 0, 1),
         synth::movk(true, 0x00CD, 1, 1),       // x1 = 0x00CD_AB00
-        synth::bitfield(true, 0, 8, 15, 1, 0), // ubfx x0 = 0xAB
-        synth::bitfield(true, 2, 8, 15, 1, 2), // sbfx x2 = -85
+        synth::bitfield(true, 2, 8, 15, 1, 0), // ubfx x0 = 0xAB (UBFM opc=10)
+        synth::bitfield(true, 0, 8, 15, 1, 2), // sbfx x2 = -85 (SBFM opc=00)
         synth::movz(true, 0x5A, 0, 3),
         synth::bitfield(true, 1, 48, 7, 0, 3), // bfi x3,x0,#16,#8 (insert 0xAB)
         synth::ret(),
@@ -628,6 +628,18 @@ fn addsub_imm_flagsetting_rn31_is_zr() {
     let mut mem = fresh_mem();
     run(&words, &mut st, &mut mem);
     assert_eq!(st.x[0], u64::MAX);
+}
+
+#[test]
+fn sxtb_sign_extends_byte() {
+    // sxtb w9, w8 with w8=0x80 -> 0xFFFFFF80 (SBFM immr=0, imms=7).
+    let sxtb = 0x1300_1D09u32;
+    let words = [sxtb, synth::ret()];
+    let mut st = GuestState::default();
+    st.x[8] = 0x80;
+    let mut mem = fresh_mem();
+    run(&words, &mut st, &mut mem);
+    assert_eq!(st.x[9], 0xFFFF_FF80);
 }
 
 #[test]

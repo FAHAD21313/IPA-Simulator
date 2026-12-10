@@ -1663,7 +1663,8 @@ fn translate_instr(
             load_guest_c(buf, &mut ctx.cache, Reg::Rax, rn, false);
             // Helper closures emit inline sequences on rax/rcx/rdx.
             match opc {
-                0 => {
+                // Architecturally: opc=00 SBFM, 01 BFM, 10 UBFM.
+                2 => {
                     // UBFM
                     if imms >= immr {
                         let width = imms - immr + 1;
@@ -1676,7 +1677,7 @@ fn translate_instr(
                         buf.shift_imm(ShiftOp::Shl, Reg::Rax, (datasize - immr) as u8, w);
                     }
                 }
-                2 => {
+                0 => {
                     // SBFM
                     if imms >= immr {
                         let width = imms - immr + 1;

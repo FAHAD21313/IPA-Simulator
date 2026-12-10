@@ -801,7 +801,8 @@ impl Interpreter {
                 }
             };
             let result = match opc {
-                0 => {
+                // Architecturally: opc=00 SBFM, 01 BFM, 10 UBFM.
+                2 => {
                     // UBFM: extract (imms>=immr) or insert-low (LSL form).
                     if imms >= immr {
                         let width = imms - immr + 1;
@@ -811,7 +812,7 @@ impl Interpreter {
                         ((src & mask_for(imms + 1)) << lsb) & mask_all
                     }
                 }
-                2 => {
+                0 => {
                     // SBFM: extract with sign extension, or insert with
                     // sign fill above the inserted field.
                     if imms >= immr {
