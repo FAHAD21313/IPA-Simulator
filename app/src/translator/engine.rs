@@ -30,6 +30,31 @@ use crate::x86_64::exec_mem::CodeArena;
 #[cfg(test)]
 mod tests;
 
+/// libc++ iostream ctor/dtor symbols modelled as no-op `this` returns
+/// in the engine (see `handle_import`).
+fn is_iostream_ctor_dtor(s: &str) -> bool {
+    const P: [&str; 6] = [
+        "__ZNSt3__18ios_base4initEPv",
+        "__ZNSt3__115basic_streambufIcNS_11char_traitsIcEEE",
+        "__ZNSt3__113basic_ostreamIcNS_11char_traitsIcEEE",
+        "__ZNSt3__19basic_iosIcNS_11char_traitsIcEEE",
+        "__ZNSt3__113basic_istreamIcNS_11char_traitsIcEEE",
+        "__ZNSt3__18ios_base",
+    ];
+    if !P.iter().any(|p| s.starts_with(p)) {
+        return false;
+    }
+    // Constructors, destructors, and ostream::sentry lifecycle only;
+    // insertion/extraction operators are deliberately NOT claimed.
+    s.contains("C1E")
+        || s.contains("C2E")
+        || s.contains("D1Ev")
+        || s.contains("D2Ev")
+        || s.contains("6sentryC1")
+        || s.contains("6sentryD1")
+        || s.contains("4initEPv")
+}
+
 pub const MAX_BLOCK_INSTRS: usize = 64;
 const ARENA_CAP: usize = 8 * 1024 * 1024;
 
@@ -511,21 +536,338 @@ impl DynEngine {
         let img = &mut self.ctx.image;
         let result: u64 = match symbol {
             "_exit" => return ImportAction::Exit((a & 0xFF) as i32),
+            "_abort" => return ImportAction::Exit(134),
+            // Minimal libc++ iostream model for guest-owned stream
+            // objects: base ctors/dtors are no-ops returning `this`
+            // (the guest derived ctor installs the vtable pointer
+            // itself); sentry construction marks the sentry good
+            // (libc++ layout: stream ref at +0, bool ok at +8).
+            // Virtual streambuf dispatch through guest vtables for
+            // objects whose storage this model does not own remains
+            // unsupported and stops loudly.
+            s if is_iostream_ctor_dtor(s) => {
+                if s.contains("6sentryC1") {
+                    img.memory.write_bytes(a + 8, &[1]).ok();
+                }
+                a
+            }
+            // No pthread keys are modelled (pthread_key_create is
+            // unsupported), so every key reads as NULL in this
+            // single-threaded engine.
+            "_pthread_getspecific" => 0,
             "_malloc" => img.host_malloc(a),
             "_calloc" => img.host_calloc(a, b),
             "_realloc" => img.host_realloc(a, b),
             "_free" => 0,
-            "_memcpy" => {
+            "_memcpy" | "___memcpy_chk" => {
                 img.mem_copy(a, b, c);
                 a
             }
+            "_memmove" => {
+                let bytes = img.memory.read_bytes(b, c as usize).unwrap_or_default();
+                img.memory.write_bytes(a, &bytes).ok();
+                a
+            }
+            "_strcmp" => {
+                let x = img.cstring_bytes(a);
+                let y = img.cstring_bytes(b);
+                crate::loader::cpp_bytes_cmp(&x, &y) as u64
+            }
+            "_strncmp" => {
+                let n = c as usize;
+                let mut x = img.cstring_bytes(a);
+                let mut y = img.cstring_bytes(b);
+                x.truncate(n);
+                y.truncate(n);
+                crate::loader::cpp_bytes_cmp(&x, &y) as u64
+            }
+            "_sscanf" => {
+                let args: Vec<u64> = state.x[2..8].to_vec();
+                img.guest_sscanf(a, b, &args) as u64
+            }
+            "_mach_timebase_info" => {
+                // x86 mach_absolute_time is nanoseconds: numer=denom=1.
+                img.memory.write_bytes(a, &1u32.to_le_bytes()).ok();
+                img.memory.write_bytes(a + 4, &1u32.to_le_bytes()).ok();
+                0
+            }
+            // Single-threaded engine invariant: no guest thread can
+            // contend, so lock/unlock are no-ops over zero-initialised
+            // storage (interpreter parity). cond_wait returns as a
+            // spurious wakeup, which POSIX permits.
+            "_pthread_mutex_init" | "_pthread_cond_init" => {
+                img.mem_set(a, 0, 64);
+                0
+            }
+            "_pthread_mutexattr_init" => {
+                img.mem_set(a, 0, 8);
+                0
+            }
+            "_pthread_mutex_lock"
+            | "_pthread_mutex_unlock"
+            | "_pthread_mutex_trylock"
+            | "_pthread_mutex_destroy"
+            | "_pthread_mutexattr_settype"
+            | "_pthread_mutexattr_destroy"
+            | "_pthread_cond_destroy"
+            | "_pthread_cond_signal"
+            | "_pthread_cond_broadcast"
+            | "_pthread_cond_wait" => 0,
+            "_printf" | "_fprintf" => {
+                // Variadic args beyond x7 live on the guest stack; this
+                // subset covers register-resident args only (documented
+                // limitation, same class as the interpreter's sscanf).
+                let (fmt_va, ints): (u64, &[u64]) = if symbol == "_printf" {
+                    (a, &state.x[1..8])
+                } else {
+                    (b, &state.x[2..8])
+                };
+                let fps: Vec<f64> = state.v[..8]
+                    .iter()
+                    .map(|v| f64::from_bits(*v as u64))
+                    .collect();
+                let bytes = crate::loader::format_guest_printf(
+                    &img.cstring_bytes(fmt_va),
+                    ints,
+                    &fps,
+                    &|p| img.cstring_bytes(p),
+                );
+                eprint!("{}", String::from_utf8_lossy(&bytes));
+                bytes.len() as u64
+            }
+            "_sprintf" => {
+                let fps: Vec<f64> = state.v[..8]
+                    .iter()
+                    .map(|v| f64::from_bits(*v as u64))
+                    .collect();
+                let bytes = crate::loader::format_guest_printf(
+                    &img.cstring_bytes(b),
+                    &state.x[2..8],
+                    &fps,
+                    &|p| img.cstring_bytes(p),
+                );
+                img.memory.write_bytes(a, &bytes).ok();
+                img.memory.write_bytes(a + bytes.len() as u64, &[0]).ok();
+                bytes.len() as u64
+            }
+            "_snprintf" => {
+                let fps: Vec<f64> = state.v[..8]
+                    .iter()
+                    .map(|v| f64::from_bits(*v as u64))
+                    .collect();
+                let bytes = crate::loader::format_guest_printf(
+                    &img.cstring_bytes(c),
+                    &state.x[3..8],
+                    &fps,
+                    &|p| img.cstring_bytes(p),
+                );
+                if b > 0 {
+                    let n = (bytes.len()).min((b - 1) as usize);
+                    img.memory.write_bytes(a, &bytes[..n]).ok();
+                    img.memory.write_bytes(a + n as u64, &[0]).ok();
+                }
+                bytes.len() as u64
+            }
+            "_fflush" => 0, // formatted output is written through immediately
+            "_puts" => {
+                let s = img.cstring_bytes(a);
+                eprint!("{}\n", String::from_utf8_lossy(&s));
+                0
+            }
+            "_fputs" => {
+                let s = img.cstring_bytes(a);
+                eprint!("{}", String::from_utf8_lossy(&s));
+                0
+            }
+            "_putchar" => {
+                eprint!("{}", (a as u8) as char);
+                a & 0xFF
+            }
+            "_fwrite" => {
+                let bytes = img
+                    .memory
+                    .read_bytes(a, (b * c) as usize)
+                    .unwrap_or_default();
+                eprint!("{}", String::from_utf8_lossy(&bytes));
+                c
+            }
+            "_backtrace" => {
+                // Walk the guest frame-pointer chain (x29 -> saved fp/lr).
+                let want = (b as i64 as i32).max(0) as usize;
+                let mut fp = state.x[29];
+                let mut n = 0usize;
+                while n < want && fp != 0 && n < 1024 {
+                    let Ok(saved_fp) = img.memory.read_u64(fp) else {
+                        break;
+                    };
+                    let Ok(lr) = img.memory.read_u64(fp + 8) else {
+                        break;
+                    };
+                    if img.memory.write_u64(a + (n as u64) * 8, lr).is_err() {
+                        break;
+                    }
+                    n += 1;
+                    if saved_fp <= fp {
+                        break;
+                    }
+                    fp = saved_fp;
+                }
+                n as u64
+            }
+            "_dladdr" => {
+                // struct Dl_info { fname, fbase, sname, saddr } (32 bytes).
+                let found = img.exec_ranges.iter().find(|&&(lo, hi)| a >= lo && a < hi);
+                match found {
+                    Some(&(lo, _hi)) => {
+                        let name = img.executable_name().as_bytes().to_vec();
+                        let fname = img.host_malloc(name.len() as u64 + 1);
+                        img.memory.write_bytes(fname, &name).ok();
+                        img.memory.write_bytes(fname + name.len() as u64, &[0]).ok();
+                        img.memory.write_u64(b, fname).ok();
+                        img.memory.write_u64(b + 8, lo).ok();
+                        img.memory.write_u64(b + 16, 0).ok();
+                        img.memory.write_u64(b + 24, 0).ok();
+                        1
+                    }
+                    None => 0,
+                }
+            }
+            "_getpagesize" => 4096,
+            "_getpid" => u64::from(std::process::id()),
+            "_sysctlbyname" => img.sysctlbyname(a, b, c),
+            "__availability_version_check" => img.availability_check(a, b),
+            "__ZNSt3__112__next_primeEm" => crate::isa::next_prime_u64(a),
             "_memset" => {
                 img.mem_set(a, b as u8, c);
                 a
             }
+            "_bzero" => {
+                // void bzero(void *s, size_t n); interpreter yields x0=0.
+                img.mem_set(a, 0, b);
+                0
+            }
             "_strlen" => img.cstring_bytes(a).len() as u64,
+            "_strchr" => {
+                let s = img.cstring_bytes(a);
+                let ch = b as u8;
+                if ch == 0 {
+                    a + s.len() as u64
+                } else if let Some(i) = s.iter().position(|&x| x == ch) {
+                    a + i as u64
+                } else {
+                    0
+                }
+            }
+            "_strrchr" => {
+                let s = img.cstring_bytes(a);
+                let ch = b as u8;
+                if ch == 0 {
+                    a + s.len() as u64
+                } else if let Some(i) = s.iter().rposition(|&x| x == ch) {
+                    a + i as u64
+                } else {
+                    0
+                }
+            }
+            "_memchr" => {
+                let s = img.memory.read_bytes(a, c as usize).unwrap_or_default();
+                match s.iter().position(|&x| x == b as u8) {
+                    Some(i) => a + i as u64,
+                    None => 0,
+                }
+            }
+            "_memcmp" => {
+                let x = img.memory.read_bytes(a, c as usize).unwrap_or_default();
+                let y = img.memory.read_bytes(b, c as usize).unwrap_or_default();
+                crate::loader::cpp_bytes_cmp(&x, &y) as u64
+            }
+            "_strdup" => {
+                let s = img.cstring_bytes(a);
+                let p = img.host_malloc(s.len() as u64 + 1);
+                img.memory.write_bytes(p, &s).ok();
+                img.memory.write_bytes(p + s.len() as u64, &[0]).ok();
+                p
+            }
+            "_strcpy" => {
+                let s = img.cstring_bytes(b);
+                img.memory.write_bytes(a, &s).ok();
+                img.memory.write_bytes(a + s.len() as u64, &[0]).ok();
+                a
+            }
+            "_strncpy" => {
+                let s = img.cstring_bytes(b);
+                let mut buf = vec![0u8; c as usize];
+                let n = s.len().min(c as usize);
+                buf[..n].copy_from_slice(&s[..n]);
+                img.memory.write_bytes(a, &buf).ok();
+                a
+            }
+            "_strcat" => {
+                let d = img.cstring_bytes(a);
+                let s = img.cstring_bytes(b);
+                img.memory.write_bytes(a + d.len() as u64, &s).ok();
+                img.memory
+                    .write_bytes(a + (d.len() + s.len()) as u64, &[0])
+                    .ok();
+                a
+            }
             "_write" => img.host_write(a, b, c),
-            _ => return ImportAction::Unsupported,
+            "___toupper" | "_toupper" => {
+                let c = a as u32;
+                if (b'a'..=b'z').contains(&(c as u8)) && c < 128 {
+                    (c - 32) as u64
+                } else {
+                    a
+                }
+            }
+            "___tolower" | "_tolower" => {
+                let c = a as u32;
+                if (b'A'..=b'Z').contains(&(c as u8)) && c < 128 {
+                    (c + 32) as u64
+                } else {
+                    a
+                }
+            }
+            "_cos" | "_sin" => {
+                let x = f64::from_bits(state.v[0] as u64);
+                let r = if symbol == "_cos" { x.cos() } else { x.sin() };
+                state.v[0] = u128::from(r.to_bits());
+                r.to_bits()
+            }
+            "_cosf" | "_sinf" => {
+                let x = f32::from_bits(state.v[0] as u32);
+                let r = if symbol == "_cosf" { x.cos() } else { x.sin() };
+                state.v[0] = u128::from(r.to_bits());
+                u64::from(r.to_bits())
+            }
+            // ObjC/Swift retain family: identity return (policy parity
+            // with the interpreter's IDENTITY_RETURN_SYMBOLS).
+            "_objc_retain"
+            | "_objc_retainAutorelease"
+            | "_objc_retainAutoreleaseReturnValue"
+            | "_objc_retainAutoreleasedReturnValue"
+            | "_objc_autorelease"
+            | "_swift_retain"
+            | "_swift_retain_n"
+            | "_swift_bridgeObjectRetain" => a,
+            "__Znwm" | "__Znam" | "__ZnwmRKSt9nothrow_t" => img.host_malloc(a),
+            "__ZdlPv" | "__ZdaPv" | "__cxa_atexit" | "___cxa_atexit" | "__cxa_finalize"
+            | "___cxa_finalize" | "_atexit" => 0,
+            _ => {
+                // libc++ std::string family (pattern-matched in loader).
+                if crate::loader::cpp_string_symbol_known(symbol) {
+                    let regs = [
+                        state.x[0], state.x[1], state.x[2], state.x[3], state.x[4], state.x[5],
+                        state.x[6], state.x[7],
+                    ];
+                    match img.cpp_string_call(symbol, &regs, state.x[8]) {
+                        Some(v) => v,
+                        None => return ImportAction::Unsupported,
+                    }
+                } else {
+                    return ImportAction::Unsupported;
+                }
+            }
         };
         state.x[0] = result;
         state.pc = state.x[30];
@@ -560,6 +902,12 @@ impl DynEngine {
                 return match self.handle_import(&symbol, state) {
                     ImportAction::Continue => {
                         pc = state.pc;
+                        // x30==0 after an import is the run sentinel
+                        // (tail-called import in an initializer frame):
+                        // the guest has returned to its caller-of-record.
+                        if pc == 0 {
+                            return EngineOutcome::MainReturned;
+                        }
                         continue;
                     }
                     ImportAction::Exit(code) => EngineOutcome::GuestExit(code),
