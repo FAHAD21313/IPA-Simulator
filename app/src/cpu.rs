@@ -319,7 +319,13 @@ impl Interpreter {
     }
 
     fn load_int(&mut self, pc: u64, addr: u64, size: usize) -> StepResult<u64> {
+        // Bind interception applies only to lazily-allocated data/class
+        // binds. Function binds are materialised into guest memory at
+        // load, so their loads read memory directly — intercepting them
+        // here returned trampoline addresses for stack slots that happen
+        // to coincide with GOT VAs (Stremio x30 corruption root cause).
         if size == 8
+            && !self.image.is_function_bind(addr)
             && let Some(value) = self.image.bind_load_value(addr)
         {
             return Ok(value);

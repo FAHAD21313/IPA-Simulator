@@ -287,6 +287,43 @@ fn fixture_ipa_bytes() -> Vec<u8> {
     zip.finish().expect("zip finish").into_inner()
 }
 
+/// Regression (Stremio x30 root cause): a guest load from a *function*
+/// bind slot must read guest memory (which holds the materialised
+/// trampoline), not an intercepted bind value. We overwrite the slot
+/// with a sentinel; the interpreter must observe the sentinel.
+#[test]
+fn interpreter_reads_materialized_function_bind_memory() {
+    use crate::cpu::{CpuBackend, FirstExternal, Interpreter};
+    let mut bytes = fixture_macho();
+    // Entry code: adrp x1,0 ; add x1,x1,#0x800 ; ldr x0,[x1] ; bl stub_exit
+    let entry = FIXTURE_BASE + 0x100;
+    let words = [
+        synth::adrp(1, 0),
+        synth::add_sub_imm(true, false, false, 0x800, false, 1, 1),
+        synth::ldst_unsigned(3, 1, 0, 1, 0),
+        synth::branch(
+            true,
+            ((FIXTURE_BASE + 0x40C) as i64 - (entry + 12) as i64) as i32 / 4,
+        ),
+    ];
+    for (i, w) in words.iter().enumerate() {
+        bytes[0x100 + i * 4..0x104 + i * 4].copy_from_slice(&w.to_le_bytes());
+    }
+    let macho = MachO::parse(bytes, "FixtureApp").expect("parse");
+    let entry_point = macho.entry_point();
+    let mut image = loader::load_images(&macho, "FixtureApp", &[]).expect("load");
+    const SENTINEL: u64 = 0x1122_3344_5566_7788;
+    image
+        .memory
+        .write_u64(FIXTURE_BASE + 0x800, SENTINEL)
+        .expect("write sentinel");
+    let mut interp = Interpreter::new(image, entry_point, None);
+    match interp.run_to_first_external().expect("run to stub") {
+        FirstExternal::Stub { regs, .. } => assert_eq!(regs[0], SENTINEL),
+        other => panic!("expected stub stop, got {other:?}"),
+    }
+}
+
 #[test]
 fn fixture_ipa_end_to_end_native() {
     let path = std::env::temp_dir().join(format!("ipa-fixture-{}.ipa", std::process::id()));

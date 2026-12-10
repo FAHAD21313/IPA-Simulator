@@ -917,6 +917,26 @@ pub fn load_images(
     image.island_range = (island_base, next);
     image.instantiate_trampoline = instantiate_trampoline;
     image.memory.protect_range(island_base, next);
+    // Materialize function bind slots: write each trampoline address into
+    // the slot's guest memory. Guest loads of function pointers then read
+    // real memory, so they stay correct even if the descending guest
+    // stack ever overlaps image VAs (the Stremio x30 corruption, where
+    // load-time interception returned trampolines for stack slots).
+    // Data/class binds keep lazy allocation via `bind_load_value`.
+    {
+        let slots: Vec<(u64, u64)> = image
+            .binds
+            .keys()
+            .filter_map(|slot| image.trampolines.get(slot).map(|t| (*slot, *t)))
+            .collect();
+        for (slot, tramp) in slots {
+            if let Some(off) = slot.checked_sub(base) {
+                if let Some(dst) = image.memory.data.get_mut(off as usize..off as usize + 8) {
+                    dst.copy_from_slice(&tramp.to_le_bytes());
+                }
+            }
+        }
+    }
     // Loading is complete: enable dyld-style read-only protections
     // so stray guest writes to TEXT/DATA_CONST fault loudly instead
     // of silently corrupting code.
@@ -3068,6 +3088,14 @@ impl LoadedImage {
     /// Value a guest 8-byte load from a bind slot should observe: the
     /// trampoline address for function symbols, a fabricated class for
     /// class/metaclass symbols, and 0 for other data symbols.
+    /// Whether `slot` is a function bind (materialised into guest memory
+    /// at load; such loads must read memory, not interception).
+    pub fn is_function_bind(&self, slot: u64) -> bool {
+        self.binds
+            .get(&slot)
+            .is_some_and(|b| !is_data_symbol(&b.symbol))
+    }
+
     pub fn bind_load_value(&mut self, slot: u64) -> Option<u64> {
         let bind = self.binds.get(&slot)?.clone();
         if !is_data_symbol(&bind.symbol) {
