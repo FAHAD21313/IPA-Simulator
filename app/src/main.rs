@@ -1,5 +1,9 @@
+mod arm64;
 mod cpu;
 mod error;
+// Font rasterization is consumed by the Win32 window; on other platforms
+// the stub window does not paint, so font helpers are legitimately unused.
+#[cfg_attr(not(target_os = "windows"), allow(dead_code))]
 mod font;
 mod isa;
 mod isa_tables;
@@ -7,6 +11,16 @@ mod loader;
 mod macho;
 mod package;
 mod report;
+mod translator;
+mod x86_64;
+// The Win32/GDI window is Windows-only; every other platform gets the
+// no-window stub with the identical API (see window_stub.rs). This keeps
+// the crate building, testing, and benchmarking natively on Linux.
+#[cfg(not(target_os = "windows"))]
+mod window_stub;
+#[cfg(not(target_os = "windows"))]
+use window_stub as window;
+#[cfg(target_os = "windows")]
 mod window;
 
 use std::io::Write;
@@ -18,6 +32,7 @@ use error::{AppError, AppResult};
 enum Mode {
     Inspect,
     Run,
+    BenchNative,
 }
 
 struct Cli {
@@ -35,10 +50,16 @@ struct Cli {
 fn real_main() -> AppResult<(String, Option<AppError>, Option<i32>)> {
     let args: Vec<String> = std::env::args().skip(1).collect();
     let cli = parse_args(&args)?;
+    if cli.mode == Mode::BenchNative {
+        let text = translator::bench::run_bench_native().map_err(AppError::execution)?;
+        return Ok((text, None, None));
+    }
     let pkg = package::load_package(&cli.path)?;
     let exe = pkg.executable.clone();
     let macho = macho::MachO::parse(pkg.executable_bytes.clone(), &exe)?;
     let output = match cli.mode {
+        // Handled before package loading; unreachable here by construction.
+        Mode::BenchNative => return Err(AppError::Usage),
         Mode::Inspect => {
             if cli.json {
                 report::inspect_json(&pkg, &macho)
@@ -202,6 +223,15 @@ fn parse_args(args: &[String]) -> AppResult<Cli> {
                 path: path.clone(),
             })
         }
+        "bench-native" if rest.is_empty() => Ok(Cli {
+            mode: Mode::BenchNative,
+            json: false,
+            trace: false,
+            max_calls: 100,
+            gui: false,
+            window_smoke: false,
+            path: String::new(),
+        }),
         _ => Err(AppError::Usage),
     }
 }

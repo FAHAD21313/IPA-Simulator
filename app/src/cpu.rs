@@ -5,6 +5,16 @@ use crate::loader::LoadedImage;
 
 pub const INSTRUCTION_LIMIT: u64 = 10_000_000;
 
+/// Maximum consecutive import (stub/trampoline) events allowed with zero
+/// executed guest instructions between them before `run_trace` declares a
+/// dispatch loop and stops. Legitimate zero-progress chains are a handful
+/// long (e.g. `dispatch_once_f` jumping straight to a trampoline work
+/// function); the self-return defect documented in
+/// `docs/ENGINEERING_AUDIT.md` §11 R2 produces them unboundedly, growing the
+/// events vector until allocation failure because the instruction limit
+/// (which counts only executed instructions) never fires.
+pub const MAX_ZERO_PROGRESS_STUBS: usize = 4096;
+
 #[derive(Debug)]
 pub enum FirstExternal {
     Stub {
@@ -235,6 +245,7 @@ pub enum TraceStop {
     MemoryFault,
     InstructionLimit,
     HostWindowFailed,
+    DispatchLoop,
 }
 
 impl TraceStop {
@@ -247,6 +258,7 @@ impl TraceStop {
             TraceStop::MemoryFault => "memory-fault",
             TraceStop::InstructionLimit => "instruction-limit",
             TraceStop::HostWindowFailed => "host-window-failed",
+            TraceStop::DispatchLoop => "dispatch-loop",
         }
     }
 }
@@ -3083,6 +3095,11 @@ impl CpuBackend for Interpreter {
     fn run_trace(&mut self, max_calls: usize) -> TraceOutcome {
         let mut events: Vec<FirstExternal> = Vec::new();
         let mut stub_calls: usize = 0;
+        // Zero-progress watchdog state (see MAX_ZERO_PROGRESS_STUBS): how
+        // many consecutive stub events arrived with no guest instruction
+        // executed since the previous stub event.
+        let mut zero_progress_stubs: usize = 0;
+        let mut executed_at_last_stub: Option<u64> = None;
         let outcome = |events: Vec<FirstExternal>,
                        stop_reason: TraceStop,
                        executed: u64,
@@ -3241,6 +3258,28 @@ impl CpuBackend for Interpreter {
                         error: None,
                         exit_code: Some((regs[0] & 0xFF) as i32),
                     };
+                }
+                // Zero-progress watchdog: a stub event that arrives with the
+                // same executed-instruction count as the previous stub event
+                // means the previous dispatch jumped directly to this stub
+                // without executing guest code. Bounded runs of those are
+                // legitimate (host-frame jumps to trampolines); an unbounded
+                // run is the self-return dispatch loop, which would otherwise
+                // grow `events` until allocation failure because the
+                // instruction limit never fires. Stop loudly instead; the
+                // collected events (bounded by the threshold) are preserved.
+                match executed_at_last_stub {
+                    Some(prev) if prev == self.executed => zero_progress_stubs += 1,
+                    _ => zero_progress_stubs = 0,
+                }
+                executed_at_last_stub = Some(self.executed);
+                if zero_progress_stubs > MAX_ZERO_PROGRESS_STUBS {
+                    let err = AppError::execution(format!(
+                        "dispatch loop detected at pc 0x{pc:x} ({action_symbol}): \
+                         {zero_progress_stubs} consecutive import events with no \
+                         executed instructions"
+                    ));
+                    return outcome(events, TraceStop::DispatchLoop, self.executed, Some(err));
                 }
                 stub_calls += 1;
                 if stub_calls >= max_calls {
