@@ -894,3 +894,130 @@ mod tests {
         assert_eq!(checked, 256);
     }
 }
+
+/// Coarse instruction-family classification for diagnostic histograms
+/// (env-gated interpreter counting; not used for execution decode).
+/// Mirrors the reference interpreter's block order in `cpu::step`.
+pub fn instruction_family(word: u32) -> &'static str {
+    if word & 0xFFE0_001F == 0xD400_0001 {
+        return "svc";
+    }
+    if word & 0xFFFF_F01F == 0xD503_201F {
+        return "hint";
+    }
+    if word >> 27 & 0x7 == 0b101 && word >> 26 & 1 == 1 && word >> 25 & 1 == 0 {
+        return "ldst-pair-fp";
+    }
+    if word & 0x3E00_0000 == 0x2800_0000 {
+        return "ldst-pair";
+    }
+    if word >> 24 & 0x3F == 0x08 {
+        return "ldst-exclusive-cas";
+    }
+    if word & 0x1F80_0000 == 0x1300_0000 {
+        return "bitfield";
+    }
+    if word & 0x1FE0_0000 == 0x13C0_0000 {
+        return "extr";
+    }
+    if word & 0x1F80_0000 == 0x1200_0000 {
+        return "logical-imm";
+    }
+    if word >> 24 & 0x3F == 0x3D {
+        return "ldst-fp-unsigned";
+    }
+    if word >> 31 == 0 && word >> 24 & 0x1F == 0x0F {
+        return "simd-modimm";
+    }
+    if word >> 31 == 0
+        && word >> 24 & 0x1F == 0x0E
+        && word >> 25 & 0x7 == 0x7
+        && word >> 23 & 0x3 == 0
+        && word >> 15 & 1 == 0
+    {
+        return "simd-copy";
+    }
+    if word >> 31 == 0 && word >> 24 & 0x1F == 0x0E && word >> 10 & 0x3F == 7 {
+        return "simd-logical";
+    }
+    // FMOV scalar immediate sits inside the FP template family.
+    if word >> 29 & 0x7 == 0
+        && word >> 28 & 1 == 1
+        && word >> 25 & 0x7 == 0x7
+        && word >> 24 & 1 == 0
+        && word >> 21 & 1 == 1
+        && word >> 10 & 0x7 == 0b100
+    {
+        return "fp-fmov-imm";
+    }
+    if word >> 31 == 0 && word >> 29 & 0x3 == 0 && word >> 28 & 1 == 1 && word >> 25 & 0x7 == 0x7 {
+        return "fp-dp";
+    }
+    if word >> 28 & 1 == 1
+        && word >> 29 & 0x3 == 0
+        && word >> 25 & 0x7 == 0x7
+        && word >> 24 & 1 == 0
+        && word >> 21 & 1 == 1
+        && word >> 10 & 0x3F == 0
+    {
+        return "fp-1source-conv";
+    }
+    if word >> 31 == 0 && word >> 25 & 0x7 == 0x7 && word >> 24 & 1 == 0 {
+        if word >> 21 & 1 == 1 && word >> 10 & 1 == 1 {
+            return "simd-three-same";
+        }
+        if word >> 10 & 0x3 == 0b10 {
+            return "simd-misc";
+        }
+        return "simd-other";
+    }
+    if matches!((word >> 21) & 0xFF, 0xD8..=0xDE) && word >> 29 & 0x3 == 0 {
+        return "multiply";
+    }
+    if word & 0x7FE0_0000 == 0x1AC0_0000 {
+        return "dp-2source";
+    }
+    if (word >> 23) & 0x3F == 0b100101 {
+        return "mov-wide";
+    }
+    if (word >> 24) & 0x1F == 0b10000 {
+        return "adrp";
+    }
+    if word & 0x3B00_0000 == 0x3900_0000 {
+        return "ldst-unsigned";
+    }
+    if word & 0x3F00_0000 == 0x3800_0000 || word & 0x3F00_0000 == 0x3C00_0000 {
+        return "ldst-unscaled-reg";
+    }
+    if (word >> 23) & 0x3F == 0b100010 {
+        return "addsub-imm";
+    }
+    if (word >> 24) & 0x1F == 0b01011 {
+        return if word >> 21 & 1 == 1 {
+            "addsub-extended"
+        } else {
+            "addsub-shifted"
+        };
+    }
+    if (word >> 24) & 0x1F == 0b01010 {
+        return "logical-shifted";
+    }
+    if (word >> 21) & 0xFF == 0xD4 && word >> 29 & 1 == 0 {
+        return "csel";
+    }
+    if (word >> 21) & 0xFF == 0xD2 && word >> 29 & 1 == 1 {
+        return "ccmp";
+    }
+    if (word >> 26) & 0x1F == 0b00101
+        || word & 0xFF00_0010 == 0x5400_0000
+        || (word >> 25) & 0x3F == 0b011010
+        || (word >> 25) & 0x3F == 0b011011
+        || matches!(word & 0xFFFF_FC1F, 0xD61F_0000 | 0xD63F_0000 | 0xD65F_0000)
+    {
+        return "branch";
+    }
+    if word >> 24 & 0x1F == 0x15 {
+        return "system";
+    }
+    "other"
+}

@@ -42,6 +42,8 @@ struct Cli {
     max_calls: usize,
     gui: bool,
     window_smoke: bool,
+    native: bool,
+    max_instructions: Option<u64>,
     path: String,
 }
 
@@ -75,6 +77,9 @@ fn real_main() -> AppResult<(String, Option<AppError>, Option<i32>)> {
                 .map(|(name, bytes)| Ok((name.clone(), macho::MachO::parse(bytes.clone(), name)?)))
                 .collect::<AppResult<_>>()?;
             let image = loader::load_images(&macho, &exe, &frameworks)?;
+            if cli.native {
+                return run_native(image, entry, cli.max_instructions);
+            }
             let window_config = if cli.gui {
                 Some(window::WindowConfig {
                     title: pkg.executable.clone(),
@@ -88,8 +93,14 @@ fn real_main() -> AppResult<(String, Option<AppError>, Option<i32>)> {
                 None
             };
             let mut interpreter = Interpreter::new(image, entry, window_config);
+            if let Some(limit) = cli.max_instructions {
+                interpreter.set_instruction_limit(limit);
+            }
             if cli.trace {
                 let outcome = interpreter.run_trace(cli.max_calls);
+                for line in interpreter.histogram_lines() {
+                    eprintln!("histogram: {line}");
+                }
                 if outcome.error.is_some() {
                     let lines = interpreter.guest_trace_lines();
                     if !lines.is_empty() {
@@ -125,6 +136,66 @@ fn real_main() -> AppResult<(String, Option<AppError>, Option<i32>)> {
     Ok((output, None, None))
 }
 
+/// Drive the loaded image through the dynamic native engine
+/// (initializers first, then LC_MAIN), reporting engine statistics.
+fn run_native(
+    image: loader::LoadedImage,
+    entry: u64,
+    max_instructions: Option<u64>,
+) -> AppResult<(String, Option<AppError>, Option<i32>)> {
+    use translator::engine::{DynEngine, EngineOutcome};
+    let mut engine = DynEngine::new(image).map_err(|e| AppError::execution(e.to_string()))?;
+    if let Some(n) = max_instructions {
+        engine.config.max_block_entries = n;
+    }
+    let mut state = translator::GuestState::default();
+    state.sp = engine.ctx().image.memory.stack_top();
+    let report = |engine: &DynEngine, outcome: &EngineOutcome| {
+        let s = &engine.stats;
+        format!(
+            "native execution report:\n\
+             outcome: {outcome}\n\
+             blocks_compiled: {}\n\
+             cache_hits: {}\n\
+             cache_misses: {}\n\
+             dispatcher_entries: {}\n\
+             block_entries: {}\n\
+             callouts: {}\n\
+             fallback_count: {}\n\
+             instructions_weighted: {}\n",
+            s.blocks_compiled,
+            s.cache_hits,
+            s.cache_misses,
+            s.dispatcher_entries,
+            s.block_entries,
+            s.callouts,
+            s.fallback_count,
+            s.instructions_weighted,
+        )
+    };
+    let initializers = engine.ctx().image.initializers.clone();
+    for init in initializers {
+        let saved = state.clone();
+        state.x[30] = 0;
+        match engine.run(init, &mut state) {
+            EngineOutcome::MainReturned => {
+                state = saved;
+            }
+            other => {
+                let text = report(&engine, &other);
+                return Ok((text, Some(AppError::execution(other.to_string())), None));
+            }
+        }
+    }
+    let outcome = engine.run(entry, &mut state);
+    let text = report(&engine, &outcome);
+    Ok(match outcome {
+        EngineOutcome::GuestExit(code) => (text, None, Some(code)),
+        EngineOutcome::MainReturned => (text, None, None),
+        other => (text, Some(AppError::execution(other.to_string())), None),
+    })
+}
+
 fn parse_args(args: &[String]) -> AppResult<Cli> {
     let Some((first, rest)) = args.split_first() else {
         return Err(AppError::Usage);
@@ -143,6 +214,8 @@ fn parse_args(args: &[String]) -> AppResult<Cli> {
                 max_calls: 100,
                 gui: false,
                 window_smoke: false,
+                native: false,
+                max_instructions: None,
                 path,
             })
         }
@@ -151,6 +224,8 @@ fn parse_args(args: &[String]) -> AppResult<Cli> {
             let mut trace = false;
             let mut gui = false;
             let mut window_smoke = false;
+            let mut native = false;
+            let mut max_instructions: Option<u64> = None;
             let mut max_calls: Option<usize> = None;
             let mut i = 0;
             while i < rest.len() {
@@ -183,6 +258,27 @@ fn parse_args(args: &[String]) -> AppResult<Cli> {
                         window_smoke = true;
                         i += 1;
                     }
+                    "--native" => {
+                        if native {
+                            return Err(AppError::Usage);
+                        }
+                        native = true;
+                        i += 1;
+                    }
+                    "--max-instructions" => {
+                        if max_instructions.is_some() {
+                            return Err(AppError::Usage);
+                        }
+                        let Some(value) = rest.get(i + 1) else {
+                            return Err(AppError::Usage);
+                        };
+                        let parsed: u64 = value.parse().map_err(|_| AppError::Usage)?;
+                        if parsed == 0 {
+                            return Err(AppError::Usage);
+                        }
+                        max_instructions = Some(parsed);
+                        i += 2;
+                    }
                     "--max-calls" => {
                         if max_calls.is_some() {
                             return Err(AppError::Usage);
@@ -209,6 +305,9 @@ fn parse_args(args: &[String]) -> AppResult<Cli> {
             if window_smoke && !gui {
                 return Err(AppError::Usage);
             }
+            if native && (trace || gui || window_smoke || max_calls.is_some() || json) {
+                return Err(AppError::Usage);
+            }
             let remaining = &rest[i..];
             let [path] = remaining else {
                 return Err(AppError::Usage);
@@ -220,6 +319,8 @@ fn parse_args(args: &[String]) -> AppResult<Cli> {
                 max_calls: max_calls.unwrap_or(100),
                 gui,
                 window_smoke,
+                native,
+                max_instructions,
                 path: path.clone(),
             })
         }
@@ -230,6 +331,8 @@ fn parse_args(args: &[String]) -> AppResult<Cli> {
             max_calls: 100,
             gui: false,
             window_smoke: false,
+            native: false,
+            max_instructions: None,
             path: String::new(),
         }),
         _ => Err(AppError::Usage),

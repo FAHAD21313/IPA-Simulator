@@ -91,6 +91,8 @@ pub struct Interpreter {
     init_queue: VecDeque<u64>,
     guest_trace_enabled: bool,
     guest_trace: VecDeque<String>,
+    /// Env-gated (`IPA_SIM_HISTOGRAM`) dynamic family counts.
+    histogram: Option<std::collections::HashMap<&'static str, u64>>,
     /// Configurable execution budget (default INSTRUCTION_LIMIT).
     instruction_limit: u64,
 }
@@ -187,6 +189,9 @@ impl Interpreter {
             init_queue,
             guest_trace_enabled: std::env::var_os("IPA_SIM_GUEST_TRACE").is_some(),
             guest_trace: VecDeque::new(),
+            histogram: std::env::var_os("IPA_SIM_HISTOGRAM")
+                .is_some()
+                .then(std::collections::HashMap::new),
             instruction_limit: INSTRUCTION_LIMIT,
         }
     }
@@ -199,6 +204,16 @@ impl Interpreter {
 
     pub fn instruction_limit(&self) -> u64 {
         self.instruction_limit
+    }
+
+    /// Sorted (count desc) family histogram lines, if enabled.
+    pub fn histogram_lines(&self) -> Vec<String> {
+        let Some(h) = &self.histogram else {
+            return Vec::new();
+        };
+        let mut v: Vec<(&'static str, u64)> = h.iter().map(|(k, c)| (*k, *c)).collect();
+        v.sort_by(|a, b| b.1.cmp(&a.1).then(a.0.cmp(b.0)));
+        v.iter().map(|(k, c)| format!("{c:>10}  {k}")).collect()
     }
 
     pub fn guest_trace_lines(&self) -> Vec<String> {
@@ -3816,6 +3831,9 @@ impl CpuBackend for Interpreter {
                 }
             };
             self.guest_trace_push(cur, word);
+            if let Some(h) = &mut self.histogram {
+                *h.entry(crate::isa::instruction_family(word)).or_insert(0) += 1;
+            }
             if word & 0xFFE0_001F == 0xD400_0001 {
                 let (regs, sp, lr) = self.snapshot();
                 events.push(FirstExternal::Svc {
