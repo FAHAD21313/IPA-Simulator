@@ -67,7 +67,7 @@ pub const BRIDGE_FROM_OBJECTIVE_C: &str =
 
 pub const BRIDGE_TO_OBJECTIVE_C: &str = "_$sSS10FoundationE19_bridgeToObjectiveCSo8NSStringCyF";
 
-const IMPLEMENTED_SYMBOLS: [&str; 167] = [
+const IMPLEMENTED_SYMBOLS: [&str; 171] = [
     "_objc_opt_self",
     COMMANDLINE_UNSAFE_ARGV,
     COMMANDLINE_ARGC,
@@ -235,6 +235,10 @@ const IMPLEMENTED_SYMBOLS: [&str; 167] = [
     "_putchar",
     "_fwrite",
     "_pthread_getspecific",
+    "__ZNSt3__119__shared_weak_count16__release_sharedEv",
+    "__ZNSt3__119__shared_weak_count14__release_weakEv",
+    "__ZNSt3__119__shared_weak_count12__add_sharedEv",
+    "__ZNSt3__119__shared_weak_count10__add_weakEv",
 ];
 
 pub fn return_policy_for(symbol: &str) -> ReturnPolicy {

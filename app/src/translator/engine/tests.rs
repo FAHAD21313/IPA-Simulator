@@ -73,6 +73,40 @@ fn engine_instruction_budget_is_enforced_through_chaining() {
 }
 
 #[test]
+fn engine_cityhash17to32_matches_reference() {
+    // Same guest sequence as translator::tests cityhash test, but
+    // executed through DynEngine (bounds-checked loads, chaining).
+    let hash_words: [u32; 43] = [
+        0xd29e4e68, 0xf2b7d308, 0xf2d6cde8, 0xf2f69248, 0xa9402829, 0x9b087d28, 0x8b020029,
+        0xd28809eb, 0xf2a5f20b, 0xf2cd476b, 0xf2f35c2b, 0xa97f3129, 0x9b0b7d8b, 0xcb0a010c,
+        0x93ccad8c, 0x93cb796d, 0xd28624ee, 0xf2b2f96e, 0xf2d90b8e, 0xf2f874ae, 0x8b0c01ac,
+        0xd28caaed, 0xf2aa13cd, 0xf2daf8ed, 0xf2f9292d, 0xca0d014a, 0x93ca514a, 0x9b0e3129,
+        0x8b020108, 0x8b0a0108, 0xcb0b0108, 0xca080129, 0xd285ad2a, 0xf2bd670a, 0xf2dd410a,
+        0xf2f3bbea, 0x9b0a7d29, 0xca49bd08, 0xca090108, 0x9b0a7d08, 0xca48bd08, 0x9b0a7d00,
+        0xd65f03c0,
+    ];
+    let mut w: Vec<u32> = vec![
+        synth::adrp(1, 0),
+        synth::add_sub_imm(true, false, false, 0x800, false, 1, 1),
+        synth::movz(true, 29, 0, 2),
+    ];
+    w.extend_from_slice(&hash_words[..42]); // drop the ret; add ours below
+    w.push(synth::ret());
+    let (mut image, entry) = image_from_words(&w);
+    // Data buffer at BASE+0x800 (past the code words), prefilled via
+    // the backing store (the segment is RX for guest writes).
+    let base_va = image.memory.host_base().1;
+    let data_va = 0x1_0000_0000u64 + 0x800;
+    let off = (data_va - base_va) as usize;
+    image.memory.data[off..off + 29].copy_from_slice(b"[has_policy_integrity_string]");
+    let mut engine = DynEngine::new(image).expect("engine");
+    let mut st = GuestState::default();
+    let outcome = engine.run(entry, &mut st);
+    assert!(matches!(outcome, EngineOutcome::MainReturned), "{outcome}");
+    assert_eq!(st.x[0], 0xe975_2a75_8656_7ecd);
+}
+
+#[test]
 fn engine_unchained_uses_dispatcher_per_edge() {
     let run = |chaining: bool| {
         let (image, entry) = image_from_words(&multiblock_words());

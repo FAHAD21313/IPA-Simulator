@@ -822,6 +822,27 @@ impl DynEngine {
             | "_swift_retain_n"
             | "_swift_bridgeObjectRetain" => a,
             "__Znwm" | "__Znam" | "__ZnwmRKSt9nothrow_t" => img.host_malloc(a),
+            // libc++ __shared_weak_count refcount ops. Layout: vptr
+            // at +0, shared_owners at +8, weak_owners at +16 (atomic
+            // longs). Decrement-only modelling: when weak hits 0 the
+            // virtual __on_zero_weak would destroy the control block;
+            // our bump allocator leaks storage regardless, and guest
+            // destructors with side effects are not run by this model
+            // (documented limitation; both backends agree).
+            "__ZNSt3__119__shared_weak_count16__release_sharedEv"
+            | "__ZNSt3__119__shared_weak_count14__release_weakEv"
+            | "__ZNSt3__119__shared_weak_count12__add_sharedEv"
+            | "__ZNSt3__119__shared_weak_count10__add_weakEv" => {
+                let off = if symbol.contains("weak") { 16 } else { 8 };
+                let cur = img.memory.read_u64(a + off).unwrap_or(0);
+                let next = if symbol.contains("release") {
+                    cur.wrapping_sub(1)
+                } else {
+                    cur.wrapping_add(1)
+                };
+                img.memory.write_u64(a + off, next).ok();
+                0
+            }
             "__ZdlPv" | "__ZdaPv" | "__cxa_atexit" | "___cxa_atexit" | "__cxa_finalize"
             | "___cxa_finalize" | "_atexit" => 0,
             _ => {

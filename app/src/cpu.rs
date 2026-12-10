@@ -3863,6 +3863,25 @@ impl CpuBackend for Interpreter {
                                 "_getpid" => Some(u64::from(std::process::id())),
                                 "_getpagesize" => Some(4096),
                                 "_pthread_getspecific" => Some(0),
+                                "__ZNSt3__119__shared_weak_count16__release_sharedEv"
+                                | "__ZNSt3__119__shared_weak_count14__release_weakEv"
+                                | "__ZNSt3__119__shared_weak_count12__add_sharedEv"
+                                | "__ZNSt3__119__shared_weak_count10__add_weakEv" => {
+                                    let off = if action_symbol.contains("weak") {
+                                        16
+                                    } else {
+                                        8
+                                    };
+                                    let cur =
+                                        self.image.memory.read_u64(regs[0] + off).unwrap_or(0);
+                                    let next = if action_symbol.contains("release") {
+                                        cur.wrapping_sub(1)
+                                    } else {
+                                        cur.wrapping_add(1)
+                                    };
+                                    self.image.memory.write_u64(regs[0] + off, next).ok();
+                                    Some(0)
+                                }
                                 "_backtrace" => {
                                     let want = (regs[1] as i64 as i32).max(0) as usize;
                                     let mut fp = self.x[29];
