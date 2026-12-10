@@ -12,6 +12,7 @@ const LC_DYLD_INFO: u32 = 0x22;
 const LC_DYLD_INFO_ONLY: u32 = 0x8000_0022;
 const LC_MAIN: u32 = 0x8000_0028;
 const LC_DYLD_CHAINED_FIXUPS: u32 = 0x8000_0034;
+const LC_SYMTAB: u32 = 0x2;
 
 #[derive(Debug, Clone)]
 pub struct Section {
@@ -56,6 +57,11 @@ pub struct MachO {
     pub image_base: u64,
     pub dyld_info: Option<DyldInfo>,
     pub chained_fixups: Option<LinkeditRange>,
+    /// Symbols defined in this image (LC_SYMTAB entries with
+    /// N_SECT/N_ABS type): (name as stored, preferred VA). Used to
+    /// resolve dyld binds to same-image definitions (vague-linkage
+    /// local statics and weak definitions) to their real VAs.
+    pub defined_symbols: Vec<(String, u64)>,
 }
 
 fn malformed(exe: &str) -> AppError {
@@ -199,6 +205,7 @@ impl MachO {
         let mut cryptid: u32 = 0;
         let mut dyld_info: Option<DyldInfo> = None;
         let mut chained_fixups: Option<LinkeditRange> = None;
+        let mut symtab: Option<(u32, u32, u32, u32)> = None; // symoff, nsyms, stroff, strsize
 
         let mut off = 32usize;
         for _ in 0..ncmds {
@@ -294,6 +301,17 @@ impl MachO {
                         size: u32le(&data, off + 12, exe)?,
                     });
                 }
+                LC_SYMTAB => {
+                    if cmdsize < 24 {
+                        return Err(malformed(exe));
+                    }
+                    symtab = Some((
+                        u32le(&data, off + 8, exe)?,
+                        u32le(&data, off + 12, exe)?,
+                        u32le(&data, off + 16, exe)?,
+                        u32le(&data, off + 20, exe)?,
+                    ));
+                }
                 _ => {}
             }
             off += cmdsize;
@@ -303,6 +321,37 @@ impl MachO {
             return Err(AppError::unsupported_binary(format!(
                 "{exe}: encrypted Mach-O (cryptid {cryptid}) is not supported"
             )));
+        }
+
+        // Defined symbols from LC_SYMTAB (N_SECT/N_ABS entries only).
+        let mut defined_symbols: Vec<(String, u64)> = Vec::new();
+        if let Some((symoff, nsyms, stroff, strsize)) = symtab {
+            let (symoff, nsyms, stroff, strsize) = (
+                symoff as usize,
+                nsyms as usize,
+                stroff as usize,
+                strsize as usize,
+            );
+            let str_end = stroff.saturating_add(strsize).min(data.len());
+            for i in 0..nsyms {
+                let eo = symoff + i * 16;
+                let Some(entry) = data.get(eo..eo + 16) else {
+                    break;
+                };
+                let n_strx = u32::from_le_bytes(entry[0..4].try_into().unwrap()) as usize;
+                let n_type = entry[4];
+                if n_strx == 0 || !(n_type & 0x0E == 0x0E || n_type & 0x0E == 0x02) {
+                    continue;
+                }
+                let n_value = u64::from_le_bytes(entry[8..16].try_into().unwrap());
+                if n_value == 0 {
+                    continue;
+                }
+                let name = cstring(&data, stroff + n_strx, str_end);
+                if !name.is_empty() {
+                    defined_symbols.push((name, n_value));
+                }
+            }
         }
 
         let image_base = segments.iter().find(|s| s.name == "__TEXT").map_or_else(
@@ -324,6 +373,7 @@ impl MachO {
             image_base,
             dyld_info,
             chained_fixups,
+            defined_symbols,
         })
     }
 

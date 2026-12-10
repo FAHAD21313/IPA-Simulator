@@ -675,6 +675,11 @@ pub fn parse_nominal_name(symbol: &str) -> Option<String> {
 pub struct LoadedImage {
     pub memory: GuestMemory,
     binds: BTreeMap<u64, BindInfo>,
+    /// Symbols defined in any loaded image (main + frameworks),
+    /// mapped to their slid VAs. Dyld binds to such symbols
+    /// (vague-linkage local statics/functions, same-image GOT
+    /// entries) resolve to the definition, not to a model allocation.
+    defined_symbols: BTreeMap<String, u64>,
     stub_ranges: Vec<(u64, u64, u64)>,
     /// Executable VA ranges (segments with execute protection), recorded at
     /// load for translation-time code-source validation.
@@ -1052,6 +1057,7 @@ pub fn load_images(
             protection_frozen: false,
         },
         binds: BTreeMap::new(),
+        defined_symbols: BTreeMap::new(),
         stub_ranges: macho.stub_range().into_iter().collect(),
         exec_ranges: Vec::new(),
         initializers: Vec::new(),
@@ -1118,6 +1124,9 @@ pub fn load_images(
                 .push((seg.vmaddr, seg.vmaddr + seg.vmsize));
         }
     }
+    for (name, va) in &macho.defined_symbols {
+        image.defined_symbols.entry(name.clone()).or_insert(*va);
+    }
     if let Some(range) = macho.chained_fixups {
         apply_chained_fixups(macho, range, &mut image, exe, 0)?;
     }
@@ -1150,6 +1159,12 @@ pub fn load_images(
             .ok_or_else(|| malformed(fw_name))?;
         let span = fw_pref_end - fw.image_base;
         let slide = fw_cursor.wrapping_sub(fw.image_base);
+        for (name, va) in &fw.defined_symbols {
+            image
+                .defined_symbols
+                .entry(name.clone())
+                .or_insert(va.wrapping_add(slide));
+        }
         image.memory.ensure_end(fw_cursor + span);
         for seg in &included {
             let copy_len = seg.filesize.min(seg.vmsize) as usize;
@@ -1201,12 +1216,20 @@ pub fn load_images(
     let island_base = image_top + HEAP_CAPACITY;
     let mut trampolines: BTreeMap<u64, u64> = BTreeMap::new();
     let mut trampoline_symbols: BTreeMap<u64, BindInfo> = BTreeMap::new();
+    // Function binds whose symbol is defined in a loaded image
+    // resolve directly to the definition VA (no trampoline): the
+    // guest calls the real code there.
+    let mut direct_values: BTreeMap<u64, u64> = BTreeMap::new();
     let mut next = island_base;
     for (slot, bind) in &image.binds {
         if !is_data_symbol(&bind.symbol) {
-            trampolines.insert(*slot, next);
-            trampoline_symbols.insert(next, bind.clone());
-            next += 16;
+            if let Some(&va) = image.defined_symbols.get(&bind.symbol) {
+                direct_values.insert(*slot, va);
+            } else {
+                trampolines.insert(*slot, next);
+                trampoline_symbols.insert(next, bind.clone());
+                next += 16;
+            }
         }
     }
     if next > island_base + ISLAND_CAPACITY {
@@ -1244,7 +1267,13 @@ pub fn load_images(
         let slots: Vec<(u64, u64)> = image
             .binds
             .keys()
-            .filter_map(|slot| image.trampolines.get(slot).map(|t| (*slot, *t)))
+            .filter_map(|slot| {
+                image
+                    .trampolines
+                    .get(slot)
+                    .or_else(|| direct_values.get(slot))
+                    .map(|t| (*slot, *t))
+            })
             .collect();
         for (slot, tramp) in slots {
             if let Some(off) = slot.checked_sub(base)
@@ -3496,6 +3525,13 @@ impl LoadedImage {
                 return Some(block);
             }
             return self.trampolines.get(&slot).copied();
+        }
+        // Same-image definitions (vague-linkage local statics and
+        // weak definitions bound through the GOT): dyld resolves
+        // these to the definition's own slid VA, whose storage the
+        // image already carries — not to a fresh zeroed allocation.
+        if let Some(&va) = self.defined_symbols.get(&bind.symbol) {
+            return Some(va);
         }
         if let Some(name) = bind.symbol.strip_prefix("_OBJC_CLASS_$_") {
             self.external_class(name)
