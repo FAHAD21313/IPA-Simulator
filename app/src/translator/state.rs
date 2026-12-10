@@ -31,6 +31,26 @@ pub(super) fn v_disp(reg: u8) -> i32 {
     V_OFF + (u32::from(reg) * 16) as i32
 }
 
+/// Load an FP scalar operand (ftype 0=S, 1=D) from a vector register
+/// in guest memory into an XMM register (by encoding index).
+pub(super) fn load_fp_into(buf: &mut CodeBuffer, dst: Reg, vreg: u8, ftype: u32) {
+    match ftype {
+        0 => buf.movss_load(dst, Operand::Mem(Mem::new(STATE, v_disp(vreg)))),
+        1 => buf.movsd_load(dst, Operand::Mem(Mem::new(STATE, v_disp(vreg)))),
+        _ => unreachable!("half-precision FP loads are rejected by callers"),
+    }
+}
+
+/// Load an FP scalar operand from a vector register in guest memory using
+/// a register-register move form (src is an XMM register number alias).
+pub(super) fn load_fp_into_reg(buf: &mut CodeBuffer, dst: Reg, src_xmm: Reg, ftype: u32) {
+    match ftype {
+        0 => buf.movss_load(dst, Operand::Reg(src_xmm)),
+        1 => buf.movsd_load(dst, Operand::Reg(src_xmm)),
+        _ => unreachable!(),
+    }
+}
+
 /// Load a full 128-bit vector register into host GPR pair (lo=dst_lo).
 pub(super) fn load_v128(buf: &mut CodeBuffer, lo: Reg, hi: Reg, vreg: u8) {
     buf.mov_from(lo, Operand::Mem(Mem::new(STATE, v_disp(vreg))), OpSize::Q);

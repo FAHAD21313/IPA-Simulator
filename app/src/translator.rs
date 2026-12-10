@@ -114,6 +114,7 @@ pub(super) struct LowerCtx {
     pub end_label: u32,
     pub end_pc: u64,
     pub slot_sites: Vec<SlotSite>,
+    pub next_label: u32,
     /// Arena host base address (engine mode; epilogue stub lives at +0).
     pub arena_base: u64,
     pub block_off: usize,
@@ -289,6 +290,7 @@ pub(super) fn lower_block_inner(
         end_label,
         end_pc,
         slot_sites: Vec::new(),
+        next_label: 100_000,
         arena_base,
         block_off,
     };
@@ -433,6 +435,23 @@ fn translate_instr(
         | Decoded::Hint => FlagClass::Neutral,
         _ => FlagClass::Clobberer,
     };
+    // FP/SIMD arms use GPR scratch registers (rax/rcx/rdx/r8) as temps
+    // for immediates, masks and lane staging; any cached guest-register
+    // residency in those registers is invalid across them.
+    if matches!(
+        d,
+        Decoded::SimdCopy { .. }
+            | Decoded::SimdModImm { .. }
+            | Decoded::SimdLogical { .. }
+            | Decoded::SimdThreeSame { .. }
+            | Decoded::SimdMisc { .. }
+            | Decoded::SimdCmpZero { .. }
+            | Decoded::FpConv { .. }
+            | Decoded::FpDp1 { .. }
+            | Decoded::FpMovImm { .. }
+    ) {
+        ctx.cache.invalidate();
+    }
     match class {
         FlagClass::Consumer | FlagClass::Clobberer => ctx.flush_flags(buf),
         FlagClass::Producer => {
@@ -858,6 +877,7 @@ fn translate_instr(
             let internal = ctx.pc_to_label.get(&target).copied();
             let cc = if nonzero { Cc::Ne } else { Cc::E };
             load_guest_c(buf, &mut ctx.cache, Reg::Rax, rt, false);
+            ctx.cache.invalidate_host(Reg::Rcx);
             buf.mov_reg(Reg::Rcx, Operand::Reg(Reg::Rax), OpSize::Q);
             if bit > 0 {
                 buf.shift_imm(ShiftOp::Shr, Reg::Rcx, bit as u8, OpSize::Q);
@@ -906,6 +926,670 @@ fn translate_instr(
             emit_return_x0(buf);
             Ok(())
         }
+        Decoded::FpMovImm { ftype, imm8, rd } => {
+            let bits = match ftype {
+                0 => crate::isa::expand_fp_imm(imm8, 8, 23),
+                1 => crate::isa::expand_fp_imm(imm8, 11, 52),
+                _ => crate::isa::expand_fp_imm(imm8, 5, 10),
+            };
+            buf.mov_imm(Reg::Rax, bits as i64, OpSize::Q);
+            buf.mov_to(
+                Operand::Mem(Mem::new(STATE, v_disp(rd))),
+                Reg::Rax,
+                OpSize::Q,
+            );
+            buf.alu_reg(AluOp::Xor, Operand::Reg(Reg::Rax), Reg::Rax, OpSize::Q);
+            buf.mov_to(
+                Operand::Mem(Mem::new(STATE, v_disp(rd) + 8)),
+                Reg::Rax,
+                OpSize::Q,
+            );
+            Ok(())
+        }
+        Decoded::FpDp2 {
+            ftype,
+            opcode,
+            rm,
+            rn,
+            rd,
+        } => {
+            if ftype == 3 {
+                return Err(unsupported("half-precision FP arithmetic in slice"));
+            }
+            let is_d = ftype == 1;
+            let p = if is_d { 0xF2 } else { 0xF3 };
+            load_fp_into(buf, Reg::Rax, rn, ftype);
+            load_fp_into(buf, Reg::Rcx, rm, ftype);
+            match opcode {
+                0 => buf.fp_arith(p, 0x59, Reg::Rax, Operand::Reg(Reg::Rcx)),
+                1 => buf.fp_arith(p, 0x5E, Reg::Rax, Operand::Reg(Reg::Rcx)),
+                2 => buf.fp_arith(p, 0x58, Reg::Rax, Operand::Reg(Reg::Rcx)),
+                3 => buf.fp_arith(p, 0x5C, Reg::Rax, Operand::Reg(Reg::Rcx)),
+                4 => emit_fp_maxmin(buf, ctx, ftype, false, false),
+                5 => emit_fp_maxmin(buf, ctx, ftype, true, false),
+                6 => emit_fp_maxmin(buf, ctx, ftype, false, true),
+                7 => emit_fp_maxmin(buf, ctx, ftype, true, true),
+                8 => {
+                    buf.fp_arith(p, 0x59, Reg::Rax, Operand::Reg(Reg::Rcx));
+                    emit_sign_xor(buf, Reg::Rax, Reg::Rdx, Reg::Rdi, ftype);
+                }
+                _ => return Err(unsupported("FP DP2 opcode not in slice")),
+            }
+            store_fp_scalar_from_xmm(buf, rd, Reg::Rax, if is_d { 8 } else { 4 });
+            Ok(())
+        }
+        Decoded::FpDp3 {
+            ftype,
+            neg,
+            sub,
+            rm,
+            ra,
+            rn,
+            rd,
+        } => {
+            if ftype == 3 {
+                return Err(unsupported("half-precision FP fused ops in slice"));
+            }
+            let is_d = ftype == 1;
+            let p = if is_d { 0xF2 } else { 0xF3 };
+            load_fp_into(buf, Reg::Rax, rn, ftype);
+            load_fp_into(buf, Reg::Rcx, rm, ftype);
+            load_fp_into(buf, Reg::Rdx, ra, ftype);
+            buf.fp_arith(p, 0x59, Reg::Rax, Operand::Reg(Reg::Rcx));
+            if neg {
+                // Temp must not be xmm2: it holds the accumulator operand.
+                emit_sign_xor(buf, Reg::Rax, Reg::Rdi, Reg::Rsi, ftype);
+            }
+            buf.fp_arith(
+                p,
+                if sub { 0x5C } else { 0x58 },
+                Reg::Rax,
+                Operand::Reg(Reg::Rdx),
+            );
+            store_fp_scalar_from_xmm(buf, rd, Reg::Rax, if is_d { 8 } else { 4 });
+            Ok(())
+        }
+        Decoded::FpDp1 { ftype, grp, rn, rd } => {
+            if ftype == 3 {
+                return Err(unsupported("half-precision FP DP1 in slice"));
+            }
+            let is_d = ftype == 1;
+            let p = if is_d { 0xF2 } else { 0xF3 };
+            load_fp_into(buf, Reg::Rax, rn, ftype);
+            let mut dest_ftype = ftype;
+            match grp {
+                0b000000 => {}
+                0b000001 => {
+                    // FABS
+                    if is_d {
+                        buf.mov_imm(Reg::Rcx, 0x7FFF_FFFF_FFFF_FFFFu64 as i64, OpSize::Q);
+                        buf.movq_xmm_gpr(Reg::Rcx, Reg::Rcx, true);
+                        buf.andpd(Reg::Rax, Operand::Reg(Reg::Rcx));
+                    } else {
+                        buf.mov_imm(Reg::Rcx, 0x7FFF_FFFFu32 as i32 as i64, OpSize::D);
+                        buf.movq_xmm_gpr(Reg::Rcx, Reg::Rcx, false);
+                        buf.andps(Reg::Rax, Operand::Reg(Reg::Rcx));
+                    }
+                }
+                0b000010 => emit_sign_xor(buf, Reg::Rax, Reg::Rdx, Reg::Rdi, ftype),
+                0b000011 => {
+                    buf.fp_arith(p, 0x51, Reg::Rax, Operand::Reg(Reg::Rax));
+                }
+                0b001000 | 0b001110 | 0b001111 => {
+                    if is_d {
+                        buf.roundsd(Reg::Rax, Operand::Reg(Reg::Rax), 0);
+                    } else {
+                        buf.roundss(Reg::Rax, Operand::Reg(Reg::Rax), 0);
+                    }
+                }
+                0b001001 => {
+                    if is_d {
+                        buf.roundsd(Reg::Rax, Operand::Reg(Reg::Rax), 1);
+                    } else {
+                        buf.roundss(Reg::Rax, Operand::Reg(Reg::Rax), 1);
+                    }
+                }
+                0b001010 => {
+                    if is_d {
+                        buf.roundsd(Reg::Rax, Operand::Reg(Reg::Rax), 2);
+                    } else {
+                        buf.roundss(Reg::Rax, Operand::Reg(Reg::Rax), 2);
+                    }
+                }
+                0b001011 => {
+                    if is_d {
+                        buf.roundsd(Reg::Rax, Operand::Reg(Reg::Rax), 3);
+                    } else {
+                        buf.roundss(Reg::Rax, Operand::Reg(Reg::Rax), 3);
+                    }
+                }
+                0b001100 => emit_frint_away(buf, ctx, ftype),
+                0b010000 => {
+                    if is_d {
+                        buf.roundsd(Reg::Rax, Operand::Reg(Reg::Rax), 3);
+                        buf.cvttsd2si(Reg::Rax, Operand::Reg(Reg::Rax), false);
+                        buf.cvtsi2sd(Reg::Rax, Operand::Reg(Reg::Rax), false);
+                    } else {
+                        buf.roundss(Reg::Rax, Operand::Reg(Reg::Rax), 3);
+                        buf.cvttss2si(Reg::Rax, Operand::Reg(Reg::Rax), false);
+                        buf.cvtsi2ss(Reg::Rax, Operand::Reg(Reg::Rax), false);
+                    }
+                }
+                0b010001 => {
+                    if is_d {
+                        buf.roundsd(Reg::Rax, Operand::Reg(Reg::Rax), 0);
+                        buf.cvttsd2si(Reg::Rax, Operand::Reg(Reg::Rax), false);
+                        buf.cvtsi2sd(Reg::Rax, Operand::Reg(Reg::Rax), false);
+                    } else {
+                        buf.roundss(Reg::Rax, Operand::Reg(Reg::Rax), 0);
+                        buf.cvttss2si(Reg::Rax, Operand::Reg(Reg::Rax), false);
+                        buf.cvtsi2ss(Reg::Rax, Operand::Reg(Reg::Rax), false);
+                    }
+                }
+                0b010010 => {
+                    if is_d {
+                        buf.roundsd(Reg::Rax, Operand::Reg(Reg::Rax), 3);
+                        buf.cvttsd2si(Reg::Rax, Operand::Reg(Reg::Rax), true);
+                        buf.cvtsi2sd(Reg::Rax, Operand::Reg(Reg::Rax), true);
+                    } else {
+                        buf.roundss(Reg::Rax, Operand::Reg(Reg::Rax), 3);
+                        buf.cvttss2si(Reg::Rax, Operand::Reg(Reg::Rax), true);
+                        buf.cvtsi2ss(Reg::Rax, Operand::Reg(Reg::Rax), true);
+                    }
+                }
+                0b010011 => {
+                    if is_d {
+                        buf.roundsd(Reg::Rax, Operand::Reg(Reg::Rax), 0);
+                        buf.cvttsd2si(Reg::Rax, Operand::Reg(Reg::Rax), true);
+                        buf.cvtsi2sd(Reg::Rax, Operand::Reg(Reg::Rax), true);
+                    } else {
+                        buf.roundss(Reg::Rax, Operand::Reg(Reg::Rax), 0);
+                        buf.cvttss2si(Reg::Rax, Operand::Reg(Reg::Rax), true);
+                        buf.cvtsi2ss(Reg::Rax, Operand::Reg(Reg::Rax), true);
+                    }
+                }
+                0b000100 | 0b000101 | 0b000111 => {
+                    dest_ftype = match (ftype, grp & 0x3) {
+                        (0, 1) => {
+                            buf.fp_arith(0xF3, 0x5A, Reg::Rax, Operand::Reg(Reg::Rax));
+                            1
+                        }
+                        (1, 0) => {
+                            buf.fp_arith(0xF2, 0x5A, Reg::Rax, Operand::Reg(Reg::Rax));
+                            0
+                        }
+                        _ => return Err(unsupported("FP precision conversion shape")),
+                    };
+                }
+                _ => return Err(unsupported("FP DP1 group not in slice")),
+            }
+            store_fp_scalar_from_xmm(buf, rd, Reg::Rax, if dest_ftype == 1 { 8 } else { 4 });
+            Ok(())
+        }
+        Decoded::FpCompare {
+            ftype,
+            rm,
+            rn,
+            ccmp,
+            cond,
+            nzcv_imm,
+            zero,
+        } => {
+            if ftype == 3 {
+                return Err(unsupported("half-precision FP compare in slice"));
+            }
+            let is_d = ftype == 1;
+            load_fp_into(buf, Reg::Rax, rn, ftype);
+            if zero {
+                buf.pxor(Reg::Rcx, Reg::Rcx);
+            } else {
+                load_fp_into(buf, Reg::Rcx, rm, ftype);
+            }
+            if ccmp {
+                emit_cond_true(buf, cond);
+                ctx.cache.invalidate();
+                buf.test_reg(Operand::Reg(Reg::Rax), Reg::Rax, OpSize::Q);
+                let cmp_label = ctx.fresh_label();
+                let done_label = ctx.fresh_label();
+                buf.jcc_label(Cc::Ne, cmp_label);
+                buf.mov_imm(Reg::Rax, nzcv_imm as i64, OpSize::D);
+                buf.mov_to(
+                    Operand::Mem(Mem::new(STATE, NZCV_DISP)),
+                    Reg::Rax,
+                    OpSize::D,
+                );
+                buf.jmp_label(done_label);
+                buf.mark_label(cmp_label);
+                emit_fp_compare_to_nzcv(buf, ctx, is_d);
+                buf.mark_label(done_label);
+                ctx.flags_pending = None;
+                return Ok(());
+            }
+            emit_fp_compare_to_nzcv(buf, ctx, is_d);
+            ctx.flags_pending = None;
+            Ok(())
+        }
+        Decoded::FpConv {
+            sf,
+            ftype,
+            rmode,
+            opcode,
+            rn,
+            rd,
+        } => {
+            let is_d = ftype == 1;
+            match opcode {
+                7 => {
+                    // FMOV general: GPR -> FP low bits.
+                    load_guest_c(buf, &mut ctx.cache, Reg::Rax, rn, false);
+                    if ftype == 3 {
+                        buf.alu_imm(AluOp::And, Reg::Rax, 0xFFFF, OpSize::D);
+                        buf.movq_xmm_gpr(Reg::Rax, Reg::Rax, false);
+                        store_fp_scalar_from_xmm(buf, rd, Reg::Rax, 4);
+                    } else if sf {
+                        buf.movq_xmm_gpr(Reg::Rax, Reg::Rax, true);
+                        store_fp_scalar_from_xmm(buf, rd, Reg::Rax, if is_d { 8 } else { 4 });
+                    } else {
+                        buf.movq_xmm_gpr(Reg::Rax, Reg::Rax, false);
+                        store_fp_scalar_from_xmm(buf, rd, Reg::Rax, if is_d { 8 } else { 4 });
+                    }
+                }
+                6 => {
+                    // FMOV general: FP -> GPR low bits.
+                    if ftype == 3 {
+                        buf.movzx(
+                            Reg::Rax,
+                            Operand::Mem(Mem::new(STATE, v_disp(rn))),
+                            OpSize::W,
+                        );
+                    } else {
+                        load_fp_into(buf, Reg::Rax, rn, ftype);
+                        buf.movq_gpr_xmm(Reg::Rax, Reg::Rax, sf && is_d);
+                    }
+                    store_guest(buf, Reg::Rax, rd, false);
+                    if rd != 31 {
+                        ctx.cache.note_store(rd, false, Reg::Rax);
+                    }
+                }
+                2 => {
+                    // SCVTF
+                    if ftype == 3 {
+                        return Err(unsupported("half-precision SCVTF in slice"));
+                    }
+                    load_guest_c(buf, &mut ctx.cache, Reg::Rax, rn, false);
+                    if is_d {
+                        buf.cvtsi2sd(Reg::Rax, Operand::Reg(Reg::Rax), sf);
+                    } else {
+                        buf.cvtsi2ss(Reg::Rax, Operand::Reg(Reg::Rax), sf);
+                    }
+                    store_fp_scalar_from_xmm(buf, rd, Reg::Rax, if is_d { 8 } else { 4 });
+                }
+                3 => {
+                    // UCVTF: 32-bit unsigned via sign-split; 64-bit via helper.
+                    if ftype == 3 {
+                        return Err(unsupported("UCVTF half in slice"));
+                    }
+                    if sf {
+                        load_guest_c(buf, &mut ctx.cache, Reg::Rax, rn, false);
+                        emit_ucvtf64(buf, ctx, ftype);
+                        store_fp_scalar_from_xmm(buf, rd, Reg::Rax, if is_d { 8 } else { 4 });
+                        return Ok(());
+                    }
+                    load_guest_c(buf, &mut ctx.cache, Reg::Rax, rn, false);
+                    let small_label = ctx.fresh_label();
+                    let done_label = ctx.fresh_label();
+                    buf.test_reg(Operand::Reg(Reg::Rax), Reg::Rax, OpSize::D);
+                    buf.jcc_label(Cc::Ns, small_label);
+                    buf.alu_imm(AluOp::Sub, Reg::Rax, i32::MIN as i64, OpSize::D);
+                    if is_d {
+                        buf.cvtsi2sd(Reg::Rax, Operand::Reg(Reg::Rax), false);
+                    } else {
+                        buf.cvtsi2ss(Reg::Rax, Operand::Reg(Reg::Rax), false);
+                    }
+                    emit_load_fp_const(
+                        buf,
+                        Reg::Rcx,
+                        Reg::Rdx,
+                        if is_d {
+                            0x41E0_0000_0000_0000
+                        } else {
+                            0x4F00_0000
+                        },
+                        is_d,
+                    );
+                    if is_d {
+                        buf.fp_arith(0xF2, 0x58, Reg::Rax, Operand::Reg(Reg::Rcx));
+                    } else {
+                        buf.fp_arith(0xF3, 0x58, Reg::Rax, Operand::Reg(Reg::Rcx));
+                    }
+                    buf.jmp_label(done_label);
+                    buf.mark_label(small_label);
+                    if is_d {
+                        buf.cvtsi2sd(Reg::Rax, Operand::Reg(Reg::Rax), false);
+                    } else {
+                        buf.cvtsi2ss(Reg::Rax, Operand::Reg(Reg::Rax), false);
+                    }
+                    buf.mark_label(done_label);
+                    store_fp_scalar_from_xmm(buf, rd, Reg::Rax, if is_d { 8 } else { 4 });
+                }
+                0 | 1 | 4 | 5 => {
+                    if ftype == 3 {
+                        return Err(unsupported("half-precision float-to-int in slice"));
+                    }
+                    let unsigned = opcode == 1 || opcode == 5;
+                    let eff_rmode = if opcode >= 4 { 4 } else { rmode };
+                    load_fp_into(buf, Reg::Rax, rn, ftype);
+                    if unsigned {
+                        if eff_rmode > 3 {
+                            return Err(unsupported("unsigned FCVTP/M/A in slice"));
+                        }
+                        emit_fcvt_unsigned(buf, ctx, ftype, sf, eff_rmode);
+                    } else {
+                        emit_fcvt_signed(buf, ctx, ftype, sf, eff_rmode);
+                    }
+                    store_guest(buf, Reg::Rax, rd, false);
+                    if rd != 31 {
+                        ctx.cache.note_store(rd, false, Reg::Rax);
+                    }
+                }
+                _ => return Err(unsupported("FP conversion opcode not in slice")),
+            }
+            Ok(())
+        }
+        Decoded::SimdCopy {
+            kind,
+            q,
+            imm5,
+            imm4,
+            rm,
+            rn,
+            rd,
+        } => {
+            use crate::arm64::CopyKind;
+            let width: u32 = if q { 128 } else { 64 };
+            match kind {
+                CopyKind::Ext => {
+                    let k = imm4;
+                    if k >= width / 8 {
+                        return Err(unsupported("EXT byte index out of range"));
+                    }
+                    // Concat qwords [rn_lo, rn_hi, rm_lo, rm_hi] in
+                    // rax/rcx/rdx/r8; result = concat >> (k*8), low 2 words.
+                    load_v128(buf, Reg::Rax, Reg::Rcx, rn);
+                    load_v128(buf, Reg::Rdx, Reg::R8, rm);
+                    let srcs = [Reg::Rax, Reg::Rcx, Reg::Rdx, Reg::R8];
+                    for dest_word in 0..2u32 {
+                        let src_word = (k / 8) + dest_word;
+                        let byte_shift = (k % 8) * 8;
+                        let dst = if dest_word == 0 { Reg::Rax } else { Reg::Rcx };
+                        if byte_shift == 0 {
+                            if srcs[src_word as usize] != dst {
+                                buf.mov_reg(dst, Operand::Reg(srcs[src_word as usize]), OpSize::Q);
+                            }
+                        } else {
+                            buf.mov_reg(dst, Operand::Reg(srcs[src_word as usize]), OpSize::Q);
+                            buf.shift_imm(ShiftOp::Shr, dst, byte_shift as u8, OpSize::Q);
+                            if src_word + 1 < 4 {
+                                buf.mov_reg(
+                                    Reg::R9,
+                                    Operand::Reg(srcs[(src_word + 1) as usize]),
+                                    OpSize::Q,
+                                );
+                                buf.shift_imm(
+                                    ShiftOp::Shl,
+                                    Reg::R9,
+                                    (64 - byte_shift) as u8,
+                                    OpSize::Q,
+                                );
+                                buf.alu_reg(AluOp::Or, Operand::Reg(dst), Reg::R9, OpSize::Q);
+                            }
+                        }
+                    }
+                    if !q {
+                        buf.alu_reg(AluOp::Xor, Operand::Reg(Reg::Rcx), Reg::Rcx, OpSize::Q);
+                    }
+                    store_v128(buf, rd, Reg::Rax, Reg::Rcx);
+                }
+                CopyKind::DupElem
+                | CopyKind::DupGen
+                | CopyKind::InsGen
+                | CopyKind::Smov
+                | CopyKind::Umov
+                | CopyKind::InsElem => {
+                    let tz = imm5.trailing_zeros();
+                    let esize: u32 = 8 << tz;
+                    let index = imm5 >> (tz + 1);
+                    let lane_bytes = esize / 8;
+                    match kind {
+                        CopyKind::DupElem => {
+                            load_lane(buf, Reg::Rax, rn, index * lane_bytes, esize);
+                            for lane in 0..width / esize {
+                                store_lane(buf, rd, lane * lane_bytes, esize, Reg::Rax);
+                            }
+                        }
+                        CopyKind::DupGen => {
+                            load_guest_c(buf, &mut ctx.cache, Reg::Rax, rn, false);
+                            emit_and_mask(buf, Reg::Rax, esize, true);
+                            for lane in 0..width / esize {
+                                store_lane(buf, rd, lane * lane_bytes, esize, Reg::Rax);
+                            }
+                        }
+                        CopyKind::InsGen => {
+                            if !q {
+                                return Err(unsupported("INS general requires Q=1"));
+                            }
+                            load_guest_c(buf, &mut ctx.cache, Reg::Rcx, rn, false);
+                            store_lane(buf, rd, index * lane_bytes, esize, Reg::Rcx);
+                        }
+                        CopyKind::Smov => {
+                            if esize > 32 {
+                                return Err(unsupported("SMOV element size > 32"));
+                            }
+                            load_lane_sx(buf, Reg::Rax, rn, index * lane_bytes, esize);
+                            store_guest(buf, Reg::Rax, rd, false);
+                            if rd != 31 {
+                                ctx.cache.note_store(rd, false, Reg::Rax);
+                            }
+                        }
+                        CopyKind::Umov => {
+                            load_lane(buf, Reg::Rax, rn, index * lane_bytes, esize);
+                            store_guest(buf, Reg::Rax, rd, false);
+                            if rd != 31 {
+                                ctx.cache.note_store(rd, false, Reg::Rax);
+                            }
+                        }
+                        CopyKind::InsElem => {
+                            let src_index = imm4 >> tz;
+                            load_lane(buf, Reg::Rcx, rm, src_index * lane_bytes, esize);
+                            store_lane(buf, rd, index * lane_bytes, esize, Reg::Rcx);
+                        }
+                        CopyKind::Ext => unreachable!(),
+                    }
+                }
+            }
+            Ok(())
+        }
+        Decoded::SimdModImm {
+            q,
+            op,
+            cmode,
+            imm8,
+            bit29,
+            bit11,
+            rd,
+        } => {
+            let value: u128 = if cmode == 0b1111 {
+                // FMOV vector immediate (lane replicated).
+                let (lane_bits, lane_val): (u32, u128) = if bit29 == 1 {
+                    if !q {
+                        return Err(unsupported("FMOV vector D requires Q=1"));
+                    }
+                    (64, u128::from(crate::isa::expand_fp_imm(imm8, 11, 52)))
+                } else if bit11 == 1 {
+                    (16, u128::from(crate::isa::expand_fp_imm(imm8, 5, 10)))
+                } else {
+                    (32, u128::from(crate::isa::expand_fp_imm(imm8, 8, 23)))
+                };
+                let mut v: u128 = 0;
+                let mut s = 0;
+                while s < 128 {
+                    v |= lane_val << s;
+                    s += lane_bits;
+                }
+                v
+            } else {
+                let imm8v: u128 = if op == 1 {
+                    u128::from((!imm8) & 0xFF)
+                } else {
+                    u128::from(imm8)
+                };
+                if cmode == 0b1110 {
+                    let mut v: u128 = 0;
+                    for i in 0..16 {
+                        v |= imm8v << (i * 8);
+                    }
+                    v
+                } else {
+                    let lane_bits: u32 = if cmode >> 3 == 0 { 32 } else { 64 };
+                    let shift = ((cmode & 7) >> 1) * 8;
+                    let lane_val = imm8v << shift;
+                    let mut v: u128 = 0;
+                    let mut s = 0;
+                    while s < 128 {
+                        v |= lane_val << s;
+                        s += lane_bits;
+                    }
+                    v
+                }
+            };
+            let value = if q {
+                value
+            } else {
+                value & 0xFFFF_FFFF_FFFF_FFFF
+            };
+            buf.mov_imm(Reg::Rax, value as u64 as i64, OpSize::Q);
+            buf.mov_to(
+                Operand::Mem(Mem::new(STATE, v_disp(rd))),
+                Reg::Rax,
+                OpSize::Q,
+            );
+            buf.mov_imm(Reg::Rax, (value >> 64) as u64 as i64, OpSize::Q);
+            buf.mov_to(
+                Operand::Mem(Mem::new(STATE, v_disp(rd) + 8)),
+                Reg::Rax,
+                OpSize::Q,
+            );
+            Ok(())
+        }
+        Decoded::SimdLogical {
+            q,
+            u,
+            b2321,
+            rm,
+            rn,
+            rd,
+        } => {
+            // (u,biti21) -> op: AND(0,1) BIC(0,3) ORR(0,5) ORN(0,7) EOR(1,1) EON(1,3)
+            let kind = match (u, b2321) {
+                (0, 1) => 0,
+                (0, 3) => 1,
+                (0, 5) => 2,
+                (0, 7) => 3,
+                (1, 1) => 4,
+                (1, 3) => 5,
+                _ => return Err(unsupported("SIMD logical form")),
+            };
+            load_v128(buf, Reg::Rax, Reg::Rcx, rn);
+            load_v128(buf, Reg::Rdx, Reg::R8, rm);
+            for (dst, src) in [(Reg::Rax, Reg::Rdx), (Reg::Rcx, Reg::R8)] {
+                match kind {
+                    0 => {
+                        buf.alu_reg(AluOp::And, Operand::Reg(dst), src, OpSize::Q);
+                    }
+                    1 => {
+                        buf.mov_reg(Reg::R9, Operand::Reg(src), OpSize::Q);
+                        buf.alu_imm(AluOp::Xor, Reg::R9, -1, OpSize::Q);
+                        buf.alu_reg(AluOp::And, Operand::Reg(dst), Reg::R9, OpSize::Q);
+                    }
+                    2 => {
+                        buf.alu_reg(AluOp::Or, Operand::Reg(dst), src, OpSize::Q);
+                    }
+                    3 => {
+                        buf.alu_reg(AluOp::Or, Operand::Reg(dst), src, OpSize::Q);
+                        buf.alu_imm(AluOp::Xor, dst, -1, OpSize::Q);
+                    }
+                    4 => {
+                        buf.alu_reg(AluOp::Xor, Operand::Reg(dst), src, OpSize::Q);
+                    }
+                    _ => {
+                        buf.alu_reg(AluOp::Xor, Operand::Reg(dst), src, OpSize::Q);
+                        buf.alu_imm(AluOp::Xor, dst, -1, OpSize::Q);
+                    }
+                }
+            }
+            if !q {
+                buf.alu_reg(AluOp::Xor, Operand::Reg(Reg::Rcx), Reg::Rcx, OpSize::Q);
+            }
+            store_v128(buf, rd, Reg::Rax, Reg::Rcx);
+            Ok(())
+        }
+        Decoded::SimdThreeSame {
+            q,
+            u,
+            scalar,
+            size,
+            opcode,
+            rm,
+            rn,
+            rd,
+        } => lower_simd_three_same(buf, ctx, pc, idx, q, u, scalar, size, opcode, rm, rn, rd),
+        Decoded::SimdCmpZero {
+            q,
+            u,
+            scalar,
+            size,
+            op_bit,
+            rn,
+            rd,
+        } => {
+            let esize: u32 = 8 << size;
+            let width_bits: u32 = if scalar {
+                esize
+            } else if q {
+                128
+            } else {
+                64
+            };
+            let lanes = width_bits / esize;
+            let cc = match (u, op_bit) {
+                (false, 0) => Cc::G,
+                (false, 1) => Cc::E,
+                (true, 0) => Cc::Ge,
+                _ => Cc::Le,
+            };
+            for lane in 0..lanes {
+                load_lane_sx(buf, Reg::Rax, rn, lane * (esize / 8), esize);
+                buf.alu_imm(AluOp::Cmp, Reg::Rax, 0, OpSize::Q);
+                buf.setcc(cc, Reg::Rcx);
+                buf.movzx(Reg::Rax, Operand::Reg(Reg::Rcx), OpSize::B);
+                buf.neg_reg(Reg::Rax, OpSize::Q);
+                store_lane(buf, rd, lane * (esize / 8), esize, Reg::Rax);
+            }
+            if scalar {
+                zero_v_range(buf, rd, esize / 8);
+            }
+            Ok(())
+        }
+        Decoded::SimdMisc {
+            q,
+            u,
+            scalar,
+            size,
+            op6,
+            bit20,
+            rn,
+            rd,
+        } => lower_simd_misc(buf, ctx, pc, word, q, u, scalar, size, op6, bit20, rn, rd),
         Decoded::LoadPair {
             fp,
             load,
@@ -1161,9 +1845,6 @@ fn translate_instr(
             rt,
             fp,
         } => {
-            if fp {
-                return Err(unsupported("FP/SIMD register-offset load/store in slice"));
-            }
             // Offset register into rcx (extended per option, then << shift).
             load_guest_c(buf, &mut ctx.cache, Reg::Rcx, rm, false);
             match option {
@@ -1194,7 +1875,7 @@ fn translate_instr(
             load_guest_c(buf, &mut ctx.cache, Reg::Rax, rn, true);
             buf.alu_reg(AluOp::Add, Operand::Reg(Reg::Rax), Reg::Rcx, OpSize::Q);
             ctx.cache.invalidate_host(Reg::Rax);
-            lower_ldst_access(buf, ctx, pc, idx, kind, access, rt, false)
+            lower_ldst_access(buf, ctx, pc, idx, kind, access, rt, fp)
         }
         Decoded::LoadStoreUnsigned {
             kind,
@@ -1552,6 +2233,1698 @@ fn lower_pair(
         }
         store_guest(buf, Reg::Rax, rn, true);
         ctx.cache.invalidate();
+    }
+    Ok(())
+}
+
+/// Flip the sign bit of an FP scalar in XMM `dst` using XMM temp `tmp_xmm`
+/// (loaded from GPR `tmp_gpr`).
+fn emit_sign_xor(buf: &mut CodeBuffer, dst: Reg, tmp_xmm: Reg, tmp_gpr: Reg, ftype: u32) {
+    if ftype == 1 {
+        buf.mov_imm(tmp_gpr, i64::MIN, OpSize::Q);
+        buf.movq_xmm_gpr(tmp_xmm, tmp_gpr, true);
+    } else {
+        buf.mov_imm(tmp_gpr, 0x8000_0000u32 as i32 as i64, OpSize::D);
+        buf.movq_xmm_gpr(tmp_xmm, tmp_gpr, false);
+    }
+    buf.xorps(dst, Operand::Reg(tmp_xmm));
+}
+
+/// Load a constant FP bit pattern into an XMM register via a GPR temp.
+fn emit_load_fp_const(buf: &mut CodeBuffer, dst_xmm: Reg, tmp_gpr: Reg, bits: u64, is_d: bool) {
+    if is_d {
+        buf.mov_imm(tmp_gpr, bits as i64, OpSize::Q);
+        buf.movq_xmm_gpr(dst_xmm, tmp_gpr, true);
+    } else {
+        buf.mov_imm(tmp_gpr, bits as u32 as i32 as i64, OpSize::D);
+        buf.movq_xmm_gpr(dst_xmm, tmp_gpr, false);
+    }
+}
+
+/// FMAX/FMIN (numeric=false: NaN propagates; numeric=true: MAXNM/MINNM
+/// returns the non-NaN operand). Operands in xmm0 (a) and xmm1 (b);
+/// result in xmm0.
+fn emit_fp_maxmin(
+    buf: &mut CodeBuffer,
+    ctx: &mut LowerCtx,
+    ftype: u32,
+    is_min: bool,
+    numeric: bool,
+) {
+    let is_d = ftype == 1;
+    let p = if is_d { 0xF2 } else { 0xF3 };
+    let nan_label = ctx.fresh_label();
+    let done_label = ctx.fresh_label();
+    buf.ucomiss(Reg::Rax, Operand::Reg(Reg::Rcx), is_d);
+    buf.jcc_label(Cc::P, nan_label);
+    buf.fp_arith(
+        p,
+        if is_min { 0x5D } else { 0x5F },
+        Reg::Rax,
+        Operand::Reg(Reg::Rcx),
+    );
+    buf.jmp_label(done_label);
+    buf.mark_label(nan_label);
+    if numeric {
+        // If b is NaN (or both), keep a; else a is NaN, result is b.
+        buf.ucomiss(Reg::Rcx, Operand::Reg(Reg::Rcx), is_d);
+        buf.jcc_label(Cc::P, done_label);
+        if is_d {
+            buf.movsd_load(Reg::Rax, Operand::Reg(Reg::Rcx));
+        } else {
+            buf.movss_load(Reg::Rax, Operand::Reg(Reg::Rcx));
+        }
+    } else {
+        // Non-numeric: result must be NaN. Keep a if it is NaN, else copy b.
+        buf.ucomiss(Reg::Rax, Operand::Reg(Reg::Rax), is_d);
+        buf.jcc_label(Cc::P, done_label);
+        if is_d {
+            buf.movsd_load(Reg::Rax, Operand::Reg(Reg::Rcx));
+        } else {
+            buf.movss_load(Reg::Rax, Operand::Reg(Reg::Rcx));
+        }
+    }
+    buf.mark_label(done_label);
+}
+
+/// Compare xmm0 vs xmm1 (already loaded) and materialise guest NZCV:
+/// unordered (NaN) -> N0 Z0 C1 V1; eq -> 0110; lt -> 1000; gt -> 0010.
+fn emit_fp_compare_to_nzcv(buf: &mut CodeBuffer, ctx: &mut LowerCtx, is_d: bool) {
+    let unord_label = ctx.fresh_label();
+    let less_label = ctx.fresh_label();
+    let eq_label = ctx.fresh_label();
+    let store_label = ctx.fresh_label();
+    buf.ucomiss(Reg::Rax, Operand::Reg(Reg::Rcx), is_d);
+    buf.jcc_label(Cc::P, unord_label);
+    buf.jcc_label(Cc::B, less_label);
+    buf.jcc_label(Cc::E, eq_label);
+    buf.mov_imm(Reg::Rax, 0b0010, OpSize::D); // gt: C only
+    buf.jmp_label(store_label);
+    buf.mark_label(less_label);
+    buf.mov_imm(Reg::Rax, 0b1000, OpSize::D); // lt: N only
+    buf.jmp_label(store_label);
+    buf.mark_label(eq_label);
+    buf.mov_imm(Reg::Rax, 0b0110, OpSize::D); // eq: Z|C
+    buf.jmp_label(store_label);
+    buf.mark_label(unord_label);
+    buf.mov_imm(Reg::Rax, 0b0011, OpSize::D); // NaN: C|V
+    buf.mark_label(store_label);
+    buf.mov_to(
+        Operand::Mem(Mem::new(STATE, NZCV_DISP)),
+        Reg::Rax,
+        OpSize::D,
+    );
+}
+
+/// FRINTA (round ties away): src in xmm0; result back into xmm0.
+fn emit_frint_away(buf: &mut CodeBuffer, ctx: &mut LowerCtx, ftype: u32) {
+    let is_d = ftype == 1;
+    let p = if is_d { 0xF2 } else { 0xF3 };
+    let done_label = ctx.fresh_label();
+    let neg_label = ctx.fresh_label();
+    // xmm1 = trunc(src); xmm2 = src - xmm1 (signed fraction)
+    if is_d {
+        buf.movsd_load(Reg::Rcx, Operand::Reg(Reg::Rax));
+        buf.roundsd(Reg::Rcx, Operand::Reg(Reg::Rcx), 3);
+        buf.movsd_load(Reg::Rdx, Operand::Reg(Reg::Rax));
+        buf.fp_arith(0xF2, 0x5C, Reg::Rdx, Operand::Reg(Reg::Rcx));
+    } else {
+        buf.movss_load(Reg::Rcx, Operand::Reg(Reg::Rax));
+        buf.roundss(Reg::Rcx, Operand::Reg(Reg::Rcx), 3);
+        buf.movss_load(Reg::Rdx, Operand::Reg(Reg::Rax));
+        buf.fp_arith(0xF3, 0x5C, Reg::Rdx, Operand::Reg(Reg::Rcx));
+    }
+    // |frac| in xmm2
+    if is_d {
+        buf.mov_imm(Reg::Rsi, 0x7FFF_FFFF_FFFF_FFFFu64 as i64, OpSize::Q);
+        buf.movq_xmm_gpr(Reg::Rdi, Reg::Rsi, true);
+        buf.andpd(Reg::Rdx, Operand::Reg(Reg::Rdi));
+        emit_load_fp_const(buf, Reg::Rdi, Reg::Rsi, 0x3FE0_0000_0000_0000, true);
+    } else {
+        buf.mov_imm(Reg::Rsi, 0x7FFF_FFFFu32 as i32 as i64, OpSize::D);
+        buf.movq_xmm_gpr(Reg::Rdi, Reg::Rsi, false);
+        buf.andps(Reg::Rdx, Operand::Reg(Reg::Rdi));
+        emit_load_fp_const(buf, Reg::Rdi, Reg::Rsi, 0x3F00_0000, false);
+    }
+    buf.ucomiss(Reg::Rdx, Operand::Reg(Reg::Rdi), is_d);
+    buf.jcc_label(Cc::B, done_label); // |frac| < 0.5: keep trunc
+    // Adjust by +-1 according to src sign (test via bt on GPR copy).
+    if is_d {
+        buf.movq_gpr_xmm(Reg::Rsi, Reg::Rax, true);
+        buf.test_reg(Operand::Reg(Reg::Rsi), Reg::Rsi, OpSize::Q);
+    } else {
+        buf.movq_gpr_xmm(Reg::Rsi, Reg::Rax, false);
+        buf.test_reg(Operand::Reg(Reg::Rsi), Reg::Rsi, OpSize::D);
+    }
+    buf.jcc_label(Cc::L, neg_label);
+    emit_load_fp_const(
+        buf,
+        Reg::Rdi,
+        Reg::Rsi,
+        if is_d {
+            0x3FF0_0000_0000_0000
+        } else {
+            0x3F80_0000
+        },
+        is_d,
+    );
+    buf.fp_arith(p, 0x58, Reg::Rcx, Operand::Reg(Reg::Rdi));
+    buf.jmp_label(done_label);
+    buf.mark_label(neg_label);
+    emit_load_fp_const(
+        buf,
+        Reg::Rdi,
+        Reg::Rsi,
+        if is_d {
+            0x3FF0_0000_0000_0000
+        } else {
+            0x3F80_0000
+        },
+        is_d,
+    );
+    buf.fp_arith(p, 0x5C, Reg::Rcx, Operand::Reg(Reg::Rdi));
+    buf.mark_label(done_label);
+    if is_d {
+        buf.movsd_load(Reg::Rax, Operand::Reg(Reg::Rcx));
+    } else {
+        buf.movss_load(Reg::Rax, Operand::Reg(Reg::Rcx));
+    }
+}
+
+fn emit_cvt_int(buf: &mut CodeBuffer, ftype: u32, sf: bool, trunc: bool) {
+    let is_d = ftype == 1;
+    match (trunc, is_d) {
+        (true, true) => buf.cvttsd2si(Reg::Rax, Operand::Reg(Reg::Rax), sf),
+        (true, false) => buf.cvttss2si(Reg::Rax, Operand::Reg(Reg::Rax), sf),
+        (false, true) => buf.cvtsd2si(Reg::Rax, Operand::Reg(Reg::Rax), sf),
+        (false, false) => buf.cvtss2si(Reg::Rax, Operand::Reg(Reg::Rax), sf),
+    }
+}
+
+fn emit_cvtsi_to_xmm1(buf: &mut CodeBuffer, ftype: u32, sf: bool) {
+    if ftype == 1 {
+        buf.cvtsi2sd(Reg::Rcx, Operand::Reg(Reg::Rax), sf);
+    } else {
+        buf.cvtsi2ss(Reg::Rcx, Operand::Reg(Reg::Rax), sf);
+    }
+}
+
+/// Signed float->int conversion. Source in xmm0; result in rax.
+/// rmode: 0=N (nearest even), 1=P (ceil), 2=M (floor), 3=Z (trunc), 4=A (away).
+/// NaN -> 0; overflow saturates (host cvt sentinel corrected by range check).
+fn emit_fcvt_signed(buf: &mut CodeBuffer, ctx: &mut LowerCtx, ftype: u32, sf: bool, rmode: u32) {
+    let is_d = ftype == 1;
+    let nan_label = ctx.fresh_label();
+    let sat_label = ctx.fresh_label();
+    let done_label = ctx.fresh_label();
+    buf.ucomiss(Reg::Rax, Operand::Reg(Reg::Rax), is_d);
+    buf.jcc_label(Cc::P, nan_label);
+    match rmode {
+        0 => emit_cvt_int(buf, ftype, sf, false),
+        3 => emit_cvt_int(buf, ftype, sf, true),
+        1 => {
+            emit_cvt_int(buf, ftype, sf, true);
+            emit_cvtsi_to_xmm1(buf, ftype, sf);
+            buf.ucomiss(Reg::Rcx, Operand::Reg(Reg::Rax), is_d);
+            buf.jcc_label(Cc::Ae, sat_label);
+            buf.alu_imm(AluOp::Add, Reg::Rax, 1, size(sf));
+        }
+        2 => {
+            emit_cvt_int(buf, ftype, sf, true);
+            emit_cvtsi_to_xmm1(buf, ftype, sf);
+            buf.ucomiss(Reg::Rcx, Operand::Reg(Reg::Rax), is_d);
+            buf.jcc_label(Cc::Be, sat_label);
+            buf.alu_imm(AluOp::Sub, Reg::Rax, 1, size(sf));
+        }
+        _ => {
+            // Away: trunc, then adjust when |frac| >= 0.5 (reuse away logic
+            // on the float in xmm0, then convert trunc path result +-1).
+            emit_cvt_int(buf, ftype, sf, true);
+            // xmm1 = back-converted trunc value.
+            emit_cvtsi_to_xmm1(buf, ftype, sf);
+            // xmm2 = |src - trunc|
+            if is_d {
+                buf.movsd_load(Reg::Rdx, Operand::Reg(Reg::Rax));
+                buf.fp_arith(0xF2, 0x5C, Reg::Rdx, Operand::Reg(Reg::Rcx));
+                buf.mov_imm(Reg::Rsi, 0x7FFF_FFFF_FFFF_FFFFu64 as i64, OpSize::Q);
+                buf.movq_xmm_gpr(Reg::Rdi, Reg::Rsi, true);
+                buf.andpd(Reg::Rdx, Operand::Reg(Reg::Rdi));
+                emit_load_fp_const(buf, Reg::Rdi, Reg::Rsi, 0x3FE0_0000_0000_0000, true);
+            } else {
+                buf.movss_load(Reg::Rdx, Operand::Reg(Reg::Rax));
+                buf.fp_arith(0xF3, 0x5C, Reg::Rdx, Operand::Reg(Reg::Rcx));
+                buf.mov_imm(Reg::Rsi, 0x7FFF_FFFFu32 as i32 as i64, OpSize::D);
+                buf.movq_xmm_gpr(Reg::Rdi, Reg::Rsi, false);
+                buf.andps(Reg::Rdx, Operand::Reg(Reg::Rdi));
+                emit_load_fp_const(buf, Reg::Rdi, Reg::Rsi, 0x3F00_0000, false);
+            }
+            buf.ucomiss(Reg::Rdx, Operand::Reg(Reg::Rdi), is_d);
+            buf.jcc_label(Cc::B, sat_label);
+            if is_d {
+                buf.movq_gpr_xmm(Reg::Rsi, Reg::Rax, true);
+                buf.test_reg(Operand::Reg(Reg::Rsi), Reg::Rsi, OpSize::Q);
+            } else {
+                buf.movq_gpr_xmm(Reg::Rsi, Reg::Rax, false);
+                buf.test_reg(Operand::Reg(Reg::Rsi), Reg::Rsi, OpSize::D);
+            }
+            let neg_label = ctx.fresh_label();
+            buf.jcc_label(Cc::L, neg_label);
+            buf.alu_imm(AluOp::Add, Reg::Rax, 1, size(sf));
+            buf.jmp_label(sat_label);
+            buf.mark_label(neg_label);
+            buf.alu_imm(AluOp::Sub, Reg::Rax, 1, size(sf));
+        }
+    }
+    buf.mark_label(sat_label);
+    // Saturation fixup: host cvt yields the INT_MIN sentinel for overflow
+    // above max as well as for a genuine INT_MIN result; decide by range.
+    if sf {
+        buf.mov_imm(Reg::Rcx, i64::MIN, OpSize::Q);
+        buf.alu_reg(AluOp::Cmp, Operand::Reg(Reg::Rax), Reg::Rcx, OpSize::Q);
+        buf.jcc_label(Cc::Ne, done_label);
+        emit_load_fp_const(
+            buf,
+            Reg::Rcx,
+            Reg::Rdx,
+            if is_d {
+                0x43E0_0000_0000_0000
+            } else {
+                0x4F00_0000
+            },
+            is_d,
+        );
+        buf.ucomiss(Reg::Rax, Operand::Reg(Reg::Rcx), is_d);
+        buf.jcc_label(Cc::B, done_label);
+        buf.mov_imm(Reg::Rax, i64::MAX, OpSize::Q);
+    } else {
+        buf.mov_imm(Reg::Rcx, 0x8000_0000u32 as i32 as i64, OpSize::D);
+        buf.alu_reg(AluOp::Cmp, Operand::Reg(Reg::Rax), Reg::Rcx, OpSize::Q);
+        buf.jcc_label(Cc::Ne, done_label);
+        emit_load_fp_const(
+            buf,
+            Reg::Rcx,
+            Reg::Rdx,
+            if is_d {
+                0x41E0_0000_0000_0000
+            } else {
+                0x4F00_0000
+            },
+            is_d,
+        );
+        buf.ucomiss(Reg::Rax, Operand::Reg(Reg::Rcx), is_d);
+        buf.jcc_label(Cc::B, done_label);
+        buf.mov_imm(Reg::Rax, 0x7FFF_FFFF, OpSize::D);
+    }
+    buf.jmp_label(done_label);
+    buf.mark_label(nan_label);
+    buf.alu_reg(AluOp::Xor, Operand::Reg(Reg::Rax), Reg::Rax, OpSize::D);
+    buf.mark_label(done_label);
+}
+
+/// Unsigned 64-bit GPR -> FP conversion (UCVTF sf=1): input u64 in rax,
+/// result in xmm0. Sign-split: hi = cvt(x >> 1) * 2 (+1.0 if lsb set,
+/// exactly rounded at that magnitude since ULP >> 1 there).
+fn emit_ucvtf64(buf: &mut CodeBuffer, ctx: &mut LowerCtx, ftype: u32) {
+    let is_d = ftype == 1;
+    let small_label = ctx.fresh_label();
+    let done_label = ctx.fresh_label();
+    let adj_label = ctx.fresh_label();
+    buf.test_reg(Operand::Reg(Reg::Rax), Reg::Rax, OpSize::Q);
+    buf.jcc_label(Cc::Ns, small_label);
+    buf.mov_reg(Reg::Rcx, Operand::Reg(Reg::Rax), OpSize::Q);
+    buf.shift_imm(ShiftOp::Shr, Reg::Rcx, 1, OpSize::Q);
+    if is_d {
+        buf.cvtsi2sd(Reg::Rax, Operand::Reg(Reg::Rcx), true);
+    } else {
+        buf.cvtsi2ss(Reg::Rax, Operand::Reg(Reg::Rcx), true);
+    }
+    emit_load_fp_const(
+        buf,
+        Reg::Rcx,
+        Reg::Rsi,
+        if is_d {
+            0x4000_0000_0000_0000
+        } else {
+            0x4000_0000
+        },
+        is_d,
+    );
+    if is_d {
+        buf.fp_arith(0xF2, 0x59, Reg::Rax, Operand::Reg(Reg::Rcx));
+    } else {
+        buf.fp_arith(0xF3, 0x59, Reg::Rax, Operand::Reg(Reg::Rcx));
+    }
+    buf.test_imm(Reg::Rax, 1, OpSize::Q);
+    buf.jcc_label(Cc::Ne, adj_label);
+    buf.jmp_label(done_label);
+    buf.mark_label(adj_label);
+    emit_load_fp_const(
+        buf,
+        Reg::Rcx,
+        Reg::Rsi,
+        if is_d {
+            0x3FF0_0000_0000_0000
+        } else {
+            0x3F80_0000
+        },
+        is_d,
+    );
+    if is_d {
+        buf.fp_arith(0xF2, 0x58, Reg::Rax, Operand::Reg(Reg::Rcx));
+    } else {
+        buf.fp_arith(0xF3, 0x58, Reg::Rax, Operand::Reg(Reg::Rcx));
+    }
+    buf.jmp_label(done_label);
+    buf.mark_label(small_label);
+    if is_d {
+        buf.cvtsi2sd(Reg::Rax, Operand::Reg(Reg::Rax), true);
+    } else {
+        buf.cvtsi2ss(Reg::Rax, Operand::Reg(Reg::Rax), true);
+    }
+    buf.mark_label(done_label);
+}
+
+/// Unsigned float->int (N/Z only). Source in xmm0; result in rax.
+fn emit_fcvt_unsigned(buf: &mut CodeBuffer, ctx: &mut LowerCtx, ftype: u32, sf: bool, rmode: u32) {
+    let is_d = ftype == 1;
+    let trunc = rmode == 3;
+    let nan_label = ctx.fresh_label();
+    let neg_label = ctx.fresh_label();
+    let small_label = ctx.fresh_label();
+    let sat_label = ctx.fresh_label();
+    let done_label = ctx.fresh_label();
+    buf.ucomiss(Reg::Rax, Operand::Reg(Reg::Rax), is_d);
+    buf.jcc_label(Cc::P, nan_label);
+    buf.pxor(Reg::Rcx, Reg::Rcx);
+    buf.ucomiss(Reg::Rax, Operand::Reg(Reg::Rcx), is_d);
+    buf.jcc_label(Cc::B, neg_label); // src < 0 -> saturate 0
+    if sf {
+        // >= 2^64 -> saturate max; >= 2^63 -> split conversion.
+        emit_load_fp_const(
+            buf,
+            Reg::Rcx,
+            Reg::Rdx,
+            if is_d {
+                0x43F0_0000_0000_0000
+            } else {
+                0x4F80_0000
+            },
+            is_d,
+        );
+        buf.ucomiss(Reg::Rax, Operand::Reg(Reg::Rcx), is_d);
+        buf.jcc_label(Cc::Ae, sat_label);
+        emit_load_fp_const(
+            buf,
+            Reg::Rcx,
+            Reg::Rdx,
+            if is_d {
+                0x43E0_0000_0000_0000
+            } else {
+                0x4F00_0000
+            },
+            is_d,
+        );
+        buf.ucomiss(Reg::Rax, Operand::Reg(Reg::Rcx), is_d);
+        buf.jcc_label(Cc::B, small_label);
+        buf.fp_arith(
+            if is_d { 0xF2 } else { 0xF3 },
+            0x5C,
+            Reg::Rax,
+            Operand::Reg(Reg::Rcx),
+        );
+        emit_cvt_int(buf, ftype, true, trunc);
+        buf.mov_imm(Reg::Rcx, i64::MIN, OpSize::Q);
+        buf.alu_reg(AluOp::Or, Operand::Reg(Reg::Rax), Reg::Rcx, OpSize::Q);
+        buf.jmp_label(done_label);
+        buf.mark_label(small_label);
+        emit_cvt_int(buf, ftype, true, trunc);
+    } else {
+        emit_load_fp_const(
+            buf,
+            Reg::Rcx,
+            Reg::Rdx,
+            if is_d {
+                0x41F0_0000_0000_0000
+            } else {
+                0x4F80_0000
+            },
+            is_d,
+        );
+        buf.ucomiss(Reg::Rax, Operand::Reg(Reg::Rcx), is_d);
+        buf.jcc_label(Cc::Ae, sat_label);
+        emit_load_fp_const(
+            buf,
+            Reg::Rcx,
+            Reg::Rdx,
+            if is_d {
+                0x41E0_0000_0000_0000
+            } else {
+                0x4F00_0000
+            },
+            is_d,
+        );
+        buf.ucomiss(Reg::Rax, Operand::Reg(Reg::Rcx), is_d);
+        buf.jcc_label(Cc::B, small_label);
+        buf.fp_arith(
+            if is_d { 0xF2 } else { 0xF3 },
+            0x5C,
+            Reg::Rax,
+            Operand::Reg(Reg::Rcx),
+        );
+        emit_cvt_int(buf, ftype, false, trunc);
+        buf.mov_imm(Reg::Rcx, 0x8000_0000u32 as i32 as i64, OpSize::D);
+        buf.alu_reg(AluOp::Or, Operand::Reg(Reg::Rax), Reg::Rcx, OpSize::D);
+        buf.jmp_label(done_label);
+        buf.mark_label(small_label);
+        emit_cvt_int(buf, ftype, false, trunc);
+    }
+    buf.jmp_label(done_label);
+    buf.mark_label(sat_label);
+    if sf {
+        buf.mov_imm(Reg::Rax, -1, OpSize::Q);
+    } else {
+        buf.mov_imm(Reg::Rax, -1, OpSize::D);
+    }
+    buf.jmp_label(done_label);
+    buf.mark_label(neg_label);
+    buf.mark_label(nan_label);
+    buf.alu_reg(AluOp::Xor, Operand::Reg(Reg::Rax), Reg::Rax, OpSize::D);
+    buf.mark_label(done_label);
+}
+
+impl LowerCtx {
+    pub(super) fn fresh_label(&mut self) -> u32 {
+        let l = self.next_label;
+        self.next_label += 2;
+        l
+    }
+}
+
+fn op_size(esize: u32) -> OpSize {
+    match esize {
+        8 => OpSize::B,
+        16 => OpSize::W,
+        32 => OpSize::D,
+        _ => OpSize::Q,
+    }
+}
+
+fn load_lane(buf: &mut CodeBuffer, dst: Reg, vreg: u8, byte_off: u32, esize: u32) {
+    let m = Operand::Mem(Mem::new(STATE, v_disp(vreg) + byte_off as i32));
+    match esize {
+        8 => buf.movzx(dst, m, OpSize::B),
+        16 => buf.movzx(dst, m, OpSize::W),
+        32 => buf.mov_from(dst, m, OpSize::D),
+        _ => buf.mov_from(dst, m, OpSize::Q),
+    }
+}
+
+fn load_lane_sx(buf: &mut CodeBuffer, dst: Reg, vreg: u8, byte_off: u32, esize: u32) {
+    let m = Operand::Mem(Mem::new(STATE, v_disp(vreg) + byte_off as i32));
+    match esize {
+        8 => buf.movsx(dst, m, OpSize::B),
+        16 => buf.movsx(dst, m, OpSize::W),
+        32 => buf.movsxd(dst, m),
+        _ => buf.mov_from(dst, m, OpSize::Q),
+    }
+}
+
+fn store_lane(buf: &mut CodeBuffer, vreg: u8, byte_off: u32, esize: u32, src: Reg) {
+    buf.mov_to(
+        Operand::Mem(Mem::new(STATE, v_disp(vreg) + byte_off as i32)),
+        src,
+        op_size(esize),
+    );
+}
+
+fn zero_v_range(buf: &mut CodeBuffer, vreg: u8, from_byte: u32) {
+    buf.alu_reg(AluOp::Xor, Operand::Reg(Reg::Rax), Reg::Rax, OpSize::Q);
+    let mut off = from_byte;
+    while off < 16 {
+        let chunk = (16 - off).min(8);
+        let size = match chunk {
+            1 => OpSize::B,
+            2 => OpSize::W,
+            4 => OpSize::D,
+            _ => OpSize::Q,
+        };
+        buf.mov_to(
+            Operand::Mem(Mem::new(STATE, v_disp(vreg) + off as i32)),
+            Reg::Rax,
+            size,
+        );
+        off += chunk;
+    }
+}
+
+fn load_fp_lane(buf: &mut CodeBuffer, dst: Reg, vreg: u8, byte_off: u32, ftype: u32) {
+    let m = Operand::Mem(Mem::new(STATE, v_disp(vreg) + byte_off as i32));
+    if ftype == 1 {
+        buf.movsd_load(dst, m);
+    } else {
+        buf.movss_load(dst, m);
+    }
+}
+
+fn store_fp_lane(buf: &mut CodeBuffer, vreg: u8, byte_off: u32, src: Reg, access: u32) {
+    let m = Operand::Mem(Mem::new(STATE, v_disp(vreg) + byte_off as i32));
+    match access {
+        4 => buf.movss_store(m, src),
+        8 => buf.movsd_store(m, src),
+        _ => buf.movups_store(m, src),
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn lower_simd_three_same(
+    buf: &mut CodeBuffer,
+    ctx: &mut LowerCtx,
+    pc: u64,
+    idx: usize,
+    q: bool,
+    u: bool,
+    scalar: bool,
+    size: u32,
+    opcode: u32,
+    rm: u8,
+    rn: u8,
+    rd: u8,
+) -> Result<(), TranslateError> {
+    let esize: u32 = 8 << size;
+    let width_bits: u32 = if scalar {
+        esize
+    } else if q {
+        128
+    } else {
+        64
+    };
+    let _ = (pc, idx);
+    if opcode >= 0b11000 {
+        return lower_simd_fp_three_same(buf, ctx, pc, q, u, scalar, size, opcode, rm, rn, rd);
+    }
+    let lanes = width_bits / esize;
+    let wop = op_size(esize);
+    let pairwise = matches!((opcode, u), (0b10111, _) | (0b10100, _) | (0b10101, _)) && !scalar;
+    if pairwise {
+        let half = lanes / 2;
+        for i in 0..half {
+            let (sreg, sidx) = if q && i >= half / 2 {
+                (rm, i - half / 2)
+            } else {
+                (rn, i)
+            };
+            load_lane(buf, Reg::Rax, sreg, 2 * sidx * (esize / 8), esize);
+            load_lane(buf, Reg::Rcx, sreg, (2 * sidx + 1) * (esize / 8), esize);
+            match opcode {
+                0b10111 => {
+                    buf.alu_reg(AluOp::Add, Operand::Reg(Reg::Rax), Reg::Rcx, wop);
+                }
+                0b10100 => {
+                    buf.alu_reg(AluOp::Cmp, Operand::Reg(Reg::Rax), Reg::Rcx, wop);
+                    buf.cmovcc(if u { Cc::B } else { Cc::L }, Reg::Rax, Reg::Rcx);
+                }
+                _ => {
+                    buf.alu_reg(AluOp::Cmp, Operand::Reg(Reg::Rax), Reg::Rcx, wop);
+                    buf.cmovcc(if u { Cc::A } else { Cc::G }, Reg::Rax, Reg::Rcx);
+                }
+            }
+            store_lane(buf, rd, i * (esize / 8), esize, Reg::Rax);
+        }
+        return Ok(());
+    }
+    for lane in 0..lanes {
+        let off = lane * (esize / 8);
+        match (opcode, u) {
+            (0b10000, false) => {
+                load_lane(buf, Reg::Rax, rn, off, esize);
+                load_lane(buf, Reg::Rcx, rm, off, esize);
+                buf.alu_reg(AluOp::Add, Operand::Reg(Reg::Rax), Reg::Rcx, wop);
+                store_lane(buf, rd, off, esize, Reg::Rax);
+            }
+            (0b10000, true) => {
+                load_lane(buf, Reg::Rax, rn, off, esize);
+                load_lane(buf, Reg::Rcx, rm, off, esize);
+                buf.alu_reg(AluOp::Sub, Operand::Reg(Reg::Rax), Reg::Rcx, wop);
+                store_lane(buf, rd, off, esize, Reg::Rax);
+            }
+            (0b10011, false) => {
+                load_lane(buf, Reg::Rax, rn, off, esize);
+                load_lane(buf, Reg::Rcx, rm, off, esize);
+                buf.imul_reg(Reg::Rax, Reg::Rcx, wop);
+                store_lane(buf, rd, off, esize, Reg::Rax);
+            }
+            (0b10010, false) => {
+                load_lane(buf, Reg::Rdx, rd, off, esize);
+                load_lane(buf, Reg::Rax, rn, off, esize);
+                load_lane(buf, Reg::Rcx, rm, off, esize);
+                buf.imul_reg(Reg::Rax, Reg::Rcx, wop);
+                buf.alu_reg(AluOp::Add, Operand::Reg(Reg::Rax), Reg::Rdx, wop);
+                store_lane(buf, rd, off, esize, Reg::Rax);
+            }
+            (0b10010, true) => {
+                load_lane(buf, Reg::Rdx, rd, off, esize);
+                load_lane(buf, Reg::Rax, rn, off, esize);
+                load_lane(buf, Reg::Rcx, rm, off, esize);
+                buf.imul_reg(Reg::Rax, Reg::Rcx, wop);
+                buf.alu_reg(AluOp::Sub, Operand::Reg(Reg::Rdx), Reg::Rax, wop);
+                store_lane(buf, rd, off, esize, Reg::Rdx);
+            }
+            (0b00110, _) | (0b00111, _) | (0b10001, _) => {
+                // CMGT / CMGE / CMEQ(u) / CMTST(!u of 10001)
+                load_lane(buf, Reg::Rax, rn, off, esize);
+                load_lane(buf, Reg::Rcx, rm, off, esize);
+                let cc = match (opcode, u) {
+                    (0b00110, true) => Cc::A,
+                    (0b00110, false) => Cc::G,
+                    (0b00111, true) => Cc::Ae,
+                    (0b00111, false) => Cc::Ge,
+                    (0b10001, true) => Cc::E,
+                    _ => Cc::Ne, // CMTST via test below
+                };
+                if opcode == 0b10001 && !u {
+                    buf.test_reg(Operand::Reg(Reg::Rax), Reg::Rcx, wop);
+                } else {
+                    buf.alu_reg(AluOp::Cmp, Operand::Reg(Reg::Rax), Reg::Rcx, wop);
+                }
+                buf.setcc(cc, Reg::Rcx);
+                buf.movzx(Reg::Rax, Operand::Reg(Reg::Rcx), OpSize::B);
+                buf.neg_reg(Reg::Rax, OpSize::Q);
+                store_lane(buf, rd, off, esize, Reg::Rax);
+            }
+            (0b01100, _) => {
+                load_lane(buf, Reg::Rax, rn, off, esize);
+                load_lane(buf, Reg::Rcx, rm, off, esize);
+                buf.alu_reg(AluOp::Cmp, Operand::Reg(Reg::Rax), Reg::Rcx, wop);
+                buf.cmovcc(if u { Cc::B } else { Cc::L }, Reg::Rax, Reg::Rcx);
+                store_lane(buf, rd, off, esize, Reg::Rax);
+            }
+            (0b01101, _) => {
+                load_lane(buf, Reg::Rax, rn, off, esize);
+                load_lane(buf, Reg::Rcx, rm, off, esize);
+                buf.alu_reg(AluOp::Cmp, Operand::Reg(Reg::Rax), Reg::Rcx, wop);
+                buf.cmovcc(if u { Cc::A } else { Cc::G }, Reg::Rax, Reg::Rcx);
+                store_lane(buf, rd, off, esize, Reg::Rax);
+            }
+            (0b01110, false) => {
+                // SABD with saturation on overflow.
+                load_lane_sx(buf, Reg::Rax, rn, off, esize);
+                load_lane_sx(buf, Reg::Rcx, rm, off, esize);
+                buf.alu_reg(AluOp::Sub, Operand::Reg(Reg::Rax), Reg::Rcx, wop);
+                let sat_label = ctx.fresh_label();
+                let done_label = ctx.fresh_label();
+                buf.jcc_label(Cc::O, sat_label);
+                buf.alu_imm(AluOp::Cmp, Reg::Rax, 0, wop);
+                buf.jcc_label(Cc::Ns, done_label);
+                buf.neg_reg(Reg::Rax, wop);
+                buf.jmp_label(done_label);
+                buf.mark_label(sat_label);
+                let maxpos: i64 = if esize >= 64 {
+                    i64::MAX
+                } else {
+                    ((1u64 << (esize - 1)) - 1) as i64
+                };
+                buf.mov_imm(Reg::Rax, maxpos, OpSize::Q);
+                buf.mark_label(done_label);
+                store_lane(buf, rd, off, esize, Reg::Rax);
+            }
+            (0b01110, true) => {
+                load_lane(buf, Reg::Rax, rn, off, esize);
+                load_lane(buf, Reg::Rcx, rm, off, esize);
+                buf.alu_reg(AluOp::Cmp, Operand::Reg(Reg::Rax), Reg::Rcx, wop);
+                let done_label = ctx.fresh_label();
+                buf.jcc_label(Cc::Ae, done_label);
+                buf.neg_reg(Reg::Rax, wop);
+                buf.mark_label(done_label);
+                store_lane(buf, rd, off, esize, Reg::Rax);
+            }
+            (0b01000, _) => {
+                // SSHL (u=0) / USHL (u=1): shift amount from rm lane (signed).
+                load_lane(buf, Reg::Rax, rn, off, esize);
+                load_lane_sx(buf, Reg::Rcx, rm, off, esize);
+                emit_shift_by_lane(buf, ctx, esize, wop, !u);
+                store_lane(buf, rd, off, esize, Reg::Rax);
+            }
+            _ => {
+                return Err(TranslateError::Unsupported {
+                    pc,
+                    word: 0,
+                    what: "SIMD three-same opcode not in slice",
+                });
+            }
+        }
+    }
+    if scalar {
+        zero_v_range(buf, rd, esize / 8);
+    }
+    Ok(())
+}
+
+/// rax = value, rcx = signed shift amount (already sign-extended lane).
+/// Result in rax. Amount clamped by range checks to lane semantics.
+fn emit_shift_by_lane(
+    buf: &mut CodeBuffer,
+    ctx: &mut LowerCtx,
+    esize: u32,
+    wop: OpSize,
+    signed: bool,
+) {
+    let neg_label = ctx.fresh_label();
+    let zero_label = ctx.fresh_label();
+    let signfill_label = ctx.fresh_label();
+    let done_label = ctx.fresh_label();
+    buf.test_reg(Operand::Reg(Reg::Rcx), Reg::Rcx, OpSize::Q);
+    buf.jcc_label(Cc::L, neg_label);
+    buf.alu_imm(AluOp::Cmp, Reg::Rcx, esize as i64, OpSize::Q);
+    buf.jcc_label(Cc::Ge, zero_label);
+    buf.shift_cl(ShiftOp::Shl, Reg::Rax, wop);
+    buf.jmp_label(done_label);
+    buf.mark_label(neg_label);
+    buf.neg_reg(Reg::Rcx, OpSize::Q);
+    buf.alu_imm(AluOp::Cmp, Reg::Rcx, esize as i64, OpSize::Q);
+    buf.jcc_label(Cc::Ge, signfill_label);
+    if signed {
+        buf.shift_cl(ShiftOp::Sar, Reg::Rax, wop);
+    } else {
+        buf.shift_cl(ShiftOp::Shr, Reg::Rax, wop);
+    }
+    buf.jmp_label(done_label);
+    buf.mark_label(zero_label);
+    buf.alu_reg(AluOp::Xor, Operand::Reg(Reg::Rax), Reg::Rax, OpSize::D);
+    buf.jmp_label(done_label);
+    buf.mark_label(signfill_label);
+    if signed {
+        buf.shift_imm(ShiftOp::Sar, Reg::Rax, 63, OpSize::Q);
+    } else {
+        buf.alu_reg(AluOp::Xor, Operand::Reg(Reg::Rax), Reg::Rax, OpSize::D);
+    }
+    buf.mark_label(done_label);
+}
+
+#[allow(clippy::too_many_arguments)]
+fn lower_simd_fp_three_same(
+    buf: &mut CodeBuffer,
+    ctx: &mut LowerCtx,
+    pc: u64,
+    q: bool,
+    u: bool,
+    scalar: bool,
+    size: u32,
+    opcode: u32,
+    rm: u8,
+    rn: u8,
+    rd: u8,
+) -> Result<(), TranslateError> {
+    let is_d = size & 1 == 1;
+    let variant = (size >> 1) & 1;
+    let fesize: u32 = if is_d { 64 } else { 32 };
+    let ftype: u32 = if is_d { 1 } else { 0 };
+    let width_bits: u32 = if scalar {
+        fesize
+    } else if q {
+        128
+    } else {
+        64
+    };
+    let flanes = width_bits / fesize;
+    let p = if is_d { 0xF2 } else { 0xF3 };
+    let access = fesize / 8;
+    let pairwise_fp = matches!(
+        (opcode, u, variant),
+        (0b11010, true, 0) | (0b11110, true, _) | (0b11000, true, _)
+    ) && !scalar;
+    if pairwise_fp {
+        let half = flanes / 2;
+        for i in 0..half {
+            let (sreg, sidx) = if q && i >= half / 2 {
+                (rm, i - half / 2)
+            } else {
+                (rn, i)
+            };
+            load_fp_lane(buf, Reg::Rax, sreg, 2 * sidx * access, ftype);
+            load_fp_lane(buf, Reg::Rcx, sreg, (2 * sidx + 1) * access, ftype);
+            match (opcode, variant) {
+                (0b11010, _) => {
+                    buf.fp_arith(p, 0x58, Reg::Rax, Operand::Reg(Reg::Rcx));
+                }
+                (0b11110, 0) => emit_fp_maxmin(buf, ctx, ftype, false, false),
+                (0b11110, _) => emit_fp_maxmin(buf, ctx, ftype, true, false),
+                (0b11000, 0) => emit_fp_maxmin(buf, ctx, ftype, false, true),
+                _ => emit_fp_maxmin(buf, ctx, ftype, true, true),
+            }
+            store_fp_lane(buf, rd, i * access, Reg::Rax, access);
+        }
+        return Ok(());
+    }
+    let fp_cmp: Option<u8> = match (opcode, u, variant) {
+        (0b11100, false, 0) => Some(0),
+        (0b11100, true, 0) => Some(1),
+        (0b11100, true, _) => Some(2),
+        (0b11101, true, 0) => Some(3),
+        (0b11101, true, _) => Some(4),
+        _ => None,
+    };
+    if let Some(kind) = fp_cmp {
+        for lane in 0..flanes {
+            let off = lane * access;
+            load_fp_lane(buf, Reg::Rax, rn, off, ftype);
+            load_fp_lane(buf, Reg::Rcx, rm, off, ftype);
+            if kind >= 3 {
+                // Absolute-value compares: mask both operands.
+                let mask_bits: u64 = if is_d {
+                    0x7FFF_FFFF_FFFF_FFFF
+                } else {
+                    0x7FFF_FFFF
+                };
+                emit_load_fp_const(buf, Reg::Rdx, Reg::Rsi, mask_bits, is_d);
+                if is_d {
+                    buf.andpd(Reg::Rax, Operand::Reg(Reg::Rdx));
+                    buf.andpd(Reg::Rcx, Operand::Reg(Reg::Rdx));
+                } else {
+                    buf.andps(Reg::Rax, Operand::Reg(Reg::Rdx));
+                    buf.andps(Reg::Rcx, Operand::Reg(Reg::Rdx));
+                }
+            }
+            let true_label = ctx.fresh_label();
+            let false_label = ctx.fresh_label();
+            let store_label = ctx.fresh_label();
+            buf.ucomiss(Reg::Rax, Operand::Reg(Reg::Rcx), is_d);
+            buf.jcc_label(Cc::P, false_label);
+            let cc = match kind {
+                0 => Cc::E,
+                1 | 3 => Cc::Ae,
+                _ => Cc::A,
+            };
+            buf.jcc_label(cc, true_label);
+            buf.mark_label(false_label);
+            buf.alu_reg(AluOp::Xor, Operand::Reg(Reg::Rax), Reg::Rax, OpSize::Q);
+            buf.jmp_label(store_label);
+            buf.mark_label(true_label);
+            buf.mov_imm(Reg::Rax, -1, OpSize::Q);
+            buf.mark_label(store_label);
+            store_lane(buf, rd, off, fesize, Reg::Rax);
+        }
+        if scalar {
+            zero_v_range(buf, rd, access);
+        }
+        return Ok(());
+    }
+    for lane in 0..flanes {
+        let off = lane * access;
+        load_fp_lane(buf, Reg::Rax, rn, off, ftype);
+        load_fp_lane(buf, Reg::Rcx, rm, off, ftype);
+        if opcode == 0b11001 {
+            load_fp_lane(buf, Reg::Rdx, rd, off, ftype);
+        }
+        match (opcode, u, variant) {
+            (0b11010, false, 0) => buf.fp_arith(p, 0x58, Reg::Rax, Operand::Reg(Reg::Rcx)),
+            (0b11010, false, _) => buf.fp_arith(p, 0x5C, Reg::Rax, Operand::Reg(Reg::Rcx)),
+            (0b11010, true, _) => {
+                buf.fp_arith(p, 0x5C, Reg::Rax, Operand::Reg(Reg::Rcx));
+                let mask_bits: u64 = if is_d {
+                    0x7FFF_FFFF_FFFF_FFFF
+                } else {
+                    0x7FFF_FFFF
+                };
+                emit_load_fp_const(buf, Reg::Rdx, Reg::Rsi, mask_bits, is_d);
+                if is_d {
+                    buf.andpd(Reg::Rax, Operand::Reg(Reg::Rdx));
+                } else {
+                    buf.andps(Reg::Rax, Operand::Reg(Reg::Rdx));
+                }
+            }
+            (0b11011, _, _) => buf.fp_arith(p, 0x59, Reg::Rax, Operand::Reg(Reg::Rcx)),
+            (0b11110, false, 0) => emit_fp_maxmin(buf, ctx, ftype, false, false),
+            (0b11110, false, _) => emit_fp_maxmin(buf, ctx, ftype, true, false),
+            (0b11000, false, 0) => emit_fp_maxmin(buf, ctx, ftype, false, true),
+            (0b11000, false, _) => emit_fp_maxmin(buf, ctx, ftype, true, true),
+            (0b11111, true, _) => buf.fp_arith(p, 0x5E, Reg::Rax, Operand::Reg(Reg::Rcx)),
+            (0b11111, false, 0) => {
+                // FRECPS: 2/y - x  (xmm2 = 2/y, then xmm2 - xmm0, result in xmm0)
+                emit_load_fp_const(
+                    buf,
+                    Reg::Rdx,
+                    Reg::Rsi,
+                    if is_d {
+                        0x4000_0000_0000_0000
+                    } else {
+                        0x4000_0000
+                    },
+                    is_d,
+                );
+                buf.fp_arith(p, 0x5E, Reg::Rdx, Operand::Reg(Reg::Rcx));
+                buf.fp_arith(p, 0x5C, Reg::Rdx, Operand::Reg(Reg::Rax));
+                if is_d {
+                    buf.movsd_load(Reg::Rax, Operand::Reg(Reg::Rdx));
+                } else {
+                    buf.movss_load(Reg::Rax, Operand::Reg(Reg::Rdx));
+                }
+            }
+            (0b11111, false, _) => {
+                // FRSQRTS: (3 - x*y) * (0.5*y)
+                if is_d {
+                    buf.movsd_load(Reg::Rdi, Operand::Reg(Reg::Rcx));
+                } else {
+                    buf.movss_load(Reg::Rdi, Operand::Reg(Reg::Rcx));
+                }
+                buf.fp_arith(p, 0x59, Reg::Rax, Operand::Reg(Reg::Rcx));
+                emit_load_fp_const(
+                    buf,
+                    Reg::Rcx,
+                    Reg::Rsi,
+                    if is_d {
+                        0x4008_0000_0000_0000
+                    } else {
+                        0x4040_0000
+                    },
+                    is_d,
+                );
+                buf.fp_arith(p, 0x5C, Reg::Rcx, Operand::Reg(Reg::Rax));
+                emit_load_fp_const(
+                    buf,
+                    Reg::Rax,
+                    Reg::Rsi,
+                    if is_d {
+                        0x3FE0_0000_0000_0000
+                    } else {
+                        0x3F00_0000
+                    },
+                    is_d,
+                );
+                buf.fp_arith(p, 0x59, Reg::Rcx, Operand::Reg(Reg::Rax));
+                buf.fp_arith(p, 0x59, Reg::Rcx, Operand::Reg(Reg::Rdi));
+                if is_d {
+                    buf.movsd_load(Reg::Rax, Operand::Reg(Reg::Rcx));
+                } else {
+                    buf.movss_load(Reg::Rax, Operand::Reg(Reg::Rcx));
+                }
+            }
+            (0b11001, false, 0) => {
+                buf.fp_arith(p, 0x59, Reg::Rax, Operand::Reg(Reg::Rcx));
+                buf.fp_arith(p, 0x58, Reg::Rax, Operand::Reg(Reg::Rdx));
+            }
+            (0b11001, false, _) => {
+                buf.fp_arith(p, 0x59, Reg::Rax, Operand::Reg(Reg::Rcx));
+                emit_sign_xor(buf, Reg::Rax, Reg::Rdi, Reg::Rsi, ftype);
+                buf.fp_arith(p, 0x58, Reg::Rax, Operand::Reg(Reg::Rdx));
+            }
+            _ => {
+                return Err(TranslateError::Unsupported {
+                    pc,
+                    word: 0,
+                    what: "FP three-same opcode not in slice",
+                });
+            }
+        }
+        store_fp_lane(buf, rd, off, Reg::Rax, access);
+    }
+    if scalar {
+        zero_v_range(buf, rd, access);
+    }
+    Ok(())
+}
+
+/// Expand a half-precision bit pattern in eax (zero-extended) to f32 bits
+/// in eax, using generated scalar instructions (no F16C dependency).
+/// Handles subnormals, infinities, and NaNs (quieted).
+fn emit_half_to_f32(buf: &mut CodeBuffer, ctx: &mut LowerCtx) {
+    let infnan_label = ctx.fresh_label();
+    let normal_label = ctx.fresh_label();
+    let subnorm_label = ctx.fresh_label();
+    let assemble_label = ctx.fresh_label();
+    let loop_label = ctx.fresh_label();
+    let done_label = ctx.fresh_label();
+    // r8 = sign<<31; rdx = exp; rcx = frac
+    buf.mov_reg(Reg::R8, Operand::Reg(Reg::Rax), OpSize::Q);
+    buf.shift_imm(ShiftOp::Shr, Reg::R8, 15, OpSize::Q);
+    buf.alu_imm(AluOp::And, Reg::R8, 1, OpSize::Q);
+    buf.shift_imm(ShiftOp::Shl, Reg::R8, 31, OpSize::Q);
+    buf.mov_reg(Reg::Rdx, Operand::Reg(Reg::Rax), OpSize::Q);
+    buf.shift_imm(ShiftOp::Shr, Reg::Rdx, 10, OpSize::Q);
+    buf.alu_imm(AluOp::And, Reg::Rdx, 0x1F, OpSize::Q);
+    buf.mov_reg(Reg::Rcx, Operand::Reg(Reg::Rax), OpSize::Q);
+    buf.alu_imm(AluOp::And, Reg::Rcx, 0x3FF, OpSize::Q);
+    buf.alu_imm(AluOp::Cmp, Reg::Rdx, 31, OpSize::Q);
+    buf.jcc_label(Cc::E, infnan_label);
+    buf.alu_imm(AluOp::Cmp, Reg::Rdx, 0, OpSize::Q);
+    buf.jcc_label(Cc::E, subnorm_label);
+    buf.mark_label(normal_label);
+    buf.alu_imm(AluOp::Add, Reg::Rdx, 112, OpSize::Q);
+    buf.shift_imm(ShiftOp::Shl, Reg::Rcx, 13, OpSize::Q);
+    buf.jmp_label(assemble_label);
+    buf.mark_label(subnorm_label);
+    // r9 = biased exponent (starts 113), rcx = frac (may be 0 -> loop skips
+    // via the >=0x400 test going straight to assemble with frac32=0... but
+    // frac==0 must yield exp field 0: handled by the loop-exit test on
+    // rcx==0 producing exp 113-? Instead: if frac==0 result is signed zero.
+    let zero_label = ctx.fresh_label();
+    buf.alu_imm(AluOp::Cmp, Reg::Rcx, 0, OpSize::Q);
+    buf.jcc_label(Cc::E, zero_label);
+    buf.mov_imm(Reg::R9, 113, OpSize::Q);
+    buf.mark_label(loop_label);
+    buf.alu_imm(AluOp::Cmp, Reg::Rcx, 0x400, OpSize::Q);
+    buf.jcc_label(Cc::Ae, assemble_label);
+    buf.shift_imm(ShiftOp::Shl, Reg::Rcx, 1, OpSize::Q);
+    buf.alu_imm(AluOp::Sub, Reg::R9, 1, OpSize::Q);
+    buf.jmp_label(loop_label);
+    buf.mark_label(zero_label);
+    buf.mov_imm(Reg::R9, 0, OpSize::Q);
+    buf.jmp_label(assemble_label);
+    buf.mark_label(infnan_label);
+    buf.mov_imm(Reg::Rdx, 255, OpSize::Q);
+    buf.shift_imm(ShiftOp::Shl, Reg::Rcx, 13, OpSize::Q);
+    buf.alu_imm(AluOp::Cmp, Reg::Rcx, 0, OpSize::Q);
+    buf.jcc_label(Cc::E, assemble_label);
+    buf.mov_imm(Reg::R9, 0x400000, OpSize::Q);
+    buf.alu_reg(AluOp::Or, Operand::Reg(Reg::Rcx), Reg::R9, OpSize::Q);
+    buf.jmp_label(assemble_label);
+    buf.mark_label(assemble_label);
+    // rdx: exp field (normal: exp+112 in rdx; subnormal: biased exp in r9;
+    // infnan: 255 in rdx). Normalise exp field into r10.
+    // (Subnormal/zero paths set r9; normal/infnan set rdx.)
+    // NOTE: normal path falls through with rdx=exp+112; subnormal jumps
+    // here with r9=biased exp — select via r10 = rdx if rdx!=0 else r9 is
+    // wrong for exp_field==0? exp+112 is never 0 on normal path, and
+    // infnan sets 255: so `r10 = rdx != 0 ? rdx : r9` works except the
+    // subnormal-zero path sets r9=0 and rdx==0 -> r10=r9=0 correct.
+    buf.mov_reg(Reg::R10, Operand::Reg(Reg::Rdx), OpSize::Q);
+    let sel_label = ctx.fresh_label();
+    buf.alu_imm(AluOp::Cmp, Reg::R10, 0, OpSize::Q);
+    buf.jcc_label(Cc::Ne, sel_label);
+    buf.mov_reg(Reg::R10, Operand::Reg(Reg::R9), OpSize::Q);
+    buf.mark_label(sel_label);
+    buf.shift_imm(ShiftOp::Shl, Reg::R10, 23, OpSize::Q);
+    buf.alu_reg(AluOp::Or, Operand::Reg(Reg::R10), Reg::Rcx, OpSize::Q);
+    buf.alu_reg(AluOp::Or, Operand::Reg(Reg::R10), Reg::R8, OpSize::Q);
+    buf.mov_reg(Reg::Rax, Operand::Reg(Reg::R10), OpSize::Q);
+    let _ = done_label;
+}
+
+fn lower_simd_misc(
+    buf: &mut CodeBuffer,
+    ctx: &mut LowerCtx,
+    pc: u64,
+    word: u32,
+    q: bool,
+    u: bool,
+    scalar: bool,
+    size: u32,
+    op6: u32,
+    bit20: u32,
+    rn: u8,
+    rd: u8,
+) -> Result<(), TranslateError> {
+    let unsupported = |what: &'static str| TranslateError::Unsupported { pc, word, what };
+    let esize: u32 = 8 << size;
+    let width_bits: u32 = if scalar {
+        esize
+    } else if q {
+        128
+    } else {
+        64
+    };
+    let lanes = width_bits / esize;
+    let wop = op_size(esize);
+    match op6 {
+        0b000000 => {
+            let grp: u32 = if u { 4 } else { 8 };
+            for p in 0..width_bits / 8 {
+                let src_p = (p / grp) * grp + (grp - 1 - (p % grp));
+                load_lane(buf, Reg::Rax, rn, src_p, 8);
+                store_lane(buf, rd, p, 8, Reg::Rax);
+            }
+        }
+        0b000001 => {
+            if u || size != 0 {
+                return Err(unsupported("REV16 requires U=0,size=0"));
+            }
+            for p in 0..width_bits / 8 {
+                let src_p = (p / 2) * 2 + (1 - (p % 2));
+                load_lane(buf, Reg::Rax, rn, src_p, 8);
+                store_lane(buf, rd, p, 8, Reg::Rax);
+            }
+        }
+        0b000101 => {
+            if !u {
+                for lane in 0..lanes {
+                    load_lane(buf, Reg::Rax, rn, lane * (esize / 8), esize);
+                    buf.popcnt_reg(Reg::Rax, Reg::Rax);
+                    store_lane(buf, rd, lane * (esize / 8), esize, Reg::Rax);
+                }
+            } else if size == 0 {
+                for lane in 0..lanes {
+                    load_lane(buf, Reg::Rax, rn, lane * (esize / 8), esize);
+                    buf.alu_imm(AluOp::Xor, Reg::Rax, -1, OpSize::Q);
+                    store_lane(buf, rd, lane * (esize / 8), esize, Reg::Rax);
+                }
+            } else if size == 1 {
+                for lane in 0..lanes {
+                    load_lane(buf, Reg::Rax, rn, lane * (esize / 8), esize);
+                    let mut chunk = esize / 2;
+                    loop {
+                        let mut mask: u64 = 0;
+                        let mut s = 0;
+                        while s < 64 {
+                            mask |= ((1u64 << chunk) - 1) << s;
+                            s += 2 * chunk;
+                        }
+                        buf.mov_reg(Reg::Rcx, Operand::Reg(Reg::Rax), OpSize::Q);
+                        buf.shift_imm(ShiftOp::Shr, Reg::Rax, chunk as u8, OpSize::Q);
+                        buf.mov_imm(Reg::R8, mask as i64, OpSize::Q);
+                        buf.alu_reg(AluOp::And, Operand::Reg(Reg::Rcx), Reg::R8, OpSize::Q);
+                        buf.alu_reg(AluOp::And, Operand::Reg(Reg::Rax), Reg::R8, OpSize::Q);
+                        buf.shift_imm(ShiftOp::Shl, Reg::Rcx, chunk as u8, OpSize::Q);
+                        buf.alu_reg(AluOp::Or, Operand::Reg(Reg::Rax), Reg::Rcx, OpSize::Q);
+                        if chunk == 1 {
+                            break;
+                        }
+                        chunk /= 2;
+                    }
+                    store_lane(buf, rd, lane * (esize / 8), esize, Reg::Rax);
+                }
+            } else {
+                return Err(unsupported("SIMD misc 000101 form"));
+            }
+        }
+        0b000100 => {
+            for lane in 0..lanes {
+                if u {
+                    load_lane(buf, Reg::Rax, rn, lane * (esize / 8), esize);
+                    buf.lzcnt_reg(Reg::Rax, Reg::Rax);
+                    if esize < 64 {
+                        buf.alu_imm(AluOp::Sub, Reg::Rax, (64 - esize) as i64, OpSize::Q);
+                    }
+                } else {
+                    load_lane_sx(buf, Reg::Rax, rn, lane * (esize / 8), esize);
+                    buf.mov_reg(Reg::Rcx, Operand::Reg(Reg::Rax), OpSize::Q);
+                    buf.shift_imm(ShiftOp::Sar, Reg::Rcx, 63, OpSize::Q);
+                    buf.alu_reg(AluOp::Xor, Operand::Reg(Reg::Rax), Reg::Rcx, OpSize::Q);
+                    buf.lzcnt_reg(Reg::Rax, Reg::Rax);
+                    if esize < 64 {
+                        buf.alu_imm(AluOp::Sub, Reg::Rax, (64 - esize) as i64, OpSize::Q);
+                    }
+                    let done_label = ctx.fresh_label();
+                    buf.alu_imm(AluOp::Cmp, Reg::Rax, esize as i64, OpSize::Q);
+                    buf.jcc_label(Cc::B, done_label);
+                    buf.mov_imm(Reg::Rax, (esize - 1) as i64, OpSize::Q);
+                    buf.mark_label(done_label);
+                }
+                store_lane(buf, rd, lane * (esize / 8), esize, Reg::Rax);
+            }
+        }
+        0b000010 | 0b000110 => {
+            if scalar {
+                return Err(unsupported("scalar SADDLP/UADDLP"));
+            }
+            let widened = esize * 2;
+            let count = width_bits / widened;
+            for i in 0..count {
+                if op6 == 0b000110 {
+                    load_lane(buf, Reg::Rdx, rd, i * (widened / 8), widened);
+                }
+                if u {
+                    load_lane(buf, Reg::Rax, rn, 2 * i * (esize / 8), esize);
+                    load_lane(buf, Reg::Rcx, rn, (2 * i + 1) * (esize / 8), esize);
+                } else {
+                    load_lane_sx(buf, Reg::Rax, rn, 2 * i * (esize / 8), esize);
+                    load_lane_sx(buf, Reg::Rcx, rn, (2 * i + 1) * (esize / 8), esize);
+                }
+                buf.alu_reg(AluOp::Add, Operand::Reg(Reg::Rax), Reg::Rcx, OpSize::Q);
+                if op6 == 0b000110 {
+                    buf.alu_reg(AluOp::Add, Operand::Reg(Reg::Rax), Reg::Rdx, OpSize::Q);
+                }
+                store_lane(buf, rd, i * (widened / 8), widened, Reg::Rax);
+            }
+        }
+        0b000111 => {
+            // SQABS (u=0) / SQNEG (u=1), saturating.
+            let minv: i64 = if esize >= 64 {
+                i64::MIN
+            } else {
+                -(1i64 << (esize - 1))
+            };
+            let maxv: i64 = if esize >= 64 {
+                i64::MAX
+            } else {
+                (1i64 << (esize - 1)) - 1
+            };
+            for lane in 0..lanes {
+                load_lane_sx(buf, Reg::Rax, rn, lane * (esize / 8), esize);
+                let sat_label = ctx.fresh_label();
+                let calc_label = ctx.fresh_label();
+                let done_label = ctx.fresh_label();
+                buf.mov_imm(Reg::Rcx, minv, OpSize::Q);
+                buf.alu_reg(AluOp::Cmp, Operand::Reg(Reg::Rax), Reg::Rcx, OpSize::Q);
+                buf.jcc_label(Cc::Ne, calc_label);
+                buf.mov_imm(Reg::Rax, maxv, OpSize::Q);
+                buf.jmp_label(done_label);
+                buf.mark_label(calc_label);
+                if u {
+                    buf.neg_reg(Reg::Rax, OpSize::Q);
+                } else {
+                    buf.test_reg(Operand::Reg(Reg::Rax), Reg::Rax, OpSize::Q);
+                    buf.jcc_label(Cc::Ns, done_label);
+                    buf.neg_reg(Reg::Rax, OpSize::Q);
+                }
+                let _ = sat_label;
+                buf.mark_label(done_label);
+                store_lane(buf, rd, lane * (esize / 8), esize, Reg::Rax);
+            }
+        }
+        0b001011 => {
+            // ABS (u=0) / NEG (u=1).
+            for lane in 0..lanes {
+                if u {
+                    load_lane(buf, Reg::Rax, rn, lane * (esize / 8), esize);
+                    buf.neg_reg(Reg::Rax, wop);
+                } else {
+                    load_lane_sx(buf, Reg::Rax, rn, lane * (esize / 8), esize);
+                    let done_label = ctx.fresh_label();
+                    buf.test_reg(Operand::Reg(Reg::Rax), Reg::Rax, OpSize::Q);
+                    buf.jcc_label(Cc::Ns, done_label);
+                    buf.neg_reg(Reg::Rax, OpSize::Q);
+                    buf.mark_label(done_label);
+                }
+                store_lane(buf, rd, lane * (esize / 8), esize, Reg::Rax);
+            }
+        }
+        0b001010 if !u && bit20 == 0 => {
+            // CMLT (compare with zero, signed).
+            for lane in 0..lanes {
+                load_lane_sx(buf, Reg::Rax, rn, lane * (esize / 8), esize);
+                buf.alu_imm(AluOp::Cmp, Reg::Rax, 0, OpSize::Q);
+                buf.setcc(Cc::L, Reg::Rcx);
+                buf.movzx(Reg::Rax, Operand::Reg(Reg::Rcx), OpSize::B);
+                buf.neg_reg(Reg::Rax, OpSize::Q);
+                store_lane(buf, rd, lane * (esize / 8), esize, Reg::Rax);
+            }
+        }
+        0b011011 if !u && bit20 == 1 && !scalar => {
+            // ADDV: horizontal sum modulo esize into lane 0.
+            buf.alu_reg(AluOp::Xor, Operand::Reg(Reg::Rax), Reg::Rax, OpSize::Q);
+            for lane in 0..lanes {
+                load_lane(buf, Reg::Rcx, rn, lane * (esize / 8), esize);
+                buf.alu_reg(AluOp::Add, Operand::Reg(Reg::Rax), Reg::Rcx, OpSize::Q);
+            }
+            store_lane(buf, rd, 0, esize, Reg::Rax);
+            zero_v_range(buf, rd, esize / 8);
+        }
+        0b001010 | 0b011010 if bit20 == 1 && !scalar => {
+            // SMAXV/UMAXV (001010) / SMINV/UMINV (011010).
+            let is_min = op6 == 0b011010;
+            if u {
+                load_lane(buf, Reg::Rax, rn, 0, esize);
+            } else {
+                load_lane_sx(buf, Reg::Rax, rn, 0, esize);
+            }
+            for lane in 1..lanes {
+                if u {
+                    load_lane(buf, Reg::Rcx, rn, lane * (esize / 8), esize);
+                } else {
+                    load_lane_sx(buf, Reg::Rcx, rn, lane * (esize / 8), esize);
+                }
+                buf.alu_reg(AluOp::Cmp, Operand::Reg(Reg::Rax), Reg::Rcx, OpSize::Q);
+                let cc = match (is_min, u) {
+                    (false, true) => Cc::B,
+                    (false, false) => Cc::L,
+                    (true, true) => Cc::A,
+                    (true, false) => Cc::G,
+                };
+                buf.cmovcc(cc, Reg::Rax, Reg::Rcx);
+            }
+            store_lane(buf, rd, 0, esize, Reg::Rax);
+            zero_v_range(buf, rd, esize / 8);
+        }
+        0b000011 if bit20 == 1 && !scalar => {
+            // SADDLV/UADDLV: widening horizontal sum into lane 0.
+            buf.alu_reg(AluOp::Xor, Operand::Reg(Reg::Rax), Reg::Rax, OpSize::Q);
+            for lane in 0..lanes {
+                if u {
+                    load_lane(buf, Reg::Rcx, rn, lane * (esize / 8), esize);
+                } else {
+                    load_lane_sx(buf, Reg::Rcx, rn, lane * (esize / 8), esize);
+                }
+                buf.alu_reg(AluOp::Add, Operand::Reg(Reg::Rax), Reg::Rcx, OpSize::Q);
+            }
+            let widened = esize * 2;
+            store_lane(buf, rd, 0, widened, Reg::Rax);
+            zero_v_range(buf, rd, widened / 8);
+        }
+        0b010010..=0b010100 => {
+            if scalar {
+                return Err(unsupported("scalar narrowing in slice"));
+            }
+            let src_esize = esize * 2;
+            let src_lanes = width_bits / src_esize;
+            let dest_off: u32 = if q && op6 != 0b010011 { src_lanes } else { 0 };
+            let max_u: u64 = if esize >= 64 {
+                u64::MAX
+            } else {
+                (1u64 << esize) - 1
+            };
+            let max_pos: i64 = if esize >= 64 {
+                i64::MAX
+            } else {
+                ((1u64 << (esize - 1)) - 1) as i64
+            };
+            let min_pos: i64 = if esize >= 64 {
+                i64::MIN
+            } else {
+                -((1i64) << (esize - 1))
+            };
+            for i in 0..src_lanes {
+                load_lane_sx(buf, Reg::Rax, rn, i * (src_esize / 8), src_esize);
+                match op6 {
+                    0b010011 => {
+                        buf.shift_imm(ShiftOp::Shl, Reg::Rax, 1, OpSize::Q);
+                    }
+                    0b010010 if !u => {}
+                    0b010010 => {
+                        // UQXTN: clamp to [0, max_u].
+                        let done_label = ctx.fresh_label();
+                        let notneg_label = ctx.fresh_label();
+                        buf.test_reg(Operand::Reg(Reg::Rax), Reg::Rax, OpSize::Q);
+                        buf.jcc_label(Cc::Ns, notneg_label);
+                        buf.alu_reg(AluOp::Xor, Operand::Reg(Reg::Rax), Reg::Rax, OpSize::D);
+                        buf.jmp_label(done_label);
+                        buf.mark_label(notneg_label);
+                        buf.mov_imm(Reg::Rcx, max_u as i64, OpSize::Q);
+                        buf.alu_reg(AluOp::Cmp, Operand::Reg(Reg::Rax), Reg::Rcx, OpSize::Q);
+                        buf.jcc_label(Cc::Be, done_label);
+                        buf.mov_reg(Reg::Rax, Operand::Reg(Reg::Rcx), OpSize::Q);
+                        buf.mark_label(done_label);
+                    }
+                    0b010100 if !u => {
+                        // SQXTN: clamp signed.
+                        let store_label = ctx.fresh_label();
+                        let checkmin_label = ctx.fresh_label();
+                        buf.mov_imm(Reg::Rcx, max_pos, OpSize::Q);
+                        buf.alu_reg(AluOp::Cmp, Operand::Reg(Reg::Rax), Reg::Rcx, OpSize::Q);
+                        buf.jcc_label(Cc::Le, checkmin_label);
+                        buf.mov_reg(Reg::Rax, Operand::Reg(Reg::Rcx), OpSize::Q);
+                        buf.jmp_label(store_label);
+                        buf.mark_label(checkmin_label);
+                        buf.mov_imm(Reg::Rcx, min_pos, OpSize::Q);
+                        buf.alu_reg(AluOp::Cmp, Operand::Reg(Reg::Rax), Reg::Rcx, OpSize::Q);
+                        buf.jcc_label(Cc::Ge, store_label);
+                        buf.mov_reg(Reg::Rax, Operand::Reg(Reg::Rcx), OpSize::Q);
+                        buf.mark_label(store_label);
+                    }
+                    _ => {
+                        // SQXTUN (ARM-correct): negative -> 0, overflow -> max_u.
+                        // (The reference interpreter treats the source as
+                        // unsigned here; ARM spec semantics are followed.)
+                        let done_label = ctx.fresh_label();
+                        let notneg_label = ctx.fresh_label();
+                        buf.test_reg(Operand::Reg(Reg::Rax), Reg::Rax, OpSize::Q);
+                        buf.jcc_label(Cc::Ns, notneg_label);
+                        buf.alu_reg(AluOp::Xor, Operand::Reg(Reg::Rax), Reg::Rax, OpSize::D);
+                        buf.jmp_label(done_label);
+                        buf.mark_label(notneg_label);
+                        buf.mov_imm(Reg::Rcx, max_u as i64, OpSize::Q);
+                        buf.alu_reg(AluOp::Cmp, Operand::Reg(Reg::Rax), Reg::Rcx, OpSize::Q);
+                        buf.jcc_label(Cc::Be, done_label);
+                        buf.mov_reg(Reg::Rax, Operand::Reg(Reg::Rcx), OpSize::Q);
+                        buf.mark_label(done_label);
+                    }
+                }
+                store_lane(buf, rd, (dest_off + i) * (esize / 8), esize, Reg::Rax);
+            }
+        }
+        0b010110 | 0b010111 => {
+            // FCVTN (010110, size=1: D->S) / FCVTL (010111, size=0: S->D).
+            if scalar {
+                return Err(unsupported("scalar FCVTN/FCVTL"));
+            }
+            if op6 == 0b010111 && size == 0 {
+                let src_lanes = width_bits / 32;
+                let dst_lanes = width_bits / 64;
+                let (src_start, src_count, dest_off) = if q {
+                    (src_lanes / 2, dst_lanes, 0)
+                } else {
+                    (0, dst_lanes, 0)
+                };
+                for i in 0..src_count {
+                    load_fp_lane(buf, Reg::Rax, rn, (src_start + i) * 4, 0);
+                    buf.fp_arith(0xF3, 0x5A, Reg::Rax, Operand::Reg(Reg::Rax));
+                    store_fp_lane(buf, rd, (dest_off + i) * 8, Reg::Rax, 8);
+                }
+            } else if op6 == 0b010111 && size == 1 {
+                // FCVTL H->S widening (half-precision source lanes).
+                let src_lanes = width_bits / 16;
+                let dst_lanes = width_bits / 32;
+                let (src_start, src_count, dest_off) = if q {
+                    (src_lanes / 2, dst_lanes, 0)
+                } else {
+                    (0, dst_lanes, 0)
+                };
+                for i in 0..src_count {
+                    load_lane(buf, Reg::Rax, rn, (src_start + i) * 2, 16);
+                    emit_half_to_f32(buf, ctx);
+                    buf.movq_xmm_gpr(Reg::Rax, Reg::Rax, false);
+                    store_fp_lane(buf, rd, (dest_off + i) * 4, Reg::Rax, 4);
+                }
+            } else if op6 == 0b010110 && size == 1 {
+                let src_lanes = width_bits / 64;
+                let dst_lanes = width_bits / 32;
+                let dest_off = if q { dst_lanes / 2 } else { 0 };
+                for i in 0..src_lanes {
+                    load_fp_lane(buf, Reg::Rax, rn, i * 8, 1);
+                    buf.fp_arith(0xF2, 0x5A, Reg::Rax, Operand::Reg(Reg::Rax));
+                    store_fp_lane(buf, rd, (dest_off + i) * 4, Reg::Rax, 4);
+                }
+            } else {
+                return Err(unsupported("FCVTN/FCVTL form in slice"));
+            }
+        }
+        0b011111 if u && size >= 2 => {
+            // FSQRT vector (double forms only in slice).
+            if size == 3 {
+                return Err(unsupported("half-precision FSQRT vector in slice"));
+            }
+            let flanes = if scalar { 1 } else { width_bits / 64 };
+            for lane in 0..flanes {
+                load_fp_lane(buf, Reg::Rax, rn, lane * 8, 1);
+                buf.fp_arith(0xF2, 0x51, Reg::Rax, Operand::Reg(Reg::Rax));
+                store_fp_lane(buf, rd, lane * 8, Reg::Rax, 8);
+            }
+            if scalar {
+                zero_v_range(buf, rd, 8);
+            }
+        }
+        0b011100 | 0b011101 if size >= 2 => {
+            // FRECPE / FRSQRTE / URSQRTE estimates (double): exact-math
+            // sequences (1/x, 1/sqrt(x)) within ARM tolerance.
+            if size == 3 {
+                return Err(unsupported("half-precision estimates in slice"));
+            }
+            let flanes = if scalar { 1 } else { width_bits / 64 };
+            for lane in 0..flanes {
+                load_fp_lane(buf, Reg::Rax, rn, lane * 8, 1);
+                emit_load_fp_const(buf, Reg::Rcx, Reg::Rsi, 0x3FF0_0000_0000_0000, true);
+                if op6 == 0b011101 && !u {
+                    // FRECPE: 1/x in xmm1.
+                    buf.fp_arith(0xF2, 0x5E, Reg::Rcx, Operand::Reg(Reg::Rax));
+                } else {
+                    buf.fp_arith(0xF2, 0x51, Reg::Rax, Operand::Reg(Reg::Rax));
+                    buf.fp_arith(0xF2, 0x5E, Reg::Rcx, Operand::Reg(Reg::Rax));
+                }
+                store_fp_lane(buf, rd, lane * 8, Reg::Rcx, 8);
+            }
+            if scalar {
+                zero_v_range(buf, rd, 8);
+            }
+        }
+        0b011000..=0b011111 => {
+            // Vector FRINT / float<->int conversions (32/64-bit lanes).
+            let is_double = size == 1 || (size >= 2 && !(0b011010..=0b011101).contains(&op6));
+            let fesize: u32 = if size == 3 {
+                16
+            } else if is_double {
+                64
+            } else {
+                32
+            };
+            if fesize == 16 {
+                return Err(unsupported("vector half conversions in slice"));
+            }
+            let ftype: u32 = if fesize == 64 { 1 } else { 0 };
+            let flanes = if scalar { 1 } else { width_bits / fesize };
+            match op6 {
+                0b011101 => {
+                    // SCVTF / UCVTF vector.
+                    if u && fesize == 64 {
+                        for lane in 0..flanes {
+                            load_lane(buf, Reg::Rax, rn, lane * 8, 64);
+                            emit_ucvtf64(buf, ctx, ftype);
+                            store_fp_lane(buf, rd, lane * 8, Reg::Rax, 8);
+                        }
+                        if scalar {
+                            zero_v_range(buf, rd, 8);
+                        }
+                        return Ok(());
+                    }
+                    for lane in 0..flanes {
+                        if u {
+                            load_lane(buf, Reg::Rax, rn, lane * (fesize / 8), fesize);
+                        } else {
+                            load_lane_sx(buf, Reg::Rax, rn, lane * (fesize / 8), fesize);
+                        }
+                        if fesize == 64 {
+                            buf.cvtsi2sd(Reg::Rax, Operand::Reg(Reg::Rax), true);
+                        } else {
+                            buf.cvtsi2ss(Reg::Rax, Operand::Reg(Reg::Rax), false);
+                        }
+                        store_fp_lane(buf, rd, lane * (fesize / 8), Reg::Rax, fesize / 8);
+                    }
+                }
+                0b011010..=0b011100 => {
+                    let rmode: u32 = match (op6, size >= 2) {
+                        (0b011010, false) => 0,
+                        (0b011011, false) => 2,
+                        (0b011100, false) => 4,
+                        (0b011010, true) => 1,
+                        _ => 3,
+                    };
+                    if u && rmode != 0 && rmode != 3 {
+                        return Err(unsupported("unsigned FCVTP/M/A vector in slice"));
+                    }
+                    for lane in 0..flanes {
+                        load_fp_lane(buf, Reg::Rax, rn, lane * (fesize / 8), ftype);
+                        if u {
+                            emit_fcvt_unsigned(buf, ctx, ftype, fesize == 64, rmode);
+                        } else {
+                            emit_fcvt_signed(buf, ctx, ftype, fesize == 64, rmode);
+                        }
+                        store_lane(buf, rd, lane * (fesize / 8), fesize, Reg::Rax);
+                    }
+                }
+                0b011110 | 0b011111 => {
+                    // FRINT32Z/X (011110) / FRINT64Z/X (011111): U=1 is the
+                    // X (nearest) form, U=0 is Z (trunc) per interpreter.
+                    let to32 = op6 == 0b011110;
+                    let imm8: u8 = if u { 0 } else { 3 };
+                    for lane in 0..flanes {
+                        load_fp_lane(buf, Reg::Rax, rn, lane * (fesize / 8), ftype);
+                        if fesize == 64 {
+                            buf.roundsd(Reg::Rax, Operand::Reg(Reg::Rax), imm8);
+                            buf.cvttsd2si(Reg::Rax, Operand::Reg(Reg::Rax), !to32);
+                            buf.cvtsi2sd(Reg::Rax, Operand::Reg(Reg::Rax), !to32);
+                        } else {
+                            buf.roundss(Reg::Rax, Operand::Reg(Reg::Rax), imm8);
+                            buf.cvttss2si(Reg::Rax, Operand::Reg(Reg::Rax), false);
+                            buf.cvtsi2ss(Reg::Rax, Operand::Reg(Reg::Rax), false);
+                        }
+                        store_fp_lane(buf, rd, lane * (fesize / 8), Reg::Rax, fesize / 8);
+                    }
+                }
+                _ => {
+                    // FRINTN/P/M/Z/A/I/X by (op6,U,size>=2).
+                    let rmode: u32 = match (op6, u, size >= 2) {
+                        (0b011000, false, false) => 0,
+                        (0b011001, false, false) => 2,
+                        (0b011000, false, true) => 1,
+                        (0b011001, false, true) => 3,
+                        (0b011000, true, false) => 4,
+                        (0b011001, true, false) => 0,
+                        (0b011001, true, true) => 0,
+                        _ => return Err(unsupported("vector FRINT form")),
+                    };
+                    for lane in 0..flanes {
+                        load_fp_lane(buf, Reg::Rax, rn, lane * (fesize / 8), ftype);
+                        match rmode {
+                            0 => {
+                                if ftype == 1 {
+                                    buf.roundsd(Reg::Rax, Operand::Reg(Reg::Rax), 0);
+                                } else {
+                                    buf.roundss(Reg::Rax, Operand::Reg(Reg::Rax), 0);
+                                }
+                            }
+                            1 => {
+                                if ftype == 1 {
+                                    buf.roundsd(Reg::Rax, Operand::Reg(Reg::Rax), 1);
+                                } else {
+                                    buf.roundss(Reg::Rax, Operand::Reg(Reg::Rax), 1);
+                                }
+                            }
+                            2 => {
+                                if ftype == 1 {
+                                    buf.roundsd(Reg::Rax, Operand::Reg(Reg::Rax), 2);
+                                } else {
+                                    buf.roundss(Reg::Rax, Operand::Reg(Reg::Rax), 2);
+                                }
+                            }
+                            3 => {
+                                if ftype == 1 {
+                                    buf.roundsd(Reg::Rax, Operand::Reg(Reg::Rax), 3);
+                                } else {
+                                    buf.roundss(Reg::Rax, Operand::Reg(Reg::Rax), 3);
+                                }
+                            }
+                            _ => emit_frint_away(buf, ctx, ftype),
+                        }
+                        store_fp_lane(buf, rd, lane * (fesize / 8), Reg::Rax, fesize / 8);
+                    }
+                }
+            }
+            if scalar {
+                zero_v_range(buf, rd, fesize / 8);
+            }
+        }
+        0b001100..=0b001111 => {
+            // FP unary misc (double forms): FABS/FNEG + compare-with-zero.
+            if size == 3 {
+                return Err(unsupported("half-precision FP misc in slice"));
+            }
+            let flanes = if scalar { 1 } else { width_bits / 64 };
+            match op6 {
+                0b001111 if !u => {
+                    for lane in 0..flanes {
+                        load_fp_lane(buf, Reg::Rax, rn, lane * 8, 1);
+                        emit_load_fp_const(buf, Reg::Rcx, Reg::Rsi, 0x7FFF_FFFF_FFFF_FFFF, true);
+                        buf.andpd(Reg::Rax, Operand::Reg(Reg::Rcx));
+                        store_fp_lane(buf, rd, lane * 8, Reg::Rax, 8);
+                    }
+                }
+                0b001111 => {
+                    for lane in 0..flanes {
+                        load_fp_lane(buf, Reg::Rax, rn, lane * 8, 1);
+                        emit_sign_xor(buf, Reg::Rax, Reg::Rdx, Reg::Rsi, 1);
+                        store_fp_lane(buf, rd, lane * 8, Reg::Rax, 8);
+                    }
+                }
+                _ => {
+                    let cc = match (op6, u) {
+                        (0b001100, false) => Cc::A, // GT 0
+                        (0b001101, false) => Cc::E, // EQ 0
+                        (0b001110, false) => Cc::B, // LT 0
+                        (0b001100, true) => Cc::Ae, // GE 0
+                        (0b001101, true) => Cc::Be, // LE 0 (below-or-equal)
+                        _ => return Err(unsupported("FP compare-with-zero form")),
+                    };
+                    for lane in 0..flanes {
+                        load_fp_lane(buf, Reg::Rax, rn, lane * 8, 1);
+                        buf.pxor(Reg::Rcx, Reg::Rcx);
+                        let true_label = ctx.fresh_label();
+                        let false_label = ctx.fresh_label();
+                        let store_label = ctx.fresh_label();
+                        buf.ucomiss(Reg::Rax, Operand::Reg(Reg::Rcx), true);
+                        buf.jcc_label(Cc::P, false_label);
+                        buf.jcc_label(cc, true_label);
+                        buf.mark_label(false_label);
+                        buf.alu_reg(AluOp::Xor, Operand::Reg(Reg::Rax), Reg::Rax, OpSize::Q);
+                        buf.jmp_label(store_label);
+                        buf.mark_label(true_label);
+                        buf.mov_imm(Reg::Rax, -1, OpSize::Q);
+                        buf.mark_label(store_label);
+                        store_lane(buf, rd, lane * 8, 64, Reg::Rax);
+                    }
+                }
+            }
+            if scalar {
+                zero_v_range(buf, rd, 8);
+            }
+        }
+        _ => return Err(unsupported("SIMD misc op6 not in slice yet")),
     }
     Ok(())
 }

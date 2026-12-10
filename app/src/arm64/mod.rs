@@ -237,6 +237,116 @@ pub enum Decoded {
         fp: bool,
     },
     Hint,
+    FpMovImm {
+        ftype: u32,
+        imm8: u32,
+        rd: u8,
+    },
+    FpDp3 {
+        ftype: u32,
+        neg: bool,
+        sub: bool,
+        rm: u8,
+        ra: u8,
+        rn: u8,
+        rd: u8,
+    },
+    FpDp2 {
+        ftype: u32,
+        opcode: u32,
+        rm: u8,
+        rn: u8,
+        rd: u8,
+    },
+    FpDp1 {
+        ftype: u32,
+        grp: u32,
+        rn: u8,
+        rd: u8,
+    },
+    FpCompare {
+        ftype: u32,
+        rm: u8,
+        rn: u8,
+        ccmp: bool,
+        cond: u32,
+        nzcv_imm: u32,
+        zero: bool,
+    },
+    FpConv {
+        sf: bool,
+        ftype: u32,
+        rmode: u32,
+        opcode: u32,
+        rn: u8,
+        rd: u8,
+    },
+    SimdCopy {
+        kind: CopyKind,
+        q: bool,
+        imm5: u32,
+        imm4: u32,
+        rm: u8,
+        rn: u8,
+        rd: u8,
+    },
+    SimdModImm {
+        q: bool,
+        op: u32,
+        cmode: u32,
+        imm8: u32,
+        bit29: u32,
+        bit11: u32,
+        rd: u8,
+    },
+    SimdLogical {
+        q: bool,
+        u: u32,
+        b2321: u32,
+        rm: u8,
+        rn: u8,
+        rd: u8,
+    },
+    SimdThreeSame {
+        q: bool,
+        u: bool,
+        scalar: bool,
+        size: u32,
+        opcode: u32,
+        rm: u8,
+        rn: u8,
+        rd: u8,
+    },
+    SimdMisc {
+        q: bool,
+        u: bool,
+        scalar: bool,
+        size: u32,
+        op6: u32,
+        bit20: u32,
+        rn: u8,
+        rd: u8,
+    },
+    SimdCmpZero {
+        q: bool,
+        u: bool,
+        scalar: bool,
+        size: u32,
+        op_bit: u32,
+        rn: u8,
+        rd: u8,
+    },
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CopyKind {
+    DupElem,
+    DupGen,
+    InsGen,
+    Smov,
+    Umov,
+    InsElem,
+    Ext,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -560,6 +670,286 @@ pub fn decode(word: u32) -> Result<Decoded, DecodeError> {
             rn,
             rd,
         });
+    }
+
+    // FMOV scalar immediate (checked before the FP DP block).
+    if word >> 29 & 0x7 == 0
+        && word >> 28 & 1 == 1
+        && word >> 25 & 0x7 == 0x7
+        && word >> 24 & 1 == 0
+        && word >> 21 & 1 == 1
+        && word >> 10 & 0x7 == 0b100
+        && word >> 5 & 0x1F == 0
+    {
+        let ftype = (word >> 22) & 0x3;
+        if ftype == 2 {
+            return Err(DecodeError::Reserved {
+                word,
+                why: "FMOV immediate ftype=10 is reserved",
+            });
+        }
+        return Ok(Decoded::FpMovImm {
+            ftype,
+            imm8: (word >> 13) & 0xFF,
+            rd,
+        });
+    }
+
+    // FP data-processing 1-source conversions / FMOV general:
+    // bits28=1, bits30-29=00, bits27-25=111, bit24=0, bit21=1, bits15-10=0.
+    if word >> 28 & 1 == 1
+        && word >> 29 & 0x3 == 0
+        && word >> 25 & 0x7 == 0x7
+        && word >> 24 & 1 == 0
+        && word >> 21 & 1 == 1
+        && word >> 10 & 0x3F == 0
+    {
+        let ftype = (word >> 22) & 0x3;
+        let opcode = (word >> 16) & 0x7;
+        if ftype == 2 || (ftype == 3 && opcode != 6 && opcode != 7) {
+            return Err(DecodeError::Reserved {
+                word,
+                why: "unsupported FP conversion shape (half/fixed-point handled in translator)",
+            });
+        }
+        return Ok(Decoded::FpConv {
+            sf,
+            ftype,
+            rmode: (word >> 19) & 0x3,
+            opcode,
+            rn,
+            rd,
+        });
+    }
+
+    // FP data-processing (DP1/DP2/DP3 + compares):
+    // bit31=0, bits30-29=00, bit28=1, bits27-25=111.
+    if word >> 31 == 0 && word >> 29 & 0x3 == 0 && word >> 28 & 1 == 1 && word >> 25 & 0x7 == 0x7 {
+        let ftype = (word >> 22) & 0x3;
+        if ftype == 2 {
+            return Err(DecodeError::Reserved {
+                word,
+                why: "FP ftype=10 is reserved",
+            });
+        }
+        if word >> 24 & 1 == 1 {
+            // DP3 fused multiply-add.
+            return Ok(Decoded::FpDp3 {
+                ftype,
+                neg: word >> 21 & 1 == 1,
+                sub: word >> 15 & 1 == 1,
+                rm: ((word >> 16) & 0x1F) as u8,
+                ra: ((word >> 10) & 0x1F) as u8,
+                rn,
+                rd,
+            });
+        }
+        let cmp_form = (word >> 10) & 0x3;
+        if cmp_form == 0b01 && word >> 21 & 1 == 1 {
+            // FCCMP
+            if word >> 4 & 1 == 1 {
+                return Err(DecodeError::Reserved {
+                    word,
+                    why: "FCCMP bit4 must be zero",
+                });
+            }
+            return Ok(Decoded::FpCompare {
+                ftype,
+                rm: ((word >> 16) & 0x1F) as u8,
+                rn,
+                ccmp: true,
+                cond: (word >> 12) & 0xF,
+                nzcv_imm: word & 0xF,
+                zero: false,
+            });
+        }
+        if (word >> 10) & 0xF == 0b1000 && word >> 21 & 1 == 1 {
+            // FCMP (reg or zero)
+            if word >> 3 & 0x3 != 0 {
+                return Err(DecodeError::Reserved {
+                    word,
+                    why: "FCMP opc bits4:3 must be zero",
+                });
+            }
+            let op = (word >> 14) & 0x3;
+            if op > 1 {
+                return Err(DecodeError::Reserved {
+                    word,
+                    why: "FCMP op form not supported",
+                });
+            }
+            return Ok(Decoded::FpCompare {
+                ftype,
+                rm: ((word >> 16) & 0x1F) as u8,
+                rn,
+                ccmp: false,
+                cond: 0,
+                nzcv_imm: 0,
+                zero: op == 1,
+            });
+        }
+        if word >> 10 & 0x3 == 0b10 && word >> 21 & 1 == 1 {
+            return Ok(Decoded::FpDp2 {
+                ftype,
+                opcode: (word >> 12) & 0xF,
+                rm: ((word >> 16) & 0x1F) as u8,
+                rn,
+                rd,
+            });
+        }
+        if word >> 10 & 0x1F == 0b10000 && word >> 21 & 1 == 1 {
+            return Ok(Decoded::FpDp1 {
+                ftype,
+                grp: (word >> 15) & 0x3F,
+                rn,
+                rd,
+            });
+        }
+        return Err(DecodeError::Reserved {
+            word,
+            why: "FP data-processing form not recognized",
+        });
+    }
+
+    // Advanced SIMD modified immediate (MOVI/MVNI/FMOV vector):
+    // 0 Q op 01111 ... (template bits28-24 = 01111).
+    if word >> 31 == 0 && word >> 24 & 0x1F == 0x0F {
+        let cmode = (word >> 12) & 0xF;
+        if cmode == 0b1111 && (word >> 19) & 0x3F != 0b100000 {
+            return Err(DecodeError::Reserved {
+                word,
+                why: "FMOV vector immediate bits24:19 must be 100000",
+            });
+        }
+        return Ok(Decoded::SimdModImm {
+            q: word >> 30 & 1 == 1,
+            op: (word >> 29) & 1,
+            cmode,
+            imm8: (((word >> 16) & 0x7) << 5) | ((word >> 5) & 0x1F),
+            bit29: (word >> 29) & 1,
+            bit11: (word >> 11) & 1,
+            rd,
+        });
+    }
+
+    // Advanced SIMD copy (DUP/INS/UMOV/SMOV/EXT):
+    // 0 Q U 01110 size=00 Rm(EXT) / imm5 ... bit21=0 template.
+    if word >> 31 == 0
+        && word >> 24 & 0x1F == 0x0E
+        && word >> 25 & 0x7 == 0x7
+        && word >> 23 & 0x3 == 0
+        && word >> 15 & 1 == 0
+        && word >> 21 & 1 == 0
+    {
+        let u = (word >> 29) & 1;
+        let rm = ((word >> 16) & 0x1F) as u8;
+        if word >> 10 & 1 == 0 {
+            // EXT
+            if u != 1 {
+                return Err(DecodeError::Reserved {
+                    word,
+                    why: "EXT requires U=1",
+                });
+            }
+            return Ok(Decoded::SimdCopy {
+                kind: CopyKind::Ext,
+                q: word >> 30 & 1 == 1,
+                imm5: 0,
+                imm4: (word >> 11) & 0xF,
+                rm,
+                rn,
+                rd,
+            });
+        }
+        let imm5 = (word >> 16) & 0x1F;
+        let imm4 = (word >> 11) & 0xF;
+        if imm5 == 0 {
+            return Err(DecodeError::Reserved {
+                word,
+                why: "SIMD copy imm5 must be nonzero",
+            });
+        }
+        let kind = match (u, imm4) {
+            (0, 0) => CopyKind::DupElem,
+            (0, 1) => CopyKind::DupGen,
+            (0, 3) => CopyKind::InsGen,
+            (0, 5) => CopyKind::Smov,
+            (0, 7) => CopyKind::Umov,
+            (1, _) => CopyKind::InsElem,
+            _ => {
+                return Err(DecodeError::Reserved {
+                    word,
+                    why: "SIMD copy imm4 form not recognized",
+                });
+            }
+        };
+        return Ok(Decoded::SimdCopy {
+            kind,
+            q: word >> 30 & 1 == 1,
+            imm5,
+            imm4,
+            rm,
+            rn,
+            rd,
+        });
+    }
+
+    // Advanced SIMD vector logical: 0 Q U 01110 ... bits15-10 = 000111.
+    if word >> 31 == 0 && word >> 24 & 0x1F == 0x0E && word >> 10 & 0x3F == 7 {
+        return Ok(Decoded::SimdLogical {
+            q: word >> 30 & 1 == 1,
+            u: (word >> 29) & 1,
+            b2321: (word >> 21) & 0x7,
+            rm: ((word >> 16) & 0x1F) as u8,
+            rn,
+            rd,
+        });
+    }
+
+    // Advanced SIMD three-same (integer/FP) + compare-with-zero forms.
+    if word >> 31 == 0 && word >> 25 & 0x7 == 0x7 && word >> 24 & 1 == 0 {
+        // Compare-with-zero forms take precedence over misc decoding:
+        // bits21-17=10000, bits16-13=0100, bit11=1, bit10=0 modulus
+        // the three-same template fields (see interpreter zero-form).
+        if (word >> 17) & 0x1F == 0b10000
+            && (word >> 13) & 0xF == 0b0100
+            && word >> 11 & 1 == 1
+            && word >> 10 & 1 == 0
+        {
+            return Ok(Decoded::SimdCmpZero {
+                q: word >> 30 & 1 == 1,
+                u: word >> 29 & 1 == 1,
+                scalar: word >> 28 & 1 == 1,
+                size: (word >> 22) & 0x3,
+                op_bit: (word >> 12) & 1,
+                rn,
+                rd,
+            });
+        }
+        if word >> 21 & 1 == 1 && word >> 10 & 1 == 1 {
+            return Ok(Decoded::SimdThreeSame {
+                q: word >> 30 & 1 == 1,
+                u: word >> 29 & 1 == 1,
+                scalar: word >> 28 & 1 == 1,
+                size: (word >> 22) & 0x3,
+                opcode: (word >> 11) & 0x1F,
+                rm: ((word >> 16) & 0x1F) as u8,
+                rn,
+                rd,
+            });
+        }
+        if word >> 10 & 0x3 == 0b10 {
+            return Ok(Decoded::SimdMisc {
+                q: word >> 30 & 1 == 1,
+                u: word >> 29 & 1 == 1,
+                scalar: word >> 21 & 1 == 0,
+                size: (word >> 22) & 0x3,
+                op6: (word >> 12) & 0x3F,
+                bit20: (word >> 20) & 1,
+                rn,
+                rd,
+            });
+        }
     }
 
     // Conditional select: sf op 0 11010100 Rm cond 0 op2 Rn Rd
@@ -1015,6 +1405,53 @@ pub(crate) mod synth {
             | ((cond & 0xF) << 12)
             | ((rn & 0x1F) << 5)
             | (nzcv & 0xF)
+    }
+    /// FP DP2: ftype 0=S 1=D; opcode: 0 mul 1 div 2 add 3 sub 4 max 5 min 6 maxnm 7 minnm 8 fnmul
+    pub fn fp_dp2(ftype: u32, opcode: u32, rm: u32, rn: u32, rd: u32) -> u32 {
+        (0b00011110 << 24)
+            | (ftype << 22)
+            | (1 << 21)
+            | ((rm & 0x1F) << 16)
+            | ((opcode & 0xF) << 12)
+            | (0b10 << 10)
+            | ((rn & 0x1F) << 5)
+            | (rd & 0x1F)
+    }
+    /// FP DP3: neg = o1 (bit21), sub = o2 (bit15).
+    pub fn fp_dp3(ftype: u32, neg: bool, sub: bool, rm: u32, ra: u32, rn: u32, rd: u32) -> u32 {
+        (0b00011111 << 24)
+            | (ftype << 22)
+            | (u32::from(neg) << 21)
+            | ((rm & 0x1F) << 16)
+            | (u32::from(sub) << 15)
+            | ((ra & 0x1F) << 10)
+            | ((rn & 0x1F) << 5)
+            | (rd & 0x1F)
+    }
+    /// FP compare (reg): FCMP rn, rm.
+    pub fn fcmp_reg(ftype: u32, rm: u32, rn: u32) -> u32 {
+        (0b00011110 << 24)
+            | (ftype << 22)
+            | (1 << 21)
+            | ((rm & 0x1F) << 16)
+            | (0b1000 << 10)
+            | ((rn & 0x1F) << 5)
+    }
+    /// FP conversions: rmode 0=N 1=P 2=M 3=Z; opcode 0=fcvtN/Z.. signed, 1 unsigned,
+    /// 2 scvtf, 3 ucvtf, 4 fcvta signed, 5 fcvta unsigned, 6 fmov to gp, 7 fmov from gp.
+    pub fn fp_conv(sf: bool, ftype: u32, rmode: u32, opcode: u32, rn: u32, rd: u32) -> u32 {
+        (u32::from(sf) << 31)
+            | (1 << 28)
+            | (0b111 << 25)
+            | ((ftype & 3) << 22)
+            | (1 << 21)
+            | ((rmode & 3) << 19)
+            | ((opcode & 7) << 16)
+            | ((rn & 0x1F) << 5)
+            | (rd & 0x1F)
+    }
+    pub fn fmov_imm_s(rd: u32, imm8: u32) -> u32 {
+        (0b00011110 << 24) | (1 << 21) | ((imm8 & 0xFF) << 13) | (0b100 << 10) | (rd & 0x1F)
     }
     pub fn ret() -> u32 {
         0xD65F_03C0
