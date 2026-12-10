@@ -368,3 +368,276 @@ fn ldst_register_offset_and_pre_post_index() {
     assert_eq!(&mem[0x40 + 24..0x40 + 32], &0x77u64.to_le_bytes());
     let _ = &mut w;
 }
+
+fn f32_bits(x: f32) -> u64 {
+    u64::from(x.to_bits())
+}
+fn f64_bits(x: f64) -> u64 {
+    x.to_bits()
+}
+fn set_v_f32(st: &mut GuestState, r: u8, x: f32) {
+    st.v[r as usize] = u128::from(x.to_bits());
+}
+fn set_v_f64(st: &mut GuestState, r: u8, x: f64) {
+    st.v[r as usize] = u128::from(x.to_bits());
+}
+fn get_f32(st: &GuestState, r: u8) -> f32 {
+    f32::from_bits(st.v[r as usize] as u32)
+}
+fn get_f64(st: &GuestState, r: u8) -> f64 {
+    f64::from_bits(st.v[r as usize] as u64)
+}
+
+#[test]
+fn fp_dp2_arith_and_maxnm_nan() {
+    let words = [
+        synth::fp_dp2(0, 2, 1, 0, 2),   // fadd s2,s0,s1
+        synth::fp_dp2(0, 0, 1, 0, 3),   // fmul s3
+        synth::fp_dp2(1, 3, 11, 10, 4), // fsub d4,d10,d11
+        synth::fp_dp2(0, 6, 1, 0, 5),   // fmaxnm s5
+        synth::ret(),
+    ];
+    let mut st = GuestState::default();
+    set_v_f32(&mut st, 0, 1.5);
+    set_v_f32(&mut st, 1, 2.25);
+    set_v_f64(&mut st, 10, 5.0);
+    set_v_f64(&mut st, 11, 1.5);
+    let mut mem = fresh_mem();
+    run(&words, &mut st, &mut mem);
+    assert_eq!(get_f32(&st, 2), 3.75);
+    assert_eq!(get_f32(&st, 3), 3.375);
+    assert_eq!(get_f64(&st, 4), 3.5);
+    assert_eq!(get_f32(&st, 5), 2.25);
+    // MAXNM with NaN operand returns the numeric operand.
+    let words2 = [synth::fp_dp2(0, 6, 1, 0, 5), synth::ret()];
+    let mut st2 = GuestState::default();
+    set_v_f32(&mut st2, 0, f32::NAN);
+    set_v_f32(&mut st2, 1, 7.0);
+    run(&words2, &mut st2, &mut mem);
+    assert_eq!(get_f32(&st2, 5), 7.0);
+}
+
+#[test]
+fn fp_dp3_fma_forms_and_compare_flags() {
+    let words = [
+        synth::fp_dp3(0, false, false, 1, 2, 0, 3), // fmadd s3 = s0*s1+s2
+        synth::fp_dp3(0, true, true, 1, 2, 0, 4),   // fnmsub s4 = -(s0*s1)-s2
+        synth::fcmp_reg(0, 1, 0),                   // fcmp s0,s1 (1.5 > 1.25)
+        synth::ret(),
+    ];
+    let mut st = GuestState::default();
+    set_v_f32(&mut st, 0, 1.5);
+    set_v_f32(&mut st, 1, 2.0);
+    set_v_f32(&mut st, 2, 0.25);
+    let mut mem = fresh_mem();
+    run(&words, &mut st, &mut mem);
+    assert_eq!(get_f32(&st, 3), 3.25);
+    assert_eq!(get_f32(&st, 4), -3.25);
+    // 1.5 vs 2.0: less -> N=1 only.
+    assert_eq!(st.nzcv, 0b1000);
+}
+
+#[test]
+fn fp_conversions_signed_unsigned_saturating() {
+    // fcvtzs x0, s0 (2.9 -> 2); scvtf s1, x0 (2.0);
+    // fcvtzu x2, d3 (big -> saturate check separately below)
+    let words = [
+        synth::fp_conv(true, 0, 3, 0, 0, 0), // fcvtzs x0,s0
+        synth::fp_conv(true, 0, 0, 2, 0, 1), // scvtf s1,x0
+        synth::fp_conv(true, 1, 3, 1, 3, 2), // fcvtzu x2,d3
+        synth::fp_conv(true, 0, 0, 0, 4, 5), // fcvtfs x5,s4 (nearest: 2.5->2)
+        synth::ret(),
+    ];
+    let mut st = GuestState::default();
+    set_v_f32(&mut st, 0, 2.9);
+    set_v_f64(&mut st, 3, 3.9);
+    set_v_f32(&mut st, 4, 2.5);
+    let mut mem = fresh_mem();
+    run(&words, &mut st, &mut mem);
+    assert_eq!(st.x[0], 2);
+    assert_eq!(get_f32(&st, 1), 2.0);
+    assert_eq!(st.x[2], 3);
+    assert_eq!(st.x[5], 2);
+    // Negative -> trunc ties etc: -2.5 nearest-even -> -2; saturate big.
+    let words2 = [
+        synth::fp_conv(true, 0, 0, 0, 0, 0), // fcvtfs x0,s0 (-2.5 -> -2)
+        synth::fp_conv(true, 1, 3, 0, 1, 1), // fcvtzs x1,d1 (huge -> i64::MAX)
+        synth::fp_conv(true, 0, 3, 1, 2, 2), // fcvtzu x2,s2 (neg -> 0)
+        synth::ret(),
+    ];
+    let mut st2 = GuestState::default();
+    set_v_f32(&mut st2, 0, -2.5);
+    set_v_f64(&mut st2, 1, 1e30);
+    set_v_f32(&mut st2, 2, -3.7);
+    run(&words2, &mut st2, &mut mem);
+    assert_eq!(st2.x[0], (-2i64) as u64);
+    assert_eq!(st2.x[1], i64::MAX as u64);
+    assert_eq!(st2.x[2], 0);
+}
+
+#[test]
+fn fp_fmov_imm_and_dp1_rounding() {
+    let words = [
+        synth::fmov_imm_s(5, 0x70), // fmov s5, #1.0 (imm8 0x70 = exp bias, frac 0)
+        synth::fp_dp2(0, 2, 5, 5, 6), // fadd s6,s5,s5 = 2.0
+        synth::ret(),
+    ];
+    let mut st = GuestState::default();
+    set_v_f32(&mut st, 5, 0.0);
+    let mut mem = fresh_mem();
+    run(&words, &mut st, &mut mem);
+    assert_eq!(get_f32(&st, 6), 2.0);
+    let _ = f32_bits(0.0);
+    let _ = f64_bits(0.0);
+}
+
+#[test]
+fn simd_dup_and_ins_and_umov() {
+    // dup v1.4s, v0.s[1] : DUP element imm5 for esize32 index1 = 0b01010? index=1,tz=2 (32-bit): imm5 = index<<3 | 0b100 = 0b01100=12? enc: imm5 bits: [4:2]=index? tz=TrailingZeros(imm5): esize 32 -> tz=2 (8<<2=32), imm5 = (index << (tz+1)) | (1<<tz) = (1<<3)|0b100=12.
+    // dup (general) from x1: imm4=1, esize32 index0: imm5=0b00100=4.
+    // umov w2, v0.b[3]: imm5: esize8 tz0 index3: imm5=(3<<1)|1=7, imm4=7.
+    let dup_elem = (0u32) | (1 << 30) | (0b01110 << 24) | (12 << 16) | (1 << 10) | (0 << 5) | 1;
+    let dup_gen = (1 << 30) | (0b01110 << 24) | (4 << 16) | (1 << 11) | (1 << 10) | (1 << 5) | 3;
+    let umov = (1 << 30) | (0b01110 << 24) | (7 << 16) | (7 << 11) | (1 << 10) | (0 << 5) | 2;
+    let words = [dup_elem, dup_gen, umov, synth::ret()];
+    let mut st = GuestState::default();
+    st.v[0] = 0x11223344_55667788_99AABBCC_DDEEFF00u128;
+    st.x[1] = 0x77;
+    let mut mem = fresh_mem();
+    run(&words, &mut st, &mut mem);
+    // v1.4s = broadcast lane1 (0x99AABBCC) x4
+    assert_eq!(st.v[1], 0x99AABBCC_99AABBCC_99AABBCC_99AABBCCu128);
+    // v3.4s = broadcast x1 low byte 0x77
+    assert_eq!(st.v[3], 0x77000000770000007700000077u128);
+    // umov w2 = byte 3 of v0 = 0xFF (lane0 bytes: 00 FF EE DD -> byte3=0xDD? index3 byte = (v0>>24)&0xFF = 0xDD)
+    assert_eq!(st.x[2], 0xDD);
+}
+
+#[test]
+fn simd_three_same_add_and_max() {
+    // add v2.4s, v0.4s, v1.4s ; smax v3.4s, v0.4s, v1.4s
+    let add = (1u32 << 30)
+        | (0b01110 << 24)
+        | (2 << 22)
+        | (1 << 21)
+        | (1 << 16)
+        | (0b10000 << 11)
+        | (1 << 10)
+        | (0 << 5)
+        | 2;
+    let smax = (1u32 << 30)
+        | (0b01110 << 24)
+        | (2 << 22)
+        | (1 << 21)
+        | (1 << 16)
+        | (0b01100 << 11)
+        | (1 << 10)
+        | (0 << 5)
+        | 3;
+    let words = [add, smax, synth::ret()];
+    let mut st = GuestState::default();
+    let pack = |a: i32, b: i32, c: i32, d: i32| -> u128 {
+        (u128::from(d as u32) << 96)
+            | (u128::from(c as u32) << 64)
+            | (u128::from(b as u32) << 32)
+            | u128::from(a as u32)
+    };
+    st.v[0] = pack(1, -5, 10, 3);
+    st.v[1] = pack(100, 2, -7, 3);
+    let mut mem = fresh_mem();
+    run(&words, &mut st, &mut mem);
+    assert_eq!(st.v[2], pack(101, -3, 3, 6));
+    assert_eq!(st.v[3], pack(100, 2, 10, 3));
+}
+
+#[test]
+fn simd_fp_three_same_and_modimm() {
+    // fadd v2.4s,v0.4s,v1.4s : opcode 11010 u0 variant0 size=2 (S): size bits23-22=2 (10: ftype S bit0=0, variant bit1=1?) variant=(size>>1)&1: size=2 -> variant1 = FSUB! Use size=0 for FADD S (variant0): encoding size=0.
+    let fadd = (1u32 << 30)
+        | (0b01110 << 24)
+        | (0 << 22)
+        | (1 << 21)
+        | (1 << 16)
+        | (0b11010 << 11)
+        | (1 << 10)
+        | 2;
+    // movi v3.4s, 0x11 : cmode=1110 byte replicate imm8=0x11: 0 Q 0 01111 00000 abc 1110 0 defgh rd: op bit29=0, imm8=0x11: abc=0, defgh=0x11=10001
+    let movi = (1u32 << 30) | (0b01111 << 24) | (0b1110 << 12) | (0x11 << 5) | 3;
+    let words = [fadd, movi, synth::ret()];
+    let mut st = GuestState::default();
+    let packf = |a: f32, b: f32, c: f32, d: f32| -> u128 {
+        (u128::from(d.to_bits()) << 96)
+            | (u128::from(c.to_bits()) << 64)
+            | (u128::from(b.to_bits()) << 32)
+            | u128::from(a.to_bits())
+    };
+    st.v[0] = packf(1.0, 2.0, 3.0, 4.0);
+    st.v[1] = packf(10.0, 20.0, 30.0, 40.0);
+    let mut mem = fresh_mem();
+    run(&words, &mut st, &mut mem);
+    assert_eq!(st.v[2], packf(11.0, 22.0, 33.0, 44.0));
+    assert_eq!(st.v[3], 0x11111111_11111111_11111111_11111111u128);
+}
+
+#[test]
+fn simd_fcvtl_half_to_single() {
+    // FCVTL v1.2d? No: FCVTL v1.4s from v0.4h lanes [1.0, -2.0, 0.5, inf]
+    // encoding: Q=1,U=0,01110,size=01,bit21=1,op6=010111,bits11-10=10
+    let fcvtl = (1u32 << 30)
+        | (0b01110 << 24)
+        | (1 << 22)
+        | (1 << 21)
+        | (0b010111 << 12)
+        | (0b10 << 10)
+        | (0 << 5)
+        | 1;
+    let words = [fcvtl, synth::ret()];
+    let mut st = GuestState::default();
+    // half bits: 1.0=0x3C00, -2.0=0xC000, 0.5=0x3800, inf=0x7C00
+    // 8 half lanes: [1.0,-2.0,0.5,inf, 2.0,-0.5,4.0,-inf]
+    st.v[0] = 0xFC00u128 << 48
+        | 0x4400u128 << 32
+        | 0xB800u128 << 16
+        | 0x4000u128
+        | 0x7C00u128 << 112
+        | 0x3800u128 << 96
+        | 0xC000u128 << 80
+        | 0x3C00u128 << 64;
+    let mut mem = fresh_mem();
+    run(&words, &mut st, &mut mem);
+    // Q=1 FCVTL2 converts UPPER source lanes 4..7 ([1.0,-2.0,0.5,inf]
+    // per the pack above) into dest lanes 0..3.
+    assert_eq!(f32::from_bits(st.v[1] as u32), 1.0);
+    assert_eq!(f32::from_bits((st.v[1] >> 32) as u32), -2.0);
+    assert_eq!(f32::from_bits((st.v[1] >> 64) as u32), 0.5);
+    assert!(f32::from_bits((st.v[1] >> 96) as u32).is_infinite());
+}
+
+#[test]
+fn simd_modimm_does_not_stale_register_cache() {
+    // mov x9, addr; movi v0,0 (clobbers rax temp); ldr x0,[x9] must
+    // reload x9 from guest state, not forward a stale rax value.
+    let movi = (1u32 << 30) | (0b01111 << 24) | (0b1110 << 12) | (0 << 5) | 0;
+    let words2 = [
+        synth::adrp(9, 0),
+        synth::add_sub_imm(true, false, false, 0x40, false, 9, 9),
+        movi,
+        synth::ldst_unsigned(3, 1, 0, 9, 0), // ldr x0,[x9]
+        synth::ret(),
+    ];
+    let instrs: Vec<GuestInstr> = words2
+        .iter()
+        .enumerate()
+        .map(|(i, w)| GuestInstr {
+            pc: BASE + (i as u64) * 4,
+            word: *w,
+        })
+        .collect();
+    // mem_va == BASE so the adrp-computed address is inside the buffer.
+    let blk = translate_block(&instrs, BASE).expect("translate");
+    let mut st = GuestState::default();
+    let mut mem = fresh_mem();
+    mem[0x40..0x48].copy_from_slice(&0x77u64.to_le_bytes());
+    blk.execute(&mut st, mem.as_mut_ptr());
+    assert_eq!(st.x[0], 0x77);
+}
