@@ -412,7 +412,7 @@ Launch (visible window on Linux):
 ```
 cargo test -p ipa-simulator                                   # 77 passed
 cargo fmt -p ipa-simulator -- --check                         # clean
-cargo clippy -p ipa-simulator --all-targets                   # see report (measured at commit time)
+cargo clippy -p ipa-simulator --all-targets                   # 10 bin warnings (baseline b40fda1: 13)
 cargo build --release -p ipa-simulator
 ./target/release/ipa-simulator bench-native                   # verification PASS
 cargo check -p ipa-simulator --target x86_64-pc-windows-gnu   # passes (compile only)
