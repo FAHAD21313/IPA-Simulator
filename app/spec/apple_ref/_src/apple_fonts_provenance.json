@@ -1,0 +1,442 @@
+{
+  "dmgs": [
+    {
+      "file": "SF-Pro.dmg",
+      "bytes": 220271104,
+      "sha256": "0ad8ad1728212cf481206c98b1e5f8afe6e8d973e14d1c37d125d6e5499ad6ed",
+      "pkgs": [
+        {
+          "pkg_path_in_dmg": "(APFS scan, container block 394 offset 0)",
+          "pkg_bytes": 220872820,
+          "pkg_sha256": "d9cb4a6babb70866c9ea3dc6c82a85c7a7d688a66f21b79b75ba1f2d7a95c2da",
+          "payloads": [
+            {
+              "xar_path": "SFProFontsPackage.pkg/Payload",
+              "kind": "gzip",
+              "payload_bytes": 220276035,
+              "cpio_bytes": 324996862,
+              "fonts": [
+                {
+                  "payload_path": "./Library/Fonts/SF-Pro-Display-Black.otf",
+                  "output_relpath": "official\\SF-Pro\\Library\\Fonts\\SF-Pro-Display-Black.otf",
+                  "bytes": 5965840,
+                  "sha256": "024d744be8c65fa0037918a4d08e7db68ebbf397314dc501334715986816f6ad"
+                },
+                {
+                  "payload_path": "./Library/Fonts/SF-Pro-Display-BlackItalic.otf",
+                  "output_relpath": "official\\SF-Pro\\Library\\Fonts\\SF-Pro-Display-BlackItalic.otf",
+                  "bytes": 5846740,
+                  "sha256": "22d5f1344707ba65a218321dbd603126cb63b9f39f900908a30e2f24201cf934"
+                },
+                {
+                  "payload_path": "./Library/Fonts/SF-Pro-Display-Bold.otf",
+                  "output_relpath": "official\\SF-Pro\\Library\\Fonts\\SF-Pro-Display-Bold.otf",
+                  "bytes": 6434024,
+                  "sha256": "7347fd1ee081b1d8a3906f8f36210e711645d0daa934f90ab7790458831fbbb4"
+                },
+                {
+                  "payload_path": "./Library/Fonts/SF-Pro-Display-BoldItalic.otf",
+                  "output_relpath": "official\\SF-Pro\\Library\\Fonts\\SF-Pro-Display-BoldItalic.otf",
+                  "bytes": 6316036,
+                  "sha256": "718097a43d775cf88fa54e532dee7fc5c89b4c64fedaa847f4705a47eefcac44"
+                },
+                {
+                  "payload_path": "./Library/Fonts/SF-Pro-Display-Heavy.otf",
+                  "output_relpath": "official\\SF-Pro\\Library\\Fonts\\SF-Pro-Display-Heavy.otf",
+                  "bytes": 6417752,
+                  "sha256": "3331f7a954f8ff181120445cd137d300bdcbd4e65ee964a35db32673b25fbc8c"
+                },
+                {
+                  "payload_path": "./Library/Fonts/SF-Pro-Display-HeavyItalic.otf",
+                  "output_relpath": "official\\SF-Pro\\Library\\Fonts\\SF-Pro-Display-HeavyItalic.otf",
+                  "bytes": 6296608,
+                  "sha256": "ec88b389ae3e7d2ae298a96d7422a6d9d7b4166f48f2e4d9f8cfd85f3f16ba15"
+                },
+                {
+                  "payload_path": "./Library/Fonts/SF-Pro-Display-Light.otf",
+                  "output_relpath": "official\\SF-Pro\\Library\\Fonts\\SF-Pro-Display-Light.otf",
+                  "bytes": 6363136,
+                  "sha256": "2f5d1227a776875b73ca178686bf6ce13a0e7a2a8dcd825d44e723dc1b018d66"
+                },
+                {
+                  "payload_path": "./Library/Fonts/SF-Pro-Display-LightItalic.otf",
+                  "output_relpath": "official\\SF-Pro\\Library\\Fonts\\SF-Pro-Display-LightItalic.otf",
+                  "bytes": 6268760,
+                  "sha256": "9bae924122c04b3d749b72927cec5d3ff38fab3dc5edf2426b8481769607822c"
+                },
+                {
+                  "payload_path": "./Library/Fonts/SF-Pro-Display-Medium.otf",
+                  "output_relpath": "official\\SF-Pro\\Library\\Fonts\\SF-Pro-Display-Medium.otf",
+                  "bytes": 6394972,
+                  "sha256": "6b2d0703bcdbcb74fc1efb67fa2e2fc52a627e426d66d5eef165da87e488cb49"
+                },
+                {
+                  "payload_path": "./Library/Fonts/SF-Pro-Display-MediumItalic.otf",
+                  "output_relpath": "official\\SF-Pro\\Library\\Fonts\\SF-Pro-Display-MediumItalic.otf",
+                  "bytes": 6263988,
+                  "sha256": "928f70c000820580338d99a866e4fcbe8830c674ba9678e4a908e3a54d19e1a0"
+                },
+                {
+                  "payload_path": "./Library/Fonts/SF-Pro-Display-Regular.otf",
+                  "output_relpath": "official\\SF-Pro\\Library\\Fonts\\SF-Pro-Display-Regular.otf",
+                  "bytes": 6222192,
+                  "sha256": "551b2c571e5cace27a10dc41586102e7bd1afe2486ff060feb4d3a73f0cadfe1"
+                },
+                {
+                  "payload_path": "./Library/Fonts/SF-Pro-Display-RegularItalic.otf",
+                  "output_relpath": "official\\SF-Pro\\Library\\Fonts\\SF-Pro-Display-RegularItalic.otf",
+                  "bytes": 6120788,
+                  "sha256": "c741c3034c00ae8a8866e7db85a455c9b63d6e123fdf11233de109c575bd374b"
+                },
+                {
+                  "payload_path": "./Library/Fonts/SF-Pro-Display-Semibold.otf",
+                  "output_relpath": "official\\SF-Pro\\Library\\Fonts\\SF-Pro-Display-Semibold.otf",
+                  "bytes": 6454436,
+                  "sha256": "10697443e9c279807c81d58d38405b3a354761d5db0f9fc943b30db54e809860"
+                },
+                {
+                  "payload_path": "./Library/Fonts/SF-Pro-Display-SemiboldItalic.otf",
+                  "output_relpath": "official\\SF-Pro\\Library\\Fonts\\SF-Pro-Display-SemiboldItalic.otf",
+                  "bytes": 6339304,
+                  "sha256": "eb1cbcc4e579298784b5097f5dbf5410b45469e423b67e300e6b233cfb991af7"
+                },
+                {
+                  "payload_path": "./Library/Fonts/SF-Pro-Display-Thin.otf",
+                  "output_relpath": "official\\SF-Pro\\Library\\Fonts\\SF-Pro-Display-Thin.otf",
+                  "bytes": 6284652,
+                  "sha256": "f5cf764b347c099c2de8d73548912e0d1230edad7f231301f4b0e6d1b0c6334f"
+                },
+                {
+                  "payload_path": "./Library/Fonts/SF-Pro-Display-ThinItalic.otf",
+                  "output_relpath": "official\\SF-Pro\\Library\\Fonts\\SF-Pro-Display-ThinItalic.otf",
+                  "bytes": 6185572,
+                  "sha256": "1b5e5a606b2c98c908ca92048bfaaf65c58221b3db592fb9bbb64e85676cf249"
+                },
+                {
+                  "payload_path": "./Library/Fonts/SF-Pro-Display-Ultralight.otf",
+                  "output_relpath": "official\\SF-Pro\\Library\\Fonts\\SF-Pro-Display-Ultralight.otf",
+                  "bytes": 6268868,
+                  "sha256": "9a22a9e6b36af8ed38724da289fa6cce8a94e3aeb97a8d9db1a7f1c35ea4d2c6"
+                },
+                {
+                  "payload_path": "./Library/Fonts/SF-Pro-Display-UltralightItalic.otf",
+                  "output_relpath": "official\\SF-Pro\\Library\\Fonts\\SF-Pro-Display-UltralightItalic.otf",
+                  "bytes": 6173060,
+                  "sha256": "c11bca402994ca04082c99f2649fcb7c3b3ab29ea183d63bac201097557ce5f9"
+                },
+                {
+                  "payload_path": "./Library/Fonts/SF-Pro-Italic.ttf",
+                  "output_relpath": "official\\SF-Pro\\Library\\Fonts\\SF-Pro-Italic.ttf",
+                  "bytes": 20347096,
+                  "sha256": "628bec1ba1830e1ba14a502bb9da844347efe023d1edafd77da118a6b30f4133"
+                },
+                {
+                  "payload_path": "./Library/Fonts/SF-Pro-Rounded-Black.otf",
+                  "output_relpath": "official\\SF-Pro\\Library\\Fonts\\SF-Pro-Rounded-Black.otf",
+                  "bytes": 6066160,
+                  "sha256": "90d25e7a1705fc857e5a74bfeeea3d2ddead2ed051cc4948016b40b229c0984d"
+                },
+                {
+                  "payload_path": "./Library/Fonts/SF-Pro-Rounded-Bold.otf",
+                  "output_relpath": "official\\SF-Pro\\Library\\Fonts\\SF-Pro-Rounded-Bold.otf",
+                  "bytes": 6543244,
+                  "sha256": "faf49c5088ce405f1573bea3e5315cd51acca05daccd48c7286e555e63daffd4"
+                },
+                {
+                  "payload_path": "./Library/Fonts/SF-Pro-Rounded-Heavy.otf",
+                  "output_relpath": "official\\SF-Pro\\Library\\Fonts\\SF-Pro-Rounded-Heavy.otf",
+                  "bytes": 6541580,
+                  "sha256": "2418dc8e4b7035b4b0708d7d78ea8c544a0ce87347e97a4d3848f8b284f2b35e"
+                },
+                {
+                  "payload_path": "./Library/Fonts/SF-Pro-Rounded-Light.otf",
+                  "output_relpath": "official\\SF-Pro\\Library\\Fonts\\SF-Pro-Rounded-Light.otf",
+                  "bytes": 6493756,
+                  "sha256": "fde6350e4ad04525a0dbc1dc867e4caf21f52843629bdfc5db4d3ae96f02b331"
+                },
+                {
+                  "payload_path": "./Library/Fonts/SF-Pro-Rounded-Medium.otf",
+                  "output_relpath": "official\\SF-Pro\\Library\\Fonts\\SF-Pro-Rounded-Medium.otf",
+                  "bytes": 6505676,
+                  "sha256": "1a391305a3cf496f07ed8c2456c479d30b4f6e79c6175a2531952336e455e80d"
+                },
+                {
+                  "payload_path": "./Library/Fonts/SF-Pro-Rounded-Regular.otf",
+                  "output_relpath": "official\\SF-Pro\\Library\\Fonts\\SF-Pro-Rounded-Regular.otf",
+                  "bytes": 6305460,
+                  "sha256": "df911c4a83841ff4aa6226ffb60896e72e3a23dba46c0e986093653642b74313"
+                },
+                {
+                  "payload_path": "./Library/Fonts/SF-Pro-Rounded-Semibold.otf",
+                  "output_relpath": "official\\SF-Pro\\Library\\Fonts\\SF-Pro-Rounded-Semibold.otf",
+                  "bytes": 6567144,
+                  "sha256": "f83374939125c1a0c1f751b47b6b23bc584a3f87792b196be745551aa760c527"
+                },
+                {
+                  "payload_path": "./Library/Fonts/SF-Pro-Rounded-Thin.otf",
+                  "output_relpath": "official\\SF-Pro\\Library\\Fonts\\SF-Pro-Rounded-Thin.otf",
+                  "bytes": 6409404,
+                  "sha256": "bb7d55b73141ed3c8d8c145cc24feaace702b64ea6ac482b1a6bc1ce7e581148"
+                },
+                {
+                  "payload_path": "./Library/Fonts/SF-Pro-Rounded-Ultralight.otf",
+                  "output_relpath": "official\\SF-Pro\\Library\\Fonts\\SF-Pro-Rounded-Ultralight.otf",
+                  "bytes": 6394392,
+                  "sha256": "1bdbb1e4b6cd7ba271c2266f401427d69e3e6c42ccac95ab672b51e655217161"
+                },
+                {
+                  "payload_path": "./Library/Fonts/SF-Pro-Text-Black.otf",
+                  "output_relpath": "official\\SF-Pro\\Library\\Fonts\\SF-Pro-Text-Black.otf",
+                  "bytes": 5945052,
+                  "sha256": "511cb20acd825eea4d5edc0c4e7475655f8eca930f8e5ba87155bd5953838d83"
+                },
+                {
+                  "payload_path": "./Library/Fonts/SF-Pro-Text-BlackItalic.otf",
+                  "output_relpath": "official\\SF-Pro\\Library\\Fonts\\SF-Pro-Text-BlackItalic.otf",
+                  "bytes": 5878336,
+                  "sha256": "123231917d88aaf630716456da389e9858854e66b88b82298acf06c01098e6b8"
+                },
+                {
+                  "payload_path": "./Library/Fonts/SF-Pro-Text-Bold.otf",
+                  "output_relpath": "official\\SF-Pro\\Library\\Fonts\\SF-Pro-Text-Bold.otf",
+                  "bytes": 6404828,
+                  "sha256": "8ce4f090306c650d405cd784f2aeb6e3a3eedd83c4ee003d5b23f1d90af0ce04"
+                },
+                {
+                  "payload_path": "./Library/Fonts/SF-Pro-Text-BoldItalic.otf",
+                  "output_relpath": "official\\SF-Pro\\Library\\Fonts\\SF-Pro-Text-BoldItalic.otf",
+                  "bytes": 6336444,
+                  "sha256": "36a3f5170cb48998a4da0faa8dda99b7eabc8a015c091c4d06940961c9870061"
+                },
+                {
+                  "payload_path": "./Library/Fonts/SF-Pro-Text-Heavy.otf",
+                  "output_relpath": "official\\SF-Pro\\Library\\Fonts\\SF-Pro-Text-Heavy.otf",
+                  "bytes": 6389440,
+                  "sha256": "ed8d9b7a69554c4e17e2dfb065da5fc69e9e4f25cef2511ba1dec9061d7259ef"
+                },
+                {
+                  "payload_path": "./Library/Fonts/SF-Pro-Text-HeavyItalic.otf",
+                  "output_relpath": "official\\SF-Pro\\Library\\Fonts\\SF-Pro-Text-HeavyItalic.otf",
+                  "bytes": 6321024,
+                  "sha256": "71a13417225a5921e1bb685e85943830e6af7d9bab54418b5a047fbc8c65d878"
+                },
+                {
+                  "payload_path": "./Library/Fonts/SF-Pro-Text-Light.otf",
+                  "output_relpath": "official\\SF-Pro\\Library\\Fonts\\SF-Pro-Text-Light.otf",
+                  "bytes": 6358608,
+                  "sha256": "f5622f685af5e3aed7c3675f3610bb894d674fa43153915bee6bc388985c53d7"
+                },
+                {
+                  "payload_path": "./Library/Fonts/SF-Pro-Text-LightItalic.otf",
+                  "output_relpath": "official\\SF-Pro\\Library\\Fonts\\SF-Pro-Text-LightItalic.otf",
+                  "bytes": 6285928,
+                  "sha256": "9a5bc8450f24f0fa502fc7d629100debbb87ee611739605790b674cde5702651"
+                },
+                {
+                  "payload_path": "./Library/Fonts/SF-Pro-Text-Medium.otf",
+                  "output_relpath": "official\\SF-Pro\\Library\\Fonts\\SF-Pro-Text-Medium.otf",
+                  "bytes": 6369708,
+                  "sha256": "8a530c2d091467fc1bab00dede75b70824542baa803ca7c3012b95c7b6b51f2f"
+                },
+                {
+                  "payload_path": "./Library/Fonts/SF-Pro-Text-MediumItalic.otf",
+                  "output_relpath": "official\\SF-Pro\\Library\\Fonts\\SF-Pro-Text-MediumItalic.otf",
+                  "bytes": 6282088,
+                  "sha256": "88b8d88b9245da691724c3a10c7eb69163fde91eb55a7fe1675e4ea53c63732a"
+                },
+                {
+                  "payload_path": "./Library/Fonts/SF-Pro-Text-Regular.otf",
+                  "output_relpath": "official\\SF-Pro\\Library\\Fonts\\SF-Pro-Text-Regular.otf",
+                  "bytes": 6216164,
+                  "sha256": "45b0401f6dbf803c5c0383a276a0d3ace242623f20e83c05f6874c4fd8c7f8ca"
+                },
+                {
+                  "payload_path": "./Library/Fonts/SF-Pro-Text-RegularItalic.otf",
+                  "output_relpath": "official\\SF-Pro\\Library\\Fonts\\SF-Pro-Text-RegularItalic.otf",
+                  "bytes": 6143504,
+                  "sha256": "28660ba378ef721e141aea8d4408f27c87ba00aa1d228c043f064b3ea1e12107"
+                },
+                {
+                  "payload_path": "./Library/Fonts/SF-Pro-Text-Semibold.otf",
+                  "output_relpath": "official\\SF-Pro\\Library\\Fonts\\SF-Pro-Text-Semibold.otf",
+                  "bytes": 6430036,
+                  "sha256": "9ff0fd445196d7c2000456ea35b3e4d3dbf63e787f4808571d575343d135fb7b"
+                },
+                {
+                  "payload_path": "./Library/Fonts/SF-Pro-Text-SemiboldItalic.otf",
+                  "output_relpath": "official\\SF-Pro\\Library\\Fonts\\SF-Pro-Text-SemiboldItalic.otf",
+                  "bytes": 6354392,
+                  "sha256": "d02b883f1c960253c28669f0323050cdfb4de8e30f0c5b29775d0c86fbc00b18"
+                },
+                {
+                  "payload_path": "./Library/Fonts/SF-Pro-Text-Thin.otf",
+                  "output_relpath": "official\\SF-Pro\\Library\\Fonts\\SF-Pro-Text-Thin.otf",
+                  "bytes": 6269064,
+                  "sha256": "dd780ee395f3148c2773c659a21c689cde5a9950d517697c29dee71c44f8b4e4"
+                },
+                {
+                  "payload_path": "./Library/Fonts/SF-Pro-Text-ThinItalic.otf",
+                  "output_relpath": "official\\SF-Pro\\Library\\Fonts\\SF-Pro-Text-ThinItalic.otf",
+                  "bytes": 6199928,
+                  "sha256": "94f7c9571b1bd7ee50f74e09cce6129f3932c53c105b18dd98b577041faa580a"
+                },
+                {
+                  "payload_path": "./Library/Fonts/SF-Pro-Text-Ultralight.otf",
+                  "output_relpath": "official\\SF-Pro\\Library\\Fonts\\SF-Pro-Text-Ultralight.otf",
+                  "bytes": 6258480,
+                  "sha256": "5a6a8f9d6c8a73e958ad47170667f15236e5c82b0fa8a5acf7eae878b670c322"
+                },
+                {
+                  "payload_path": "./Library/Fonts/SF-Pro-Text-UltralightItalic.otf",
+                  "output_relpath": "official\\SF-Pro\\Library\\Fonts\\SF-Pro-Text-UltralightItalic.otf",
+                  "bytes": 6181964,
+                  "sha256": "5d54695cf6e4a7b4ec39d843ff6ca709403d4d2016b6daba520b7b2a6176a90d"
+                },
+                {
+                  "payload_path": "./Library/Fonts/SF-Pro.ttf",
+                  "output_relpath": "official\\SF-Pro\\Library\\Fonts\\SF-Pro.ttf",
+                  "bytes": 21575392,
+                  "sha256": "ec3d1996639880bd66000bd6fca66fd0e31eb5120fec54ca1970b21cd5a35031"
+                }
+              ]
+            }
+          ]
+        }
+      ],
+      "extraction_method": "APFS partition scan for contiguous XAR (validated TOC+gzip+cpio)",
+      "font_count": 47
+    },
+    {
+      "file": "SF-Arabic.dmg",
+      "bytes": 1495864,
+      "sha256": "2760c62d502b77012c49517c2ea392ec2d4c647fe060985c927df48d105197b9",
+      "pkgs": [
+        {
+          "pkg_path_in_dmg": "SF Arabic Fonts.pkg",
+          "pkg_bytes": 742267,
+          "pkg_sha256": "acd7fc23079ee98eca8216c78acf2f9f3f8a7ba02832c4a69cac06adb05afec6",
+          "payloads": [
+            {
+              "xar_path": "SFArabicFonts.pkg/Payload",
+              "kind": "gzip",
+              "payload_bytes": 730516,
+              "cpio_bytes": 1737216,
+              "fonts": [
+                {
+                  "payload_path": "./Library/Fonts/SF-Arabic-Rounded.ttf",
+                  "output_relpath": "official\\SF-Arabic\\Library\\Fonts\\SF-Arabic-Rounded.ttf",
+                  "bytes": 879964,
+                  "sha256": "7695166f05bb314b02b2c47b969d568ee82069306495bb67db998862cfa924eb"
+                },
+                {
+                  "payload_path": "./Library/Fonts/SF-Arabic.ttf",
+                  "output_relpath": "official\\SF-Arabic\\Library\\Fonts\\SF-Arabic.ttf",
+                  "bytes": 856320,
+                  "sha256": "6d9944322cd9dfa1c1b9e4ffa1e725387022eac36fa1adc8d39863b01df2691d"
+                }
+              ]
+            }
+          ]
+        }
+      ],
+      "extraction_method": "HFS+ catalog B-tree",
+      "font_count": 2
+    },
+    {
+      "file": "SF-Mono.dmg",
+      "bytes": 1605572,
+      "sha256": "6d4a0b78e3aacd06f913f642cead1c7db4af34ed48856d7171a2e0b55d9a7945",
+      "pkgs": [
+        {
+          "pkg_path_in_dmg": "SF Mono Fonts.pkg",
+          "pkg_bytes": 855442,
+          "pkg_sha256": "b0dff12597c87812c964d5888f55952030a268a2134689c817fef750dd77ef45",
+          "payloads": [
+            {
+              "xar_path": "SFMonoFonts.pkg/Payload",
+              "kind": "gzip",
+              "payload_bytes": 843258,
+              "cpio_bytes": 1239040,
+              "fonts": [
+                {
+                  "payload_path": "./Library/Fonts/SF-Mono-HeavyItalic.otf",
+                  "output_relpath": "official\\SF-Mono\\Library\\Fonts\\SF-Mono-HeavyItalic.otf",
+                  "bytes": 92412,
+                  "sha256": "a514ed643a34711e8e5f745248dc2fb442b41874f88ba062e5338cc034fd832e"
+                },
+                {
+                  "payload_path": "./Library/Fonts/SF-Mono-LightItalic.otf",
+                  "output_relpath": "official\\SF-Mono\\Library\\Fonts\\SF-Mono-LightItalic.otf",
+                  "bytes": 91816,
+                  "sha256": "c3f6477be40037d59ae73c16dcc592768e09788cc9b7a31d53913aec92da82f7"
+                },
+                {
+                  "payload_path": "./Library/Fonts/SF-Mono-BoldItalic.otf",
+                  "output_relpath": "official\\SF-Mono\\Library\\Fonts\\SF-Mono-BoldItalic.otf",
+                  "bytes": 101776,
+                  "sha256": "e177ffe6d3a27f513b54fea41a6e76c6c3d4b31a15d982a84bdc1b41972c093c"
+                },
+                {
+                  "payload_path": "./Library/Fonts/SF-Mono-Heavy.otf",
+                  "output_relpath": "official\\SF-Mono\\Library\\Fonts\\SF-Mono-Heavy.otf",
+                  "bytes": 103304,
+                  "sha256": "12f70e641d64625f6ff06ee6e6189527d6931918aa6b17bce09c241e0a2c78e8"
+                },
+                {
+                  "payload_path": "./Library/Fonts/SF-Mono-Bold.otf",
+                  "output_relpath": "official\\SF-Mono\\Library\\Fonts\\SF-Mono-Bold.otf",
+                  "bytes": 109468,
+                  "sha256": "88ba41467bea5c3f29273b6b2f630a95aa03589536de54ef41ac4db250d6a0a3"
+                },
+                {
+                  "payload_path": "./Library/Fonts/SF-Mono-RegularItalic.otf",
+                  "output_relpath": "official\\SF-Mono\\Library\\Fonts\\SF-Mono-RegularItalic.otf",
+                  "bytes": 102308,
+                  "sha256": "9fe5176e31a1ba9ba685ea3c3fab97f76c51574829bb06f2ab47c561a55dbecc"
+                },
+                {
+                  "payload_path": "./Library/Fonts/SF-Mono-Light.otf",
+                  "output_relpath": "official\\SF-Mono\\Library\\Fonts\\SF-Mono-Light.otf",
+                  "bytes": 102012,
+                  "sha256": "47e2469a7439209ae3611cc798779c21c9c98ca124022c8976f7d4aa82558431"
+                },
+                {
+                  "payload_path": "./Library/Fonts/SF-Mono-SemiboldItalic.otf",
+                  "output_relpath": "official\\SF-Mono\\Library\\Fonts\\SF-Mono-SemiboldItalic.otf",
+                  "bytes": 102204,
+                  "sha256": "5cb2de9ddbdf41faba67d04c76f984db540d05069b41c0f2bb56d5921f82bc81"
+                },
+                {
+                  "payload_path": "./Library/Fonts/SF-Mono-Regular.otf",
+                  "output_relpath": "official\\SF-Mono\\Library\\Fonts\\SF-Mono-Regular.otf",
+                  "bytes": 109692,
+                  "sha256": "d7186273849a922b3eafbbdd8289d1e708a2c7f7893ec90961d382353c872d49"
+                },
+                {
+                  "payload_path": "./Library/Fonts/SF-Mono-Medium.otf",
+                  "output_relpath": "official\\SF-Mono\\Library\\Fonts\\SF-Mono-Medium.otf",
+                  "bytes": 110632,
+                  "sha256": "f1826e890cfa89da5a3d0908a0ae6f10656fafe177b4de34317d5a432ffa8e89"
+                },
+                {
+                  "payload_path": "./Library/Fonts/SF-Mono-Semibold.otf",
+                  "output_relpath": "official\\SF-Mono\\Library\\Fonts\\SF-Mono-Semibold.otf",
+                  "bytes": 110060,
+                  "sha256": "ed5c7934c102d382ecee3406197ad3c74fbd1ba969d838698b0b74a80ea2021b"
+                },
+                {
+                  "payload_path": "./Library/Fonts/SF-Mono-MediumItalic.otf",
+                  "output_relpath": "official\\SF-Mono\\Library\\Fonts\\SF-Mono-MediumItalic.otf",
+                  "bytes": 101284,
+                  "sha256": "3b022a1a297f1ac918e1c6fe08b60352e324e65de53549dac04bf0220772cc2e"
+                }
+              ]
+            }
+          ]
+        }
+      ],
+      "extraction_method": "HFS+ catalog B-tree",
+      "font_count": 12
+    }
+  ]
+}

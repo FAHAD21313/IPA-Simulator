@@ -1,0 +1,18 @@
+trace:
+  1. stub-import _hello_external (/usr/lib/libSystem.B.dylib)
+     return_policy: zero
+     stub: 0x100000420
+     pc: 0x100000404
+     x0: 0x1
+     x1: 0x0
+     x2: 0x0
+     x3: 0x0
+     x4: 0x0
+     x5: 0x0
+     x6: 0x0
+     x7: 0x0
+     sp: 0x100108000
+     lr: 0x100000408
+stop_reason: unsupported-instruction
+calls: 1
+instructions_executed: 2

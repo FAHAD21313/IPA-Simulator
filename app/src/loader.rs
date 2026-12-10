@@ -1,0 +1,3646 @@
+use std::collections::BTreeMap;
+
+use crate::error::{AppError, AppResult};
+use crate::macho::{LinkeditRange, MachO};
+
+#[derive(Debug)]
+pub struct MemoryFault {
+    pub addr: u64,
+}
+
+#[derive(Debug, Clone)]
+pub struct BindInfo {
+    pub symbol: String,
+    pub library: String,
+}
+
+/// Flat guest memory from the lowest segment address to the stack top.
+/// Segments are mapped at their preferred addresses; gaps read as zero.
+#[derive(Debug)]
+pub struct GuestMemory {
+    base: u64,
+    data: Vec<u8>,
+    stack_top: u64,
+    /// Read-only VA ranges (dyld post-load protections: __TEXT,
+    /// __DATA_CONST, __LINKEDIT ). Enforced only after
+    /// `freeze_protection`, once loading is complete.
+    protected: Vec<(u64, u64)>,
+    protection_frozen: bool,
+}
+
+impl GuestMemory {
+    pub fn stack_top(&self) -> u64 {
+        self.stack_top
+    }
+
+    /// Grow the backing store (zero-filled) to cover `end_va`.
+    pub fn ensure_end(&mut self, end_va: u64) {
+        if end_va > self.base
+            && let Ok(need) = usize::try_from(end_va - self.base)
+            && need > self.data.len()
+        {
+            self.data.resize(need, 0);
+        }
+    }
+
+    fn offset(&self, va: u64) -> Result<usize, MemoryFault> {
+        let off = va.checked_sub(self.base).ok_or(MemoryFault { addr: va })? as usize;
+        if off >= self.data.len() {
+            return Err(MemoryFault { addr: va });
+        }
+        Ok(off)
+    }
+
+    pub fn read_u32(&self, va: u64) -> Result<u32, MemoryFault> {
+        let off = self.offset(va)?;
+        let b = self
+            .data
+            .get(off..off + 4)
+            .ok_or(MemoryFault { addr: va })?;
+        Ok(u32::from_le_bytes([b[0], b[1], b[2], b[3]]))
+    }
+
+    pub fn read_u64(&self, va: u64) -> Result<u64, MemoryFault> {
+        let off = self.offset(va)?;
+        let b = self
+            .data
+            .get(off..off + 8)
+            .ok_or(MemoryFault { addr: va })?;
+        Ok(u64::from_le_bytes([
+            b[0], b[1], b[2], b[3], b[4], b[5], b[6], b[7],
+        ]))
+    }
+
+    pub fn read_bytes(&self, va: u64, len: usize) -> Result<Vec<u8>, MemoryFault> {
+        let off = self.offset(va)?;
+        let end = off.checked_add(len).ok_or(MemoryFault { addr: va })?;
+        self.data
+            .get(off..end)
+            .map(<[u8]>::to_vec)
+            .ok_or(MemoryFault { addr: va })
+    }
+
+    pub fn read_cstring(&self, va: u64) -> Option<String> {
+        let off = self.offset(va).ok()?;
+        let rest = self.data.get(off..)?;
+        let slice = &rest[..rest.len().min(4096)];
+        let end = slice.iter().position(|&b| b == 0)?;
+        String::from_utf8(slice[..end].to_vec()).ok()
+    }
+
+    /// Mark a VA range read-only (segment protection at load).
+    pub fn protect_range(&mut self, start: u64, end: u64) {
+        if end > start {
+            self.protected.push((start, end));
+        }
+    }
+
+    /// Enable protection enforcement (called once loading is done,
+    /// mirroring dyld's post-relocation mprotect step).
+    pub fn freeze_protection(&mut self) {
+        self.protection_frozen = true;
+    }
+
+    fn check_writable(&self, va: u64, len: usize) -> Result<(), MemoryFault> {
+        if !self.protection_frozen {
+            return Ok(());
+        }
+        // The guest stack grows down from stack_top and may overlap
+        // the tail of the last segment in our flat layout; writes
+        // inside the stack window are always allowed.
+        let stack_lo = self.stack_top.saturating_sub(16 * 1024 * 1024);
+        if va >= stack_lo && va < self.stack_top {
+            return Ok(());
+        }
+        let end = va.checked_add(len as u64).ok_or(MemoryFault { addr: va })?;
+        for &(start, range_end) in &self.protected {
+            if va < range_end && end > start {
+                return Err(MemoryFault {
+                    addr: va.max(start),
+                });
+            }
+        }
+        Ok(())
+    }
+
+    pub fn write_bytes(&mut self, va: u64, bytes: &[u8]) -> Result<(), MemoryFault> {
+        self.check_writable(va, bytes.len())?;
+        let off = self.offset(va)?;
+        let end = off
+            .checked_add(bytes.len())
+            .ok_or(MemoryFault { addr: va })?;
+        let dst = self
+            .data
+            .get_mut(off..end)
+            .ok_or(MemoryFault { addr: va })?;
+        dst.copy_from_slice(bytes);
+        Ok(())
+    }
+
+    pub fn write_u64(&mut self, va: u64, v: u64) -> Result<(), MemoryFault> {
+        self.check_writable(va, 8)?;
+        let off = self.offset(va)?;
+        let b = self
+            .data
+            .get_mut(off..off + 8)
+            .ok_or(MemoryFault { addr: va })?;
+        b.copy_from_slice(&v.to_le_bytes());
+        Ok(())
+    }
+}
+
+pub const HEAP_CAPACITY: u64 = 16 * 1024 * 1024;
+
+/// Reserved VA span for the bind-trampoline island (above the heap,
+/// below any embedded framework images).
+pub const ISLAND_CAPACITY: u64 = 1024 * 1024;
+
+/// Bind symbols that denote data (classes, metaclasses, protocols, ivar
+/// offsets, the empty cache) rather than callable functions.
+pub fn is_data_symbol(symbol: &str) -> bool {
+    if symbol.ends_with("__swiftEmptyArrayStorage") {
+        return true;
+    }
+    if symbol.starts_with("_OBJC_CLASS_$_")
+        || symbol.starts_with("_OBJC_METACLASS_$_")
+        || symbol.starts_with("_OBJC_PROTOCOL_$_")
+        || symbol.starts_with("_OBJC_IVAR_$_")
+        || symbol.contains("empty_cache")
+    {
+        return true;
+    }
+    if symbol.starts_with("_$s") || symbol.starts_with("_$S") {
+        // Swift mangling: function entities carry function suffixes
+        // (FZ/FTq/Tq/Ma/vgZ/vsZ/WZ/F); everything else (protocol
+        // descriptors, witness tables, metadata variables, globals)
+        // denotes data.
+        let is_func = symbol.ends_with("FZ")
+            || symbol.ends_with("FTq")
+            || symbol.ends_with("Tq")
+            || symbol.ends_with("Ma")
+            || symbol.ends_with("vgZ")
+            || symbol.ends_with("vsZ")
+            || symbol.ends_with("WZ")
+            || symbol.ends_with('F');
+        return !is_func;
+    }
+    // Itanium C++ data entities (Mach-O symbols carry the leading
+    // underscore, hence __Z): vtables, typeinfo, typeinfo names,
+    // construction vtables, guard variables for function-local
+    // statics, reference temporaries, and the statics themselves.
+    // (Lambdas under __ZZ...EUl... are functions and stay callable.)
+    if symbol.starts_with("__ZTV")
+        || symbol.starts_with("__ZTI")
+        || symbol.starts_with("__ZTS")
+        || symbol.starts_with("__ZTT")
+        || symbol.starts_with("__ZGV")
+        || symbol.starts_with("__ZGR")
+    {
+        return true;
+    }
+    if symbol.starts_with("__ZZ") && !symbol.contains("EUl") {
+        return true;
+    }
+    // Static data members: __ZN<nested>E<member>E with no argument
+    // list after the final E (member functions always carry args).
+    if symbol.starts_with("__ZN") && symbol.ends_with('E') && !symbol.ends_with("EE") {
+        return true;
+    }
+    false
+}
+
+/// Lexicographic byte comparison with libc `strcmp` return sign.
+pub fn cpp_bytes_cmp(a: &[u8], b: &[u8]) -> i64 {
+    let n = a.len().min(b.len());
+    for i in 0..n {
+        if a[i] != b[i] {
+            return i64::from(a[i]) - i64::from(b[i]);
+        }
+    }
+    if a.len() == b.len() {
+        0
+    } else if a.len() > b.len() {
+        i64::from(a[n])
+    } else {
+        -i64::from(b[n])
+    }
+}
+
+/// Whether `symbol` belongs to the modelled libc++ `std::string`
+/// family (char/wide basic_string operations and `to_string`).
+pub fn cpp_string_symbol_known(symbol: &str) -> bool {
+    if let Some(kind) = symbol.strip_prefix("__ZNSt3__19to_stringE") {
+        return matches!(kind, "i" | "x" | "l" | "j" | "m" | "y");
+    }
+    let suffix = if let Some(s) =
+        symbol.strip_prefix("__ZNSt3__112basic_stringIcNS_11char_traitsIcEENS_9allocatorIcEEE")
+    {
+        s
+    } else if let Some(s) =
+        symbol.strip_prefix("__ZNSt3__112basic_stringIwNS_11char_traitsIwEENS_9allocatorIwEEE")
+    {
+        s
+    } else {
+        return false;
+    };
+    if suffix.starts_with("C1E") || suffix.starts_with("C2E") {
+        return true;
+    }
+    matches!(
+        suffix,
+        "D1Ev"
+            | "D2Ev"
+            | "aSERKS5_"
+            | "6assignERKS5_"
+            | "6assignEPKc"
+            | "6assignEPKcm"
+            | "6appendEPKc"
+            | "6appendEPKcm"
+            | "6appendERKS5_"
+            | "6appendEmc"
+            | "9push_backEc"
+            | "5c_strEv"
+            | "4dataEv"
+            | "4sizeEv"
+            | "6lengthEv"
+            | "5emptyEv"
+            | "7compareEPKc"
+            | "7compareEPKcm"
+            | "7compareERKS5_"
+            | "6resizeEmc"
+            | "6resizeEm"
+            | "6resizeEmw"
+    )
+}
+
+/// Validate `bytes` as UTF-8, replacing each invalid sequence with
+/// U+FFFD. Returns the repaired bytes and whether any repair happened.
+pub fn repair_utf8(bytes: &[u8]) -> (Vec<u8>, bool) {
+    if std::str::from_utf8(bytes).is_ok() {
+        return (bytes.to_vec(), false);
+    }
+    let mut out: Vec<u8> = Vec::with_capacity(bytes.len());
+    let mut repairs = false;
+    let mut i = 0;
+    while i < bytes.len() {
+        let b = bytes[i];
+        let width = if b < 0x80 {
+            1
+        } else if (0xC2..=0xDF).contains(&b) {
+            2
+        } else if (0xE0..=0xEF).contains(&b) {
+            3
+        } else if (0xF0..=0xF4).contains(&b) {
+            4
+        } else {
+            0
+        };
+        if width == 1 {
+            out.push(b);
+            i += 1;
+            continue;
+        }
+        let valid = width > 0
+            && i + width <= bytes.len()
+            && bytes[i + 1..i + width]
+                .iter()
+                .all(|c| (0x80..=0xBF).contains(c))
+            && std::str::from_utf8(&bytes[i..i + width]).is_ok();
+        if valid {
+            out.extend_from_slice(&bytes[i..i + width]);
+            i += width;
+        } else {
+            out.extend_from_slice("\u{FFFD}".as_bytes());
+            repairs = true;
+            i += 1;
+        }
+    }
+    (out, repairs)
+}
+
+/// Flatten a captured node tree into drawable rects (see
+/// `LoadedImage::flatten_visible`).
+pub fn flatten_nodes(
+    nodes: &BTreeMap<u64, CaNode>,
+    colors: &BTreeMap<u64, [f64; 4]>,
+    view_for_layer: &BTreeMap<u64, u64>,
+    images: &BTreeMap<u64, CgImage>,
+) -> Vec<FlatRect> {
+    #[allow(clippy::too_many_arguments)]
+    fn expand_ops(
+        ops: &[DrawOp],
+        images: &BTreeMap<u64, CgImage>,
+        off_x: f64,
+        off_y: f64,
+        scale_x: f64,
+        scale_y: f64,
+        alpha: f64,
+        depth: u32,
+        out: &mut Vec<FlatOp>,
+    ) {
+        if depth > 8 {
+            return;
+        }
+        for op in ops {
+            match op {
+                DrawOp::Fill { rect, rgba } => out.push(FlatOp::Fill {
+                    rect: [
+                        off_x + rect[0] * scale_x,
+                        off_y + rect[1] * scale_y,
+                        rect[2] * scale_x,
+                        rect[3] * scale_y,
+                    ],
+                    rgba: [rgba[0], rgba[1], rgba[2], rgba[3] * alpha],
+                }),
+                DrawOp::Clear { rect } => out.push(FlatOp::Fill {
+                    rect: [
+                        off_x + rect[0] * scale_x,
+                        off_y + rect[1] * scale_y,
+                        rect[2] * scale_x,
+                        rect[3] * scale_y,
+                    ],
+                    rgba: [0.0, 0.0, 0.0, 0.0],
+                }),
+                DrawOp::Text {
+                    text,
+                    size,
+                    rgba,
+                    x,
+                    y,
+                    font,
+                } => out.push(FlatOp::Text {
+                    text: text.clone(),
+                    size: size * scale_y,
+                    rgba: [rgba[0], rgba[1], rgba[2], rgba[3] * alpha],
+                    x: off_x + x * scale_x,
+                    y: off_y + y * scale_y,
+                    font: *font,
+                }),
+                DrawOp::Image { rect, image } => {
+                    if let Some(img) = images.get(image) {
+                        let sx = if img.width > 0 {
+                            rect[2] / img.width as f64
+                        } else {
+                            1.0
+                        };
+                        let sy = if img.height > 0 {
+                            rect[3] / img.height as f64
+                        } else {
+                            1.0
+                        };
+                        expand_ops(
+                            &img.ops,
+                            images,
+                            off_x + rect[0] * scale_x,
+                            off_y + rect[1] * scale_y,
+                            scale_x * sx,
+                            scale_y * sy,
+                            alpha,
+                            depth + 1,
+                            out,
+                        );
+                    }
+                }
+            }
+        }
+    }
+    #[allow(clippy::too_many_arguments)]
+    fn walk(
+        nodes: &BTreeMap<u64, CaNode>,
+        colors: &BTreeMap<u64, [f64; 4]>,
+        view_for_layer: &BTreeMap<u64, u64>,
+        images: &BTreeMap<u64, CgImage>,
+        key: u64,
+        off_x: f64,
+        off_y: f64,
+        alpha: f64,
+        depth: u32,
+        out: &mut Vec<FlatRect>,
+    ) {
+        if depth > 64 {
+            return;
+        }
+        let Some(node) = nodes.get(&key) else {
+            return;
+        };
+        if node.hidden {
+            return;
+        }
+        let alpha = alpha * node.opacity;
+        let x = off_x + node.frame[0];
+        let y = off_y + node.frame[1];
+        let is_view_layer = node.is_layer && view_for_layer.contains_key(&key);
+        if !is_view_layer {
+            let rgba = node
+                .background_color
+                .and_then(|c| colors.get(&c).copied())
+                .map(|c| [c[0], c[1], c[2], c[3] * alpha]);
+            let mut ops: Vec<FlatOp> = Vec::new();
+            if let Some(img_id) = node.contents
+                && let Some(img) = images.get(&img_id)
+            {
+                let sx = if img.width > 0 {
+                    node.frame[2] / img.width as f64
+                } else {
+                    1.0
+                };
+                let sy = if img.height > 0 {
+                    node.frame[3] / img.height as f64
+                } else {
+                    1.0
+                };
+                expand_ops(&img.ops, images, x, y, sx, sy, alpha, 0, &mut ops);
+            }
+            let rgba = rgba.unwrap_or([0.85, 0.85, 0.85, alpha]);
+            if node.background_color.is_some() || node.contents.is_some() {
+                out.push(FlatRect {
+                    x,
+                    y,
+                    w: node.frame[2],
+                    h: node.frame[3],
+                    rgba,
+                    ops,
+                });
+            }
+        }
+        for child in &node.children {
+            walk(
+                nodes,
+                colors,
+                view_for_layer,
+                images,
+                *child,
+                x,
+                y,
+                alpha,
+                depth + 1,
+                out,
+            );
+        }
+    }
+    let mut out = Vec::new();
+    let mut roots: Vec<u64> = nodes
+        .iter()
+        .filter(|(_, n)| n.parent.is_none())
+        .map(|(k, _)| *k)
+        .collect();
+    roots.sort_unstable();
+    for root in roots {
+        walk(
+            nodes,
+            colors,
+            view_for_layer,
+            images,
+            root,
+            0.0,
+            0.0,
+            1.0,
+            0,
+            &mut out,
+        );
+    }
+    out
+}
+
+/// Parse the nominal type name out of a Swift descriptor symbol such
+/// as `_$ss23_ContiguousArrayStorageCMn` or `_$ss6UInt32VMn`:
+/// strip the `_$s`/`_$S` prefix, skip the module (known-module
+/// abbreviation `s`/`SC`/`So` or a length-prefixed identifier), then
+/// read the length-prefixed type identifier.
+pub fn parse_nominal_name(symbol: &str) -> Option<String> {
+    fn identifier(s: &str) -> Option<(String, &str)> {
+        let digits: usize = s.bytes().take_while(|b| b.is_ascii_digit()).count();
+        if digits == 0 {
+            return None;
+        }
+        let len: usize = s[..digits].parse().ok()?;
+        let rest = &s[digits..];
+        if rest.len() < len {
+            return None;
+        }
+        Some((rest[..len].to_string(), &rest[len..]))
+    }
+    let rest = symbol
+        .strip_prefix("_$s")
+        .or_else(|| symbol.strip_prefix("_$S"))?;
+    let after_module = if let Some(r) = rest.strip_prefix("SC").or_else(|| rest.strip_prefix("So"))
+    {
+        r
+    } else if let Some(r) = rest.strip_prefix('s') {
+        r
+    } else {
+        identifier(rest)?.1
+    };
+    let (name, _) = identifier(after_module)?;
+    Some(name)
+}
+
+#[derive(Debug)]
+pub struct LoadedImage {
+    pub memory: GuestMemory,
+    binds: BTreeMap<u64, BindInfo>,
+    stub_ranges: Vec<(u64, u64, u64)>,
+    pub initializers: Vec<u64>,
+    heap_next: u64,
+    external_classes: BTreeMap<String, u64>,
+    executable_name: String,
+    argv_array: Option<u64>,
+    heap_end: u64,
+    trampolines: BTreeMap<u64, u64>,
+    trampoline_symbols: BTreeMap<u64, BindInfo>,
+    island_range: (u64, u64),
+    data_bindings: BTreeMap<u64, u64>,
+    witness_tables: BTreeMap<(u64, u64), u64>,
+    type_metadata_cache: BTreeMap<Vec<u8>, u64>,
+    instantiate_trampoline: u64,
+    user_defaults_singleton: Option<u64>,
+    tlv_storage: BTreeMap<u64, u64>,
+    malloc_sizes: BTreeMap<u64, u64>,
+    random_state: u64,
+    main_runloop: Option<u64>,
+    runloop_stopped: bool,
+    runloop_wakeups: u64,
+    runloop_sources: i64,
+    cgcolors: BTreeMap<u64, [f64; 4]>,
+    ca_nodes: BTreeMap<u64, CaNode>,
+    layer_for_view: BTreeMap<u64, u64>,
+    view_for_layer: BTreeMap<u64, u64>,
+    ca_transaction_depth: u32,
+    ca_dirty: bool,
+    cfdata_store: BTreeMap<u64, Vec<u8>>,
+    cfstring_store: BTreeMap<u64, String>,
+    cgproviders: BTreeMap<u64, Vec<u8>>,
+    cgimages: BTreeMap<u64, CgImage>,
+    cgcontexts: BTreeMap<u64, CgContext>,
+    ct_fonts: BTreeMap<u64, (crate::font::FontKind, f64)>,
+    ct_attrstrings: BTreeMap<u64, (String, crate::font::FontKind, f64)>,
+    ct_lines: BTreeMap<u64, u64>,
+    start_instant: std::time::Instant,
+    cf_timers: BTreeMap<u64, CfTimer>,
+    displaylinks: BTreeMap<u64, CfDisplayLink>,
+    cf_dictionaries: BTreeMap<u64, BTreeMap<u64, u64>>,
+    uifonts: BTreeMap<u64, (crate::font::FontKind, f64)>,
+    main_queue: Option<u64>,
+    global_queue: Option<u64>,
+    main_queue_blocks: std::collections::VecDeque<u64>,
+    after_blocks: Vec<(f64, u64)>,
+    main_actor_singleton: Option<u64>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DispatchQueueKind {
+    Main,
+    Global,
+    Serial,
+    Concurrent,
+}
+
+/// A captured `CFRunLoopTimer`.
+#[derive(Debug, Clone)]
+pub struct CfTimer {
+    pub fire_at: f64,
+    pub interval: f64,
+    pub callback: u64,
+    pub info: u64,
+    pub active: bool,
+}
+
+/// A captured `CADisplayLink`.
+#[derive(Debug, Clone)]
+pub struct CfDisplayLink {
+    pub target: u64,
+    pub sel: String,
+    pub active: bool,
+    pub last_tick: f64,
+}
+
+/// Next fire time for a repeating timer after `now`, or None for a
+/// one-shot timer that just fired.
+pub fn timer_next_fire(fire_at: f64, interval: f64, now: f64) -> Option<f64> {
+    if interval <= 0.0 {
+        return None;
+    }
+    let steps = ((now - fire_at) / interval).floor() + 1.0;
+    Some(fire_at + steps * interval)
+}
+
+/// Whether a 60 Hz display link is due.
+pub fn displaylink_due(last_tick: f64, now: f64) -> bool {
+    now - last_tick >= 1.0 / 60.0
+}
+
+/// One recorded drawing operation inside a bitmap context / image.
+#[derive(Debug, Clone, PartialEq)]
+pub enum DrawOp {
+    Fill {
+        rect: [f64; 4],
+        rgba: [f64; 4],
+    },
+    Clear {
+        rect: [f64; 4],
+    },
+    Text {
+        text: String,
+        size: f64,
+        rgba: [f64; 4],
+        x: f64,
+        y: f64,
+        font: crate::font::FontKind,
+    },
+    Image {
+        rect: [f64; 4],
+        image: u64,
+    },
+}
+
+/// Captured CGImage: dimensions plus either pixel bytes (provider
+/// images) or recorded draw operations (context images).
+#[derive(Debug, Clone)]
+pub struct CgImage {
+    pub width: u64,
+    pub height: u64,
+    pub bits_per_component: u64,
+    pub bits_per_pixel: u64,
+    pub bytes_per_row: u64,
+    pub ops: Vec<DrawOp>,
+}
+
+/// Captured bitmap graphics context with its current transform,
+/// fill color, and recorded operations.
+#[derive(Debug, Clone)]
+pub struct CgContext {
+    pub width: u64,
+    pub height: u64,
+    pub fill: [f64; 4],
+    pub transform: [f64; 6],
+    pub ops: Vec<DrawOp>,
+    pub gstate_stack: Vec<([f64; 4], [f64; 6])>,
+}
+
+/// Captured state for one view/layer object in the render tree.
+#[derive(Debug, Clone)]
+pub struct CaNode {
+    pub frame: [f64; 4],
+    pub background_color: Option<u64>,
+    pub opacity: f64,
+    pub hidden: bool,
+    pub corner_radius: f64,
+    pub border_width: f64,
+    pub border_color: Option<u64>,
+    pub contents: Option<u64>,
+    pub parent: Option<u64>,
+    pub children: Vec<u64>,
+    pub is_layer: bool,
+}
+
+impl Default for CaNode {
+    fn default() -> Self {
+        CaNode {
+            frame: [0.0, 0.0, 0.0, 0.0],
+            background_color: None,
+            opacity: 1.0,
+            hidden: false,
+            corner_radius: 0.0,
+            border_width: 0.0,
+            border_color: None,
+            contents: None,
+            parent: None,
+            children: Vec::new(),
+            is_layer: false,
+        }
+    }
+}
+
+/// One flattened, drawable rectangle (points, CoreAnimation
+/// top-left origin) with effective (premultiplied) alpha.
+#[derive(Debug, Clone, PartialEq)]
+pub struct FlatRect {
+    pub x: f64,
+    pub y: f64,
+    pub w: f64,
+    pub h: f64,
+    pub rgba: [f64; 4],
+    pub ops: Vec<FlatOp>,
+}
+
+/// A fully-resolved draw operation in window coordinates.
+#[derive(Debug, Clone, PartialEq)]
+pub enum FlatOp {
+    Fill {
+        rect: [f64; 4],
+        rgba: [f64; 4],
+    },
+    Text {
+        text: String,
+        size: f64,
+        rgba: [f64; 4],
+        x: f64,
+        y: f64,
+        font: crate::font::FontKind,
+    },
+}
+
+/// Affine transform [a, b, c, d, tx, ty]:
+/// x' = a*x + c*y + tx, y' = b*x + d*y + ty.
+pub fn affine_concat(t: &[f64; 6], m: &[f64; 6]) -> [f64; 6] {
+    [
+        t[0] * m[0] + t[1] * m[2],
+        t[0] * m[1] + t[1] * m[3],
+        t[2] * m[0] + t[3] * m[2],
+        t[2] * m[1] + t[3] * m[3],
+        t[4] * m[0] + t[5] * m[2] + m[4],
+        t[4] * m[1] + t[5] * m[3] + m[5],
+    ]
+}
+
+/// Transform an axis-aligned rect by an affine and return its bounds.
+pub fn transform_rect(rect: [f64; 4], t: &[f64; 6]) -> [f64; 4] {
+    let corners = [
+        (rect[0], rect[1]),
+        (rect[0] + rect[2], rect[1]),
+        (rect[0], rect[1] + rect[3]),
+        (rect[0] + rect[2], rect[1] + rect[3]),
+    ];
+    let mut min_x = f64::INFINITY;
+    let mut min_y = f64::INFINITY;
+    let mut max_x = f64::NEG_INFINITY;
+    let mut max_y = f64::NEG_INFINITY;
+    for (x, y) in corners {
+        let tx = t[0] * x + t[2] * y + t[4];
+        let ty = t[1] * x + t[3] * y + t[5];
+        min_x = min_x.min(tx);
+        min_y = min_y.min(ty);
+        max_x = max_x.max(tx);
+        max_y = max_y.max(ty);
+    }
+    [min_x, min_y, max_x - min_x, max_y - min_y]
+}
+
+fn malformed(exe: &str) -> AppError {
+    AppError::unsupported_binary(format!("{exe}: malformed Mach-O binary"))
+}
+
+fn align_up(v: u64, align: u64) -> u64 {
+    v.div_ceil(align) * align
+}
+
+fn u16le(data: &[u8], off: usize, exe: &str) -> AppResult<u16> {
+    let b = data.get(off..off + 2).ok_or_else(|| malformed(exe))?;
+    Ok(u16::from_le_bytes([b[0], b[1]]))
+}
+
+fn u32le(data: &[u8], off: usize, exe: &str) -> AppResult<u32> {
+    let b = data.get(off..off + 4).ok_or_else(|| malformed(exe))?;
+    Ok(u32::from_le_bytes([b[0], b[1], b[2], b[3]]))
+}
+
+fn u64le(data: &[u8], off: usize, exe: &str) -> AppResult<u64> {
+    let b = data.get(off..off + 8).ok_or_else(|| malformed(exe))?;
+    Ok(u64::from_le_bytes([
+        b[0], b[1], b[2], b[3], b[4], b[5], b[6], b[7],
+    ]))
+}
+
+fn pool_string(data: &[u8], start: usize, limit: usize) -> String {
+    let Some(bytes) = data.get(start..limit) else {
+        return String::new();
+    };
+    let end = bytes.iter().position(|&b| b == 0).unwrap_or(bytes.len());
+    String::from_utf8_lossy(&bytes[..end]).into_owned()
+}
+
+fn library_name(macho: &MachO, lib_ordinal: i64) -> String {
+    if lib_ordinal > 0
+        && let Some(name) = macho.linked_libraries.get((lib_ordinal - 1) as usize)
+    {
+        return name.clone();
+    }
+    "<unknown>".to_string()
+}
+
+/// Load the main executable's segments into guest memory and build the
+/// GOT-slot -> (symbol, library) map from chained fixups and/or legacy
+/// dyld_info bind opcodes.
+/// Load the main executable plus any embedded framework images.
+/// Frameworks are relocated (slide) in name order into arenas
+/// above the trampoline island; all images' binds merge into one
+/// map (slots are VA-distinct) feeding trampoline assignment.
+pub fn load_images(
+    macho: &MachO,
+    exe: &str,
+    frameworks: &[(String, MachO)],
+) -> AppResult<LoadedImage> {
+    let included: Vec<_> = macho
+        .segments
+        .iter()
+        .filter(|s| s.name != "__PAGEZERO" && s.vmsize > 0)
+        .collect();
+    if included.is_empty() {
+        return Err(malformed(exe));
+    }
+    let base = included
+        .iter()
+        .map(|s| s.vmaddr)
+        .min()
+        .ok_or_else(|| malformed(exe))?;
+    let seg_end = included
+        .iter()
+        .map(|s| s.vmaddr + s.vmsize)
+        .max()
+        .ok_or_else(|| malformed(exe))?;
+    let stack_top = align_up(seg_end, 0x1000)
+        .checked_add(0x100000)
+        .ok_or_else(|| malformed(exe))?;
+    // Guest heap (16 MiB) lives directly above the stack top; the stack
+    // itself grows down from stack_top, so the two never collide early.
+    let heap_capacity: u64 = HEAP_CAPACITY;
+    let total = usize::try_from(stack_top - base + heap_capacity).map_err(|_| malformed(exe))?;
+    let mut data = vec![0u8; total];
+
+    for seg in &included {
+        let copy_len = seg.filesize.min(seg.vmsize) as usize;
+        let file_start = seg.fileoff as usize;
+        let Some(bytes) = macho.data.get(file_start..file_start + copy_len) else {
+            return Err(malformed(exe));
+        };
+        let guest_start = (seg.vmaddr - base) as usize;
+        data[guest_start..guest_start + copy_len].copy_from_slice(bytes);
+    }
+
+    let mut image = LoadedImage {
+        memory: GuestMemory {
+            base,
+            data,
+            stack_top,
+            protected: Vec::new(),
+            protection_frozen: false,
+        },
+        binds: BTreeMap::new(),
+        stub_ranges: macho.stub_range().into_iter().collect(),
+        initializers: Vec::new(),
+        heap_next: align_up(stack_top, 16),
+        external_classes: BTreeMap::new(),
+        executable_name: exe.to_string(),
+        argv_array: None,
+        heap_end: stack_top + HEAP_CAPACITY,
+        trampolines: BTreeMap::new(),
+        trampoline_symbols: BTreeMap::new(),
+        island_range: (0, 0),
+        data_bindings: BTreeMap::new(),
+        witness_tables: BTreeMap::new(),
+        type_metadata_cache: BTreeMap::new(),
+        instantiate_trampoline: 0,
+        user_defaults_singleton: None,
+        tlv_storage: BTreeMap::new(),
+        malloc_sizes: BTreeMap::new(),
+        random_state: 0x853C_49E6_748F_EA9B,
+        main_runloop: None,
+        runloop_stopped: false,
+        runloop_wakeups: 0,
+        runloop_sources: 0,
+        cgcolors: BTreeMap::new(),
+        ca_nodes: BTreeMap::new(),
+        layer_for_view: BTreeMap::new(),
+        view_for_layer: BTreeMap::new(),
+        ca_transaction_depth: 0,
+        ca_dirty: false,
+        cfdata_store: BTreeMap::new(),
+        cfstring_store: BTreeMap::new(),
+        cgproviders: BTreeMap::new(),
+        cgimages: BTreeMap::new(),
+        cgcontexts: BTreeMap::new(),
+        ct_fonts: BTreeMap::new(),
+        ct_attrstrings: BTreeMap::new(),
+        ct_lines: BTreeMap::new(),
+        start_instant: std::time::Instant::now(),
+        cf_timers: BTreeMap::new(),
+        displaylinks: BTreeMap::new(),
+        cf_dictionaries: BTreeMap::new(),
+        uifonts: BTreeMap::new(),
+        main_queue: None,
+        global_queue: None,
+        main_queue_blocks: std::collections::VecDeque::new(),
+        after_blocks: Vec::new(),
+        main_actor_singleton: None,
+    };
+
+    for seg in &macho.segments {
+        if seg.vmsize > 0 && (seg.initprot & 2 == 0 || seg.name == "__DATA_CONST") {
+            image
+                .memory
+                .protect_range(seg.vmaddr, seg.vmaddr + seg.vmsize);
+        }
+    }
+    if let Some(range) = macho.chained_fixups {
+        apply_chained_fixups(macho, range, &mut image, exe, 0)?;
+    }
+    if let Some(info) = macho.dyld_info {
+        for range in [info.bind, info.weak_bind, info.lazy_bind] {
+            if range.size > 0 {
+                parse_legacy_binds(macho, range, &mut image.binds, exe, 0)?;
+            }
+        }
+        if info.rebase.size > 0 {
+            parse_legacy_rebases(macho, info.rebase, &mut image, exe, 0)?;
+        }
+    }
+
+    // Embedded framework images, relocated above the island arena.
+    let mut fw_cursor = align_up(stack_top + HEAP_CAPACITY + ISLAND_CAPACITY, 0x100000);
+    // dyld initializes dependencies in load-command order.
+    let mut ordered: Vec<&(String, MachO)> = frameworks.iter().collect();
+    ordered.sort_by_key(|(name, _)| {
+        macho
+            .linked_libraries
+            .iter()
+            .position(|l| l.contains(&format!("/{name}.framework/")))
+            .unwrap_or(usize::MAX)
+    });
+    for (fw_name, fw) in &ordered {
+        let included: Vec<_> = fw
+            .segments
+            .iter()
+            .filter(|s| s.name != "__PAGEZERO" && s.vmsize > 0)
+            .collect();
+        if included.is_empty() {
+            continue;
+        }
+        let fw_pref_end = included
+            .iter()
+            .map(|s| s.vmaddr + s.vmsize)
+            .max()
+            .ok_or_else(|| malformed(fw_name))?;
+        let span = fw_pref_end - fw.image_base;
+        let slide = fw_cursor.wrapping_sub(fw.image_base);
+        image.memory.ensure_end(fw_cursor + span);
+        for seg in &included {
+            let copy_len = seg.filesize.min(seg.vmsize) as usize;
+            let file_start = seg.fileoff as usize;
+            let Some(bytes) = fw.data.get(file_start..file_start + copy_len) else {
+                return Err(malformed(fw_name));
+            };
+            let guest_start = (seg.vmaddr + slide - base) as usize;
+            image.memory.data[guest_start..guest_start + copy_len].copy_from_slice(bytes);
+        }
+        for seg in &included {
+            if seg.vmsize > 0 && (seg.initprot & 2 == 0 || seg.name == "__DATA_CONST") {
+                image
+                    .memory
+                    .protect_range(seg.vmaddr + slide, seg.vmaddr + slide + seg.vmsize);
+            }
+        }
+        if let Some(range) = fw.chained_fixups {
+            apply_chained_fixups(fw, range, &mut image, fw_name, slide)?;
+        }
+        if let Some(info) = fw.dyld_info {
+            for range in [info.bind, info.weak_bind, info.lazy_bind] {
+                if range.size > 0 {
+                    parse_legacy_binds(fw, range, &mut image.binds, fw_name, slide)?;
+                }
+            }
+            if info.rebase.size > 0 {
+                parse_legacy_rebases(fw, info.rebase, &mut image, fw_name, slide)?;
+            }
+        }
+        if let Some((s, e, sz)) = fw.stub_range() {
+            image.stub_ranges.push((s + slide, e + slide, sz));
+        }
+        for va in fw.initializers() {
+            image.initializers.push(va + slide);
+        }
+        fw_cursor = align_up(fw_cursor + span, 0x100000);
+    }
+    // The main executable's own initializers run last, before LC_MAIN.
+    image.initializers.extend(macho.initializers());
+
+    // Assign trampoline addresses for function bind slots in the island
+    // directly above the heap, extending guest memory to cover it.
+    let island_base = stack_top + HEAP_CAPACITY;
+    let mut trampolines: BTreeMap<u64, u64> = BTreeMap::new();
+    let mut trampoline_symbols: BTreeMap<u64, BindInfo> = BTreeMap::new();
+    let mut next = island_base;
+    for (slot, bind) in &image.binds {
+        if !is_data_symbol(&bind.symbol) {
+            trampolines.insert(*slot, next);
+            trampoline_symbols.insert(next, bind.clone());
+            next += 16;
+        }
+    }
+    if next > island_base + ISLAND_CAPACITY {
+        return Err(malformed(exe));
+    }
+    // Synthetic trampoline for _swift_instantiateGenericMetadata, stored
+    // at template+8 of fabricated type-metadata records (see below).
+    let instantiate_trampoline = next;
+    trampolines.insert(u64::MAX, next);
+    trampoline_symbols.insert(
+        next,
+        BindInfo {
+            symbol: "_swift_instantiateGenericMetadata".to_string(),
+            library: "/usr/lib/swift/libswiftCore.dylib".to_string(),
+        },
+    );
+    next += 16;
+    {
+        let need = (next - base) as usize;
+        if need > image.memory.data.len() {
+            image.memory.data.resize(need, 0);
+        }
+    }
+    image.trampolines = trampolines;
+    image.trampoline_symbols = trampoline_symbols;
+    image.island_range = (island_base, next);
+    image.instantiate_trampoline = instantiate_trampoline;
+    image.memory.protect_range(island_base, next);
+    // Loading is complete: enable dyld-style read-only protections
+    // so stray guest writes to TEXT/DATA_CONST fault loudly instead
+    // of silently corrupting code.
+    image.memory.freeze_protection();
+    Ok(image)
+}
+
+fn apply_chained_fixups(
+    macho: &MachO,
+    range: LinkeditRange,
+    image: &mut LoadedImage,
+    exe: &str,
+    slide: u64,
+) -> AppResult<()> {
+    let data = &macho.data;
+    let base = range.off as usize;
+    let limit = base
+        .checked_add(range.size as usize)
+        .filter(|&e| e <= data.len())
+        .ok_or_else(|| malformed(exe))?;
+
+    // dyld_chained_fixups_header (fixup-chains.h)
+    let starts_off = u32le(data, base + 4, exe)? as usize;
+    let imports_off = u32le(data, base + 8, exe)? as usize;
+    let symbols_off = u32le(data, base + 12, exe)? as usize;
+    let imports_count = u32le(data, base + 16, exe)? as usize;
+    let imports_format = u32le(data, base + 20, exe)?;
+    let symbols_format = u32le(data, base + 24, exe)?;
+    if symbols_format != 0 {
+        return Err(AppError::unsupported_binary(format!(
+            "{exe}: unsupported chained fixups symbols format {symbols_format}"
+        )));
+    }
+
+    let mut imports: Vec<BindInfo> = Vec::with_capacity(imports_count);
+    for i in 0..imports_count {
+        let (lib_ordinal, name_offset): (i64, usize) = match imports_format {
+            1 | 2 => {
+                let stride = if imports_format == 2 { 8 } else { 4 };
+                let v = u32le(data, base + imports_off + i * stride, exe)?;
+                let raw = i64::from(v & 0xFF);
+                let ord = if raw > 0xF0 { raw - 256 } else { raw };
+                (ord, (v >> 9) as usize)
+            }
+            3 => {
+                let v = u64le(data, base + imports_off + i * 16, exe)?;
+                let raw = i64::from((v & 0xFFFF) as u32);
+                let ord = if raw > 0xFFF0 { raw - 65536 } else { raw };
+                (ord, (v >> 32) as usize)
+            }
+            other => {
+                return Err(AppError::unsupported_binary(format!(
+                    "{exe}: unsupported chained fixups imports format {other}"
+                )));
+            }
+        };
+        let name = pool_string(data, base + symbols_off + name_offset, limit);
+        imports.push(BindInfo {
+            symbol: name,
+            library: library_name(macho, lib_ordinal),
+        });
+    }
+
+    // dyld_chained_starts_in_image, then per-segment page chains.
+    let starts_base = base + starts_off;
+    let seg_count = u32le(data, starts_base, exe)? as usize;
+    for seg_idx in 0..seg_count {
+        let seg_rel = u32le(data, starts_base + 4 + seg_idx * 4, exe)? as usize;
+        if seg_rel == 0 {
+            continue;
+        }
+        let Some(seg) = macho.segments.get(seg_idx) else {
+            return Err(malformed(exe));
+        };
+        let seg_vmaddr = seg.vmaddr + slide;
+        let p = starts_base + seg_rel;
+        let page_size = u64::from(u16le(data, p + 4, exe)?);
+        let pointer_format = u16le(data, p + 6, exe)?;
+        if pointer_format != 6 && pointer_format != 1 {
+            // Supported: DYLD_CHAINED_PTR_64_OFFSET (6) and
+            // DYLD_CHAINED_PTR_ARM64E (1), incl. authenticated entries.
+            return Err(AppError::unsupported_binary(format!(
+                "{exe}: unsupported chained pointer format {pointer_format}"
+            )));
+        }
+        if page_size == 0 {
+            return Err(malformed(exe));
+        }
+        let page_count = u16le(data, p + 20, exe)? as usize;
+        for page in 0..page_count {
+            let raw_start = u16le(data, p + 22 + page * 2, exe)?;
+            if raw_start == 0xFFFF {
+                continue;
+            }
+            let mut starts: Vec<u16> = Vec::new();
+            if raw_start & 0x8000 != 0 {
+                // DYLD_CHAINED_PTR_START_MULTI: index into chain_starts[]
+                // (the u16 pool after page_start[]); the last entry has the
+                // high bit set.
+                let pool = p + 22 + page_count * 2;
+                let mut idx = (raw_start & 0x7FFF) as usize;
+                loop {
+                    let v = u16le(data, pool + idx * 2, exe)?;
+                    starts.push(v & 0x7FFF);
+                    idx += 1;
+                    if v & 0x8000 != 0 || idx > 0x7FFF {
+                        break;
+                    }
+                }
+            } else {
+                starts.push(raw_start);
+            }
+            for start in starts {
+                let mut addr = seg_vmaddr + page as u64 * page_size + u64::from(start);
+                // DYLD_CHAINED_PTR_64_OFFSET walk: next is in 4-byte units.
+                let max_steps = (page_size / 4 + 2) as usize;
+                for _ in 0..max_steps {
+                    let Some(raw) = image.memory.read_u64(addr).ok() else {
+                        break;
+                    };
+                    let (bind, next, ordinal, resolved) = if pointer_format == 6 {
+                        let bind = raw >> 63 == 1;
+                        let next = ((raw >> 51) & 0xFFF) * 4;
+                        if bind {
+                            (true, next, Some((raw & 0xFF_FFFF) as usize), 0)
+                        } else {
+                            let target = raw & ((1u64 << 36) - 1);
+                            let high8 = (raw >> 36) & 0xFF;
+                            // PTR_64_OFFSET: target/high8 form a runtime
+                            // offset from the preferred image base.
+                            (
+                                false,
+                                next,
+                                None,
+                                macho.image_base + slide + ((high8 << 36) | target),
+                            )
+                        }
+                    } else {
+                        // DYLD_CHAINED_PTR_ARM64E (format 1), stride 8:
+                        // bind is bit 62, auth is bit 63, next is 11 bits.
+                        let auth = raw >> 63 == 1;
+                        let bind = raw >> 62 & 1 == 1;
+                        let next = ((raw >> 51) & 0x7FF) * 8;
+                        if bind {
+                            (true, next, Some((raw & 0xFFFF) as usize), 0)
+                        } else if auth {
+                            // Authenticated runtime offset: canonicalise by
+                            // stripping diversity/key at load.
+                            (
+                                false,
+                                next,
+                                None,
+                                macho.image_base + slide + (raw & 0xFFFF_FFFF),
+                            )
+                        } else {
+                            // Unauthenticated vmaddr: target:43 | high8.
+                            let va = (((raw >> 43) & 0xFF) << 43) | (raw & ((1u64 << 43) - 1));
+                            (false, next, None, va + slide)
+                        }
+                    };
+                    if bind {
+                        if let Some(info) = ordinal.and_then(|o| imports.get(o)) {
+                            image.binds.insert(addr, info.clone());
+                        }
+                    } else {
+                        image.memory.write_u64(addr, resolved).ok();
+                    }
+                    if next == 0 {
+                        break;
+                    }
+                    addr += next;
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+fn read_uleb(data: &[u8], pos: &mut usize, exe: &str) -> AppResult<u64> {
+    let mut result: u64 = 0;
+    let mut shift = 0;
+    loop {
+        let byte = *data.get(*pos).ok_or_else(|| malformed(exe))?;
+        *pos += 1;
+        result |= u64::from(byte & 0x7F) << shift;
+        if byte & 0x80 == 0 {
+            return Ok(result);
+        }
+        shift += 7;
+        if shift > 63 {
+            return Err(malformed(exe));
+        }
+    }
+}
+
+fn read_sleb(data: &[u8], pos: &mut usize, exe: &str) -> AppResult<i64> {
+    let mut result: i64 = 0;
+    let mut shift = 0;
+    loop {
+        let byte = *data.get(*pos).ok_or_else(|| malformed(exe))?;
+        *pos += 1;
+        result |= i64::from(byte & 0x7F) << shift;
+        shift += 7;
+        if byte & 0x80 == 0 {
+            if shift < 64 && byte & 0x40 != 0 {
+                result |= -1i64 << shift;
+            }
+            return Ok(result);
+        }
+        if shift > 63 {
+            return Err(malformed(exe));
+        }
+    }
+}
+
+fn parse_legacy_binds(
+    macho: &MachO,
+    range: LinkeditRange,
+    binds: &mut BTreeMap<u64, BindInfo>,
+    exe: &str,
+    slide: u64,
+) -> AppResult<()> {
+    let start = range.off as usize;
+    let Some(data) = macho.data.get(start..start + range.size as usize) else {
+        return Err(malformed(exe));
+    };
+    let mut pos = 0usize;
+    let mut seg_idx: usize = 0;
+    let mut seg_offset: u64 = 0;
+    let mut lib_ordinal: i64 = 0;
+    let mut symbol = String::new();
+
+    let record = |binds: &mut BTreeMap<u64, BindInfo>,
+                  seg_idx: usize,
+                  seg_offset: u64,
+                  lib_ordinal: i64,
+                  symbol: &str| {
+        if let Some(seg) = macho.segments.get(seg_idx) {
+            binds.insert(
+                seg.vmaddr + slide + seg_offset,
+                BindInfo {
+                    symbol: symbol.to_string(),
+                    library: library_name(macho, lib_ordinal),
+                },
+            );
+        }
+    };
+
+    while pos < data.len() {
+        let opcode = data[pos];
+        pos += 1;
+        let imm = (opcode & 0x0F) as usize;
+        match opcode & 0xF0 {
+            0x00 => {} // DONE
+            0x10 => lib_ordinal = imm as i64,
+            0x20 => lib_ordinal = read_uleb(data, &mut pos, exe)? as i64,
+            0x30 => lib_ordinal = read_sleb(data, &mut pos, exe)?,
+            0x40 => {
+                let end = data[pos..]
+                    .iter()
+                    .position(|&b| b == 0)
+                    .map(|e| pos + e)
+                    .unwrap_or(data.len());
+                symbol = String::from_utf8_lossy(&data[pos..end]).into_owned();
+                pos = end + 1;
+            }
+            0x50 => {} // SET_TYPE_IMM: only pointer binds occur here
+            0x60 => {
+                let _ = read_sleb(data, &mut pos, exe)?;
+            }
+            0x70 => {
+                seg_idx = imm;
+                seg_offset = read_uleb(data, &mut pos, exe)?;
+            }
+            0x80 => {
+                seg_offset = seg_offset.wrapping_add(read_uleb(data, &mut pos, exe)?);
+            }
+            0x90 => {
+                record(binds, seg_idx, seg_offset, lib_ordinal, &symbol);
+                seg_offset = seg_offset.wrapping_add(8);
+            }
+            0xA0 => {
+                record(binds, seg_idx, seg_offset, lib_ordinal, &symbol);
+                seg_offset = seg_offset
+                    .wrapping_add(read_uleb(data, &mut pos, exe)?)
+                    .wrapping_add(8);
+            }
+            0xB0 => {
+                record(binds, seg_idx, seg_offset, lib_ordinal, &symbol);
+                seg_offset = seg_offset.wrapping_add((imm as u64) * 8 + 8);
+            }
+            0xC0 => {
+                let count = read_uleb(data, &mut pos, exe)?;
+                let skip = read_uleb(data, &mut pos, exe)?;
+                for _ in 0..count {
+                    record(binds, seg_idx, seg_offset, lib_ordinal, &symbol);
+                    seg_offset = seg_offset.wrapping_add(skip).wrapping_add(8);
+                }
+            }
+            _ => return Err(malformed(exe)),
+        }
+    }
+    Ok(())
+}
+
+/// Apply legacy dyld_info rebase opcodes: slide preferred pointer
+/// values already present in the image by the image slide. This is
+/// how images without chained fixups (e.g. NodeMobile) relocate
+/// vtables and other internal pointers.
+fn parse_legacy_rebases(
+    macho: &MachO,
+    range: LinkeditRange,
+    image: &mut LoadedImage,
+    exe: &str,
+    slide: u64,
+) -> AppResult<()> {
+    let start = range.off as usize;
+    let Some(data) = macho.data.get(start..start + range.size as usize) else {
+        return Err(malformed(exe));
+    };
+    let mut pos = 0usize;
+    let mut seg_idx: usize = 0;
+    let mut seg_offset: u64 = 0;
+    let mut ty: u32 = 1;
+
+    fn type_size(ty: u32, exe: &str) -> AppResult<u64> {
+        match ty {
+            // REBASE_TYPE_POINTER, REBASE_TYPE_TEXT64_OFFSET
+            1 | 3 => Ok(8),
+            // REBASE_TYPE_TEXT32_ABS32
+            2 => Ok(4),
+            other => Err(AppError::unsupported_binary(format!(
+                "{exe}: unsupported rebase type {other}"
+            ))),
+        }
+    }
+
+    while pos < data.len() {
+        let byte = data[pos];
+        pos += 1;
+        let opcode = byte >> 4;
+        let imm = u64::from(byte & 0xF);
+        let do_rebase =
+            |image: &mut LoadedImage, seg_idx: usize, seg_offset: u64, ty: u32| -> AppResult<()> {
+                let Some(seg) = macho.segments.get(seg_idx) else {
+                    return Err(malformed(exe));
+                };
+                let addr = seg.vmaddr + slide + seg_offset;
+                match ty {
+                    1 | 3 => {
+                        let v = image.memory.read_u64(addr).map_err(|_| malformed(exe))?;
+                        image.memory.write_u64(addr, v.wrapping_add(slide)).ok();
+                    }
+                    2 => {
+                        let b = image
+                            .memory
+                            .read_bytes(addr, 4)
+                            .map_err(|_| malformed(exe))?;
+                        let v = u32::from_le_bytes([b[0], b[1], b[2], b[3]]);
+                        let nv = v.wrapping_add(slide as u32);
+                        image.memory.write_bytes(addr, &nv.to_le_bytes()).ok();
+                    }
+                    _ => return type_size(ty, exe).map(|_| ()),
+                }
+                Ok(())
+            };
+        match opcode {
+            0x0 => break,           // DONE
+            0x1 => ty = imm as u32, // SET_TYPE_IMM
+            0x2 => {
+                // SET_SEGMENT_AND_OFFSET_ULEB
+                seg_idx = imm as usize;
+                seg_offset = read_uleb(data, &mut pos, exe)?;
+            }
+            0x3 => {
+                // ADD_ADDR_ULEB
+                seg_offset = seg_offset.wrapping_add(read_uleb(data, &mut pos, exe)?);
+            }
+            0x4 => {
+                // ADD_ADDR_IMM_SCALED
+                seg_offset = seg_offset.wrapping_add(imm * 8);
+            }
+            0x5 => {
+                // DO_REBASE_IMM_TIMES
+                let step = type_size(ty, exe)?;
+                for _ in 0..imm {
+                    do_rebase(image, seg_idx, seg_offset, ty)?;
+                    seg_offset = seg_offset.wrapping_add(step);
+                }
+            }
+            0x6 => {
+                // DO_REBASE_ULEB_TIMES
+                let count = read_uleb(data, &mut pos, exe)?;
+                let step = type_size(ty, exe)?;
+                for _ in 0..count {
+                    do_rebase(image, seg_idx, seg_offset, ty)?;
+                    seg_offset = seg_offset.wrapping_add(step);
+                }
+            }
+            0x7 => {
+                // DO_REBASE_ADD_ADDR_ULEB: rebase once, then advance
+                // the segment offset by the ULEB step.
+                let step = read_uleb(data, &mut pos, exe)?;
+                do_rebase(image, seg_idx, seg_offset, ty)?;
+                seg_offset = seg_offset.wrapping_add(step);
+            }
+            0x8 => {
+                // DO_REBASE_ULEB_TIMES_SKIPPING_ULEB
+                let count = read_uleb(data, &mut pos, exe)?;
+                let skip = read_uleb(data, &mut pos, exe)?;
+                let step = type_size(ty, exe)?;
+                for _ in 0..count {
+                    do_rebase(image, seg_idx, seg_offset, ty)?;
+                    seg_offset = seg_offset.wrapping_add(step).wrapping_add(skip);
+                }
+            }
+            _ => return Err(malformed(exe)),
+        }
+    }
+    Ok(())
+}
+
+impl LoadedImage {
+    fn alloc(&mut self, size: u64, align: u64) -> Option<u64> {
+        let va = align_up(self.heap_next, align.max(1));
+        let end = va.checked_add(size)?;
+        if end > self.heap_end {
+            return None;
+        }
+        self.heap_next = end;
+        Some(va)
+    }
+
+    pub fn external_class(&mut self, name: &str) -> Option<u64> {
+        if let Some(&va) = self.external_classes.get(name) {
+            return Some(va);
+        }
+        let mut name_bytes = name.as_bytes().to_vec();
+        name_bytes.push(0);
+        let name_va = self.alloc(name_bytes.len() as u64, 8)?;
+        self.memory.write_bytes(name_va, &name_bytes).ok()?;
+        let rw = self.alloc(72, 8)?;
+        let rw_meta = self.alloc(72, 8)?;
+        let metaclass = self.alloc(40, 8)?;
+        let class = self.alloc(40, 8)?;
+        // class_rw_data: instanceSize at +8, name pointer at +24.
+        self.memory.write_u64(rw + 8, 8).ok()?;
+        self.memory.write_u64(rw + 24, name_va).ok()?;
+        self.memory.write_u64(rw_meta + 8, 40).ok()?;
+        self.memory.write_u64(rw_meta + 24, name_va).ok()?;
+        // Metaclass: isa = itself, data = its rw.
+        self.memory.write_u64(metaclass, metaclass).ok()?;
+        self.memory.write_u64(metaclass + 32, rw_meta).ok()?;
+        // Class: isa = metaclass, data = its rw.
+        self.memory.write_u64(class, metaclass).ok()?;
+        self.memory.write_u64(class + 32, rw).ok()?;
+        self.external_classes.insert(name.to_string(), class);
+        Some(class)
+    }
+
+    fn class_name(&self, class_va: u64) -> Option<String> {
+        let isa = self.memory.read_u64(class_va).ok()?;
+        if isa == 0 {
+            return None;
+        }
+        let data_bits = self.memory.read_u64(class_va + 32).ok()?;
+        let data_ptr = data_bits & !3;
+        if data_ptr == 0 {
+            return None;
+        }
+        let name_ptr = self.memory.read_u64(data_ptr + 24).ok()?;
+        self.memory.read_cstring(name_ptr)
+    }
+
+    /// Real `_objc_opt_self`: validate the guest class struct at `class_va`,
+    /// patch its superclass slot from the bind map and allocate an empty
+    /// cache when needed, then return the class pointer unchanged.
+    pub fn objc_opt_self(&mut self, class_va: u64) -> Option<u64> {
+        let class_name = self.class_name(class_va)?;
+        self.external_classes.insert(class_name, class_va);
+
+        if let Some(bind) = self.binds.get(&(class_va + 8)).cloned()
+            && let Some(name) = bind.symbol.strip_prefix("_OBJC_CLASS_$_")
+        {
+            let external = self.external_class(name)?;
+            self.memory.write_u64(class_va + 8, external).ok()?;
+        }
+        let cache_val = self.memory.read_u64(class_va + 16).unwrap_or(0);
+        if cache_val == 0 || self.memory.read_u64(cache_val).is_err() {
+            let cache = self.alloc(32, 16)?;
+            self.memory.write_u64(class_va + 16, cache).ok()?;
+        }
+        Some(class_va)
+    }
+
+    /// `CommandLine.unsafeArgv`: a cached guest `char**` whose first entry
+    /// points at the bundle executable name, followed by a null entry.
+    pub fn commandline_argv(&mut self) -> Option<u64> {
+        if let Some(array) = self.argv_array {
+            return Some(array);
+        }
+        let mut name_bytes = self.executable_name.as_bytes().to_vec();
+        name_bytes.push(0);
+        let name_va = self.alloc(name_bytes.len() as u64, 8)?;
+        self.memory.write_bytes(name_va, &name_bytes).ok()?;
+        let array = self.alloc(16, 8)?;
+        self.memory.write_u64(array, name_va).ok()?;
+        self.memory.write_u64(array + 8, 0).ok()?;
+        self.argv_array = Some(array);
+        Some(array)
+    }
+
+    pub fn commandline_argc(&self) -> u64 {
+        if self.argv_array.is_some() { 1 } else { 0 }
+    }
+
+    /// `_swift_getObjCClassFromMetadata`: pass the pointer through when it
+    /// has a valid class shape, otherwise return None (guest sees 0).
+    pub fn swift_get_objc_class(&self, metadata_va: u64) -> Option<u64> {
+        self.class_name(metadata_va).map(|_| metadata_va)
+    }
+
+    /// `_NSStringFromClass`: allocate `{isa, name*, length}` (32 bytes) for
+    /// a fabricated `NSString` class carrying the guest class's name.
+    pub fn ns_string_from_class(&mut self, class_va: u64) -> Option<u64> {
+        let name = self.class_name(class_va)?;
+        let data_bits = self.memory.read_u64(class_va + 32).ok()?;
+        let name_ptr = self.memory.read_u64((data_bits & !3) + 24).ok()?;
+        let isa = self.external_class("NSString")?;
+        let object = self.alloc(32, 8)?;
+        self.memory.write_u64(object, isa).ok()?;
+        self.memory.write_u64(object + 8, 1u64 << 32).ok()?;
+        self.memory.write_u64(object + 16, name_ptr).ok()?;
+        self.memory.write_u64(object + 24, name.len() as u64).ok()?;
+        Some(object)
+    }
+
+    /// `_unconditionallyBridgeFromObjectiveC`: validate the phase-7
+    /// NSString layout, copy its bytes to a fresh heap buffer, and return
+    /// `(buffer, byte_count)` as the Swift String's two words.
+    pub fn bridge_string(&mut self, object_va: u64) -> Option<(u64, u64)> {
+        let isa = self.memory.read_u64(object_va).ok()?;
+        if isa == 0 {
+            return None;
+        }
+        let name_ptr = self.memory.read_u64(object_va + 16).ok()?;
+        let len = usize::try_from(self.memory.read_u64(object_va + 24).ok()?).ok()?;
+        let name = self.memory.read_cstring(name_ptr)?;
+        if name.len() != len {
+            return None;
+        }
+        let bytes = self.memory.read_bytes(name_ptr, len).ok()?;
+        let buffer = self.alloc(len as u64, 8)?;
+        self.memory.write_bytes(buffer, &bytes).ok()?;
+        Some((buffer, len as u64))
+    }
+
+    fn class_instance_size(&self, class_va: u64) -> u64 {
+        let Some(bits) = self.memory.read_u64(class_va + 32).ok() else {
+            return 8;
+        };
+        let size = self.memory.read_u64((bits & !3) + 8).unwrap_or(0) & 0xFFFF_FFFF;
+        if size == 0 || size > 1_000_000 {
+            8
+        } else {
+            size
+        }
+    }
+
+    /// `objc_msgSend` dispatch for the selectors this host implements.
+    /// `is_super` unwraps the `objc_super` struct in the receiver slot.
+    /// Swift `String` -> `NSString` bridge (`_bridgeToObjectiveC`):
+    /// decode the two-word String (small-string inline form when the
+    /// second word's top three bits are 0b111, count in bits 60:56;
+    /// heap form otherwise with the buffer in word0 and the byte
+    /// count in the low 48 bits of word1), then allocate an NSString
+    /// object in the canonical layout ({isa, refcount, bytes*, len}).
+    pub fn bridge_to_objective_c(&mut self, word0: u64, word1: u64) -> Option<u64> {
+        let bytes: Vec<u8> = if word1 >> 61 == 0b111 {
+            let count = ((word1 >> 56) & 0x1F) as usize;
+            if count > 15 {
+                return None;
+            }
+            let mut b = word0.to_le_bytes().to_vec();
+            b.extend_from_slice(&word1.to_le_bytes()[..7]);
+            b.truncate(count);
+            b
+        } else {
+            let count = usize::try_from(word1 & 0xFFFF_FFFF_FFFF).ok()?;
+            if count > 1_048_576 {
+                return None;
+            }
+            self.memory.read_bytes(word0, count).ok()?
+        };
+        let isa = self.external_class("NSString")?;
+        let buffer = self.alloc(bytes.len() as u64, 8)?;
+        self.memory.write_bytes(buffer, &bytes).ok()?;
+        let object = self.alloc(32, 8)?;
+        self.memory.write_u64(object, isa).ok()?;
+        self.memory.write_u64(object + 8, 1u64 << 32).ok()?;
+        self.memory.write_u64(object + 16, buffer).ok()?;
+        self.memory
+            .write_u64(object + 24, bytes.len() as u64)
+            .ok()?;
+        Some(object)
+    }
+
+    /// `Locale.preferredLanguages`: a one-element
+    /// `_ArrayBuffer<String>` (header, count 1 at +16, bridged
+    /// capacity word at +24, heap-String element at +32) carrying
+    /// the emulated preferred language identifier `en-US`.
+    pub fn locale_preferred_languages(&mut self) -> Option<u64> {
+        let text = b"en-US";
+        let buffer = self.alloc(text.len() as u64 + 1, 8)?;
+        self.memory.write_bytes(buffer, text).ok()?;
+        let array = self.alloc(48, 8)?;
+        let isa = self.metadata_record(b"ArrayBuffer<String>");
+        self.memory.write_u64(array, isa).ok();
+        self.memory.write_u64(array + 8, 3).ok();
+        self.memory.write_u64(array + 16, 1).ok();
+        self.memory.write_u64(array + 24, 3).ok();
+        self.memory.write_u64(array + 32, buffer).ok();
+        self.memory.write_u64(array + 40, text.len() as u64).ok();
+        Some(array)
+    }
+
+    /// `__tlv_bootstrap(descriptor, storage)`: allocate the TLS
+    /// storage block for a thread-local descriptor (zeroed 64 bytes
+    /// in this single-threaded model), store its pointer in the
+    /// descriptor's storage slot, and return it. Repeated calls for
+    /// the same descriptor return the same block.
+    pub fn tlv_bootstrap(&mut self, descriptor: u64) -> Option<u64> {
+        if let Some(&block) = self.tlv_storage.get(&descriptor) {
+            return Some(block);
+        }
+        let block = self.alloc(64, 8)?;
+        self.tlv_storage.insert(descriptor, block);
+        self.memory.write_u64(descriptor, block).ok()?;
+        Some(block)
+    }
+
+    /// Host `malloc` over the guest heap (bump allocator; freed
+    /// blocks are leaked, which is sound for the single-shot guest
+    /// process model). Sizes are tracked for `realloc` copies.
+    pub fn host_malloc(&mut self, size: u64) -> u64 {
+        let size = if size == 0 { 16 } else { size };
+        let Some(ptr) = self.alloc(size, 8) else {
+            return 0;
+        };
+        self.malloc_sizes.insert(ptr, size);
+        ptr
+    }
+
+    pub fn host_calloc(&mut self, nmemb: u64, size: u64) -> u64 {
+        let Some(total) = nmemb.checked_mul(size) else {
+            return 0;
+        };
+        let ptr = self.host_malloc(total);
+        if ptr != 0 {
+            self.memory
+                .write_bytes(ptr, &vec![0u8; total as usize])
+                .ok();
+        }
+        ptr
+    }
+
+    /// Bytes of the NUL-terminated string at `va` (without the NUL),
+    /// scanned in chunks; stops at the first unmapped page.
+    pub fn cstring_bytes(&self, va: u64) -> Vec<u8> {
+        let mut out = Vec::new();
+        let mut cur = va;
+        loop {
+            match self.memory.read_bytes(cur, 256) {
+                Ok(chunk) => {
+                    if let Some(pos) = chunk.iter().position(|&b| b == 0) {
+                        out.extend_from_slice(&chunk[..pos]);
+                        return out;
+                    }
+                    out.extend_from_slice(&chunk);
+                    cur += 256;
+                    if out.len() > 1 << 20 {
+                        return out;
+                    }
+                }
+                Err(_) => return out,
+            }
+        }
+    }
+
+    /// `memcpy` over guest memory between two guest addresses
+    /// (chunked so a bogus guest length cannot force a huge host
+    /// allocation; stops at the first unmapped page).
+    pub fn mem_copy(&mut self, dst: u64, src: u64, len: u64) {
+        let mut done = 0u64;
+        while done < len {
+            let chunk = (len - done).min(1 << 16) as usize;
+            let Ok(bytes) = self.memory.read_bytes(src + done, chunk) else {
+                break;
+            };
+            if self.memory.write_bytes(dst + done, &bytes).is_err() {
+                break;
+            }
+            done += chunk as u64;
+        }
+    }
+
+    /// `memset` over guest memory (chunked, see `mem_copy`).
+    pub fn mem_set(&mut self, dst: u64, byte: u8, len: u64) {
+        let block = [byte; 4096];
+        let mut done = 0u64;
+        while done < len {
+            let chunk = (len - done).min(block.len() as u64) as usize;
+            if self
+                .memory
+                .write_bytes(dst + done, &block[..chunk])
+                .is_err()
+            {
+                break;
+            }
+            done += chunk as u64;
+        }
+    }
+
+    // -- libc++ std::string model -------------------------------------
+    // Layout (verified against guest inline string code): the flag
+    // byte at +23 is the top byte of the third qword. Short strings
+    // keep their bytes at +0 with the size byte (size<<1) at +23 for
+    // char (at +20 for wchar_t, 5 units at +0). Long strings store
+    // the data pointer at +0, the element size at +8 and the
+    // capacity at +16 with bit 63 set as the long flag.
+
+    fn cpp_string_read_raw(&self, addr: u64, elem: usize) -> Vec<u8> {
+        let flag = self
+            .memory
+            .read_bytes(addr + 23, 1)
+            .map(|b| b[0])
+            .unwrap_or(0);
+        if flag & 0x80 != 0 {
+            let ptr = self.memory.read_u64(addr).unwrap_or(0);
+            let size = self.memory.read_u64(addr + 8).unwrap_or(0) as usize;
+            self.memory.read_bytes(ptr, size * elem).unwrap_or_default()
+        } else {
+            let size_byte = if elem == 4 {
+                self.memory
+                    .read_bytes(addr + 20, 1)
+                    .map(|b| b[0])
+                    .unwrap_or(0)
+            } else {
+                flag
+            };
+            let size = (size_byte >> 1) as usize;
+            self.memory
+                .read_bytes(addr, size * elem)
+                .unwrap_or_default()
+        }
+    }
+
+    fn cpp_string_write_raw(&mut self, addr: u64, bytes: &[u8], elem: usize) {
+        let count = bytes.len() / elem;
+        let short_max = if elem == 4 { 5 } else { 22 };
+        if count <= short_max {
+            self.memory.write_bytes(addr, &[0u8; 24]).ok();
+            self.memory.write_bytes(addr, bytes).ok();
+            let size_pos = if elem == 4 { 20 } else { 23 } as u64;
+            self.memory
+                .write_bytes(addr + size_pos, &[(count as u8) << 1])
+                .ok();
+        } else {
+            let ptr = self.host_malloc(bytes.len() as u64 + elem as u64);
+            if ptr != 0 {
+                self.memory.write_bytes(ptr, bytes).ok();
+                let nul = vec![0u8; elem];
+                self.memory.write_bytes(ptr + bytes.len() as u64, &nul).ok();
+            }
+            self.memory.write_u64(addr, ptr).ok();
+            self.memory.write_u64(addr + 8, count as u64).ok();
+            self.memory
+                .write_u64(addr + 16, (count as u64) | (1u64 << 63))
+                .ok();
+        }
+    }
+
+    /// Bytes of the char `std::string` object at `addr`.
+    pub fn cpp_string_read(&self, addr: u64) -> Vec<u8> {
+        self.cpp_string_read_raw(addr, 1)
+    }
+
+    /// Overwrite the char `std::string` object at `addr`.
+    pub fn cpp_string_write(&mut self, addr: u64, bytes: &[u8]) {
+        self.cpp_string_write_raw(addr, bytes, 1);
+    }
+
+    /// Code units of the wide `std::string` object at `addr`.
+    pub fn cpp_wstring_read(&self, addr: u64) -> Vec<u32> {
+        let raw = self.cpp_string_read_raw(addr, 4);
+        raw.chunks_exact(4)
+            .map(|c| u32::from_le_bytes([c[0], c[1], c[2], c[3]]))
+            .collect()
+    }
+
+    /// Overwrite the wide `std::string` object at `addr`.
+    pub fn cpp_wstring_write(&mut self, addr: u64, units: &[u32]) {
+        let mut bytes = Vec::with_capacity(units.len() * 4);
+        for u in units {
+            bytes.extend_from_slice(&u.to_le_bytes());
+        }
+        self.cpp_string_write_raw(addr, &bytes, 4);
+    }
+
+    /// Data pointer of a char string object (its own address when
+    /// short, the heap buffer when long).
+    pub fn cpp_string_data_ptr(&self, addr: u64) -> u64 {
+        let flag = self
+            .memory
+            .read_bytes(addr + 23, 1)
+            .map(|b| b[0])
+            .unwrap_or(0);
+        if flag & 0x80 != 0 {
+            self.memory.read_u64(addr).unwrap_or(0)
+        } else {
+            addr
+        }
+    }
+
+    /// Dispatch one libc++ `std::string` / `to_string` symbol.
+    /// Returns the value for x0, or None when the symbol is not part
+    /// of the modelled family.
+    pub fn cpp_string_call(&mut self, symbol: &str, regs: &[u64; 8], sret: u64) -> Option<u64> {
+        if let Some(kind) = symbol.strip_prefix("__ZNSt3__19to_stringE") {
+            let text = match kind {
+                "i" => format!("{}", regs[0] as u32 as i32),
+                "x" => format!("{}", regs[0] as i64),
+                "l" => format!("{}", regs[0] as i64),
+                "j" => format!("{}", regs[0] as u32),
+                "m" | "y" => format!("{}", regs[0]),
+                _ => return None,
+            };
+            if sret != 0 {
+                self.cpp_string_write(sret, text.as_bytes());
+            }
+            return Some(sret);
+        }
+        let (wide, suffix) = if let Some(s) =
+            symbol.strip_prefix("__ZNSt3__112basic_stringIcNS_11char_traitsIcEENS_9allocatorIcEEE")
+        {
+            (false, s)
+        } else if let Some(s) =
+            symbol.strip_prefix("__ZNSt3__112basic_stringIwNS_11char_traitsIwEENS_9allocatorIwEEE")
+        {
+            (true, s)
+        } else {
+            return None;
+        };
+        let this = regs[0];
+        if wide {
+            return match suffix {
+                "6resizeEmw" => {
+                    let count = (regs[1] as usize).min(1 << 22);
+                    let fill = regs[2] as u32;
+                    let mut units = self.cpp_wstring_read(this);
+                    units.resize(count, fill);
+                    self.cpp_wstring_write(this, &units);
+                    Some(this)
+                }
+                "4sizeEv" | "6lengthEv" => Some(self.cpp_wstring_read(this).len() as u64),
+                "5emptyEv" => Some(u64::from(self.cpp_wstring_read(this).is_empty())),
+                "4dataEv" | "5c_strEv" => Some(self.cpp_string_data_ptr(this)),
+                "D1Ev" | "D2Ev" => Some(0),
+                _ => None,
+            };
+        }
+        match suffix {
+            s if s.starts_with("C1E") || s.starts_with("C2E") => {
+                let rest = &s[3..];
+                if rest.contains("PKcm") {
+                    let bytes = self
+                        .memory
+                        .read_bytes(regs[1], regs[2] as usize)
+                        .unwrap_or_default();
+                    self.cpp_string_write(this, &bytes);
+                } else if rest.contains("PKc") {
+                    let bytes = self.cstring_bytes(regs[1]);
+                    self.cpp_string_write(this, &bytes);
+                } else if rest.contains("RKS") {
+                    let bytes = self.cpp_string_read(regs[1]);
+                    self.cpp_string_write(this, &bytes);
+                } else {
+                    self.cpp_string_write(this, &[]);
+                }
+                Some(this)
+            }
+            "D1Ev" | "D2Ev" => Some(0),
+            "aSERKS5_" | "6assignERKS5_" => {
+                let bytes = self.cpp_string_read(regs[1]);
+                self.cpp_string_write(this, &bytes);
+                Some(this)
+            }
+            "6assignEPKc" => {
+                let bytes = self.cstring_bytes(regs[1]);
+                self.cpp_string_write(this, &bytes);
+                Some(this)
+            }
+            "6assignEPKcm" => {
+                let bytes = self
+                    .memory
+                    .read_bytes(regs[1], regs[2] as usize)
+                    .unwrap_or_default();
+                self.cpp_string_write(this, &bytes);
+                Some(this)
+            }
+            "6appendEPKc" => {
+                let mut cur = self.cpp_string_read(this);
+                cur.extend_from_slice(&self.cstring_bytes(regs[1]));
+                self.cpp_string_write(this, &cur);
+                Some(this)
+            }
+            "6appendEPKcm" => {
+                let mut cur = self.cpp_string_read(this);
+                let add = self
+                    .memory
+                    .read_bytes(regs[1], regs[2] as usize)
+                    .unwrap_or_default();
+                cur.extend_from_slice(&add);
+                self.cpp_string_write(this, &cur);
+                Some(this)
+            }
+            "6appendERKS5_" => {
+                let mut cur = self.cpp_string_read(this);
+                let add = self.cpp_string_read(regs[1]);
+                cur.extend_from_slice(&add);
+                self.cpp_string_write(this, &cur);
+                Some(this)
+            }
+            "6appendEmc" => {
+                let mut cur = self.cpp_string_read(this);
+                // Host-model guard: a bogus guest count must not force
+                // a huge host allocation (real libc++ would throw).
+                let count = (regs[1] as usize).min(1 << 24);
+                cur.resize(cur.len() + count, regs[2] as u8);
+                self.cpp_string_write(this, &cur);
+                Some(this)
+            }
+            "9push_backEc" => {
+                let mut cur = self.cpp_string_read(this);
+                cur.push(regs[1] as u8);
+                self.cpp_string_write(this, &cur);
+                Some(this)
+            }
+            "5c_strEv" | "4dataEv" => Some(self.cpp_string_data_ptr(this)),
+            "4sizeEv" | "6lengthEv" => Some(self.cpp_string_read(this).len() as u64),
+            "5emptyEv" => Some(u64::from(self.cpp_string_read(this).is_empty())),
+            "7compareEPKc" => {
+                let a = self.cpp_string_read(this);
+                let b = self.cstring_bytes(regs[1]);
+                Some(cpp_bytes_cmp(&a, &b) as u64)
+            }
+            "7compareEPKcm" => {
+                let a = self.cpp_string_read(this);
+                let b = self
+                    .memory
+                    .read_bytes(regs[1], regs[2] as usize)
+                    .unwrap_or_default();
+                Some(cpp_bytes_cmp(&a, &b) as u64)
+            }
+            "7compareERKS5_" => {
+                let a = self.cpp_string_read(this);
+                let b = self.cpp_string_read(regs[1]);
+                Some(cpp_bytes_cmp(&a, &b) as u64)
+            }
+            "6resizeEmc" => {
+                let mut cur = self.cpp_string_read(this);
+                cur.resize((regs[1] as usize).min(1 << 24), regs[2] as u8);
+                self.cpp_string_write(this, &cur);
+                Some(this)
+            }
+            "6resizeEm" => {
+                let mut cur = self.cpp_string_read(this);
+                cur.resize((regs[1] as usize).min(1 << 24), 0);
+                self.cpp_string_write(this, &cur);
+                Some(this)
+            }
+            _ => None,
+        }
+    }
+
+    /// `sscanf` subset: `%d %i %u %ld %li %lu %lld %llu %f %lf %g %s %c %%`.
+    pub fn guest_sscanf(&mut self, input: u64, fmt: u64, args: &[u64]) -> i64 {
+        let fmt_bytes = self.cstring_bytes(fmt);
+        let input_bytes = self.cstring_bytes(input);
+        let fmt_s = String::from_utf8_lossy(&fmt_bytes).into_owned();
+        let input_s = String::from_utf8_lossy(&input_bytes).into_owned();
+        let fchars: Vec<char> = fmt_s.chars().collect();
+        let ichars: Vec<char> = input_s.chars().collect();
+        let mut fi = 0usize;
+        let mut ii = 0usize;
+        let mut assigned: i64 = 0;
+        let mut argi = 0usize;
+        let skip_ws = |ii: &mut usize| {
+            while *ii < ichars.len() && ichars[*ii].is_whitespace() {
+                *ii += 1;
+            }
+        };
+        while fi < fchars.len() {
+            let fc = fchars[fi];
+            if fc.is_whitespace() {
+                skip_ws(&mut ii);
+                fi += 1;
+                continue;
+            }
+            if fc != '%' {
+                if ii >= ichars.len() {
+                    break;
+                }
+                if ichars[ii] != fc {
+                    break;
+                }
+                ii += 1;
+                fi += 1;
+                continue;
+            }
+            fi += 1;
+            if fi < fchars.len() && fchars[fi] == '%' {
+                if ii < ichars.len() && ichars[ii] == '%' {
+                    ii += 1;
+                }
+                fi += 1;
+                continue;
+            }
+            let mut long_len = 0usize;
+            while fi < fchars.len() && (fchars[fi] == 'l' || fchars[fi] == 'h') {
+                long_len += 1;
+                fi += 1;
+            }
+            if fi >= fchars.len() {
+                break;
+            }
+            let conv = fchars[fi];
+            fi += 1;
+            let Some(&dst) = args.get(argi) else {
+                break;
+            };
+            argi += 1;
+            match conv {
+                'd' | 'i' | 'u' => {
+                    skip_ws(&mut ii);
+                    let start = ii;
+                    if ii < ichars.len() && (ichars[ii] == '-' || ichars[ii] == '+') {
+                        ii += 1;
+                    }
+                    while ii < ichars.len() && ichars[ii].is_ascii_digit() {
+                        ii += 1;
+                    }
+                    if ii == start || (ii == start + 1 && !ichars[start].is_ascii_digit()) {
+                        break;
+                    }
+                    let text: String = ichars[start..ii].iter().collect();
+                    if conv == 'u' {
+                        let v: u64 = text.parse().unwrap_or(0);
+                        if long_len > 0 {
+                            self.memory.write_u64(dst, v).ok();
+                        } else {
+                            self.memory.write_bytes(dst, &(v as u32).to_le_bytes()).ok();
+                        }
+                    } else {
+                        let v: i64 = text.parse().unwrap_or(0);
+                        if long_len > 0 {
+                            self.memory.write_u64(dst, v as u64).ok();
+                        } else {
+                            self.memory.write_bytes(dst, &(v as i32).to_le_bytes()).ok();
+                        }
+                    }
+                    assigned += 1;
+                }
+                'f' | 'e' | 'g' | 'a' | 'E' | 'G' | 'F' => {
+                    skip_ws(&mut ii);
+                    let start = ii;
+                    while ii < ichars.len()
+                        && (ichars[ii].is_ascii_digit()
+                            || matches!(ichars[ii], '-' | '+' | '.' | 'e' | 'E'))
+                    {
+                        ii += 1;
+                    }
+                    if ii == start {
+                        break;
+                    }
+                    let text: String = ichars[start..ii].iter().collect();
+                    let v: f64 = text.parse().unwrap_or(0.0);
+                    if long_len > 0 {
+                        self.memory.write_u64(dst, v.to_bits()).ok();
+                    } else {
+                        self.memory.write_bytes(dst, &(v as f32).to_le_bytes()).ok();
+                    }
+                    assigned += 1;
+                }
+                's' => {
+                    skip_ws(&mut ii);
+                    let start = ii;
+                    while ii < ichars.len() && !ichars[ii].is_whitespace() {
+                        ii += 1;
+                    }
+                    if ii == start {
+                        break;
+                    }
+                    let text: String = ichars[start..ii].iter().collect();
+                    let mut bytes = text.into_bytes();
+                    bytes.push(0);
+                    self.memory.write_bytes(dst, &bytes).ok();
+                    assigned += 1;
+                }
+                'c' => {
+                    if ii >= ichars.len() {
+                        break;
+                    }
+                    let mut buf = [0u8; 4];
+                    let s = ichars[ii].encode_utf8(&mut buf);
+                    self.memory.write_bytes(dst, s.as_bytes()).ok();
+                    ii += 1;
+                    assigned += 1;
+                }
+                _ => break,
+            }
+        }
+        if assigned == 0 && ii >= ichars.len() {
+            -1
+        } else {
+            assigned
+        }
+    }
+
+    pub fn host_realloc(&mut self, ptr: u64, new_size: u64) -> u64 {
+        if ptr == 0 {
+            return self.host_malloc(new_size);
+        }
+        let Some(new_ptr) = self.alloc(new_size.max(16), 8) else {
+            return 0;
+        };
+        let old_size = self.malloc_sizes.get(&ptr).copied().unwrap_or(new_size);
+        let copy = old_size.min(new_size) as usize;
+        if copy > 0
+            && let Ok(bytes) = self.memory.read_bytes(ptr, copy)
+        {
+            self.memory.write_bytes(new_ptr, &bytes).ok();
+        }
+        self.malloc_sizes.insert(new_ptr, new_size.max(16));
+        new_ptr
+    }
+
+    /// `CCRandomGenerateBytes(bytes, count)`: fill with bytes from a
+    /// deterministic SplitMix64 stream (guest-visible randomness is
+    /// not cryptographic here; the API contract — filled buffer and
+    /// success return — is honoured). Returns 0 (kCCSuccess) or
+    /// -4300 (kCCParamError) for an unwritable buffer.
+    pub fn cc_random_generate_bytes(&mut self, buffer: u64, count: u64) -> u64 {
+        // Fill in chunks directly into guest memory so a bogus guest
+        // count cannot force a huge host allocation.
+        let mut state = self.random_state;
+        let mut done: u64 = 0;
+        while done < count {
+            let chunk_len = (count - done).min(4096) as usize;
+            let mut buf = [0u8; 4096];
+            for piece in buf[..chunk_len].chunks_mut(8) {
+                state = state.wrapping_add(0x9E37_79B9_7F4A_7C15);
+                let mut z = state;
+                z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+                z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+                z ^= z >> 31;
+                let rand = z.to_le_bytes();
+                piece.copy_from_slice(&rand[..piece.len()]);
+            }
+            if self
+                .memory
+                .write_bytes(buffer + done, &buf[..chunk_len])
+                .is_err()
+            {
+                self.random_state = state;
+                return (-4300i64) as u64;
+            }
+            done += chunk_len as u64;
+        }
+        self.random_state = state;
+        0
+    }
+
+    /// Host `write(fd, buf, count)`: forwards bytes to the host
+    /// process's stdout (fd 1) or stderr (fd 2) and returns the
+    /// byte count, or -1 on an unreadable buffer.
+    pub fn host_write(&mut self, fd: u64, buffer: u64, count: u64) -> u64 {
+        use std::io::Write;
+        let Ok(count) = usize::try_from(count) else {
+            return u64::MAX;
+        };
+        let Ok(bytes) = self.memory.read_bytes(buffer, count) else {
+            return u64::MAX;
+        };
+        let written = if fd == 1 {
+            let mut out = std::io::stdout().lock();
+            out.write_all(&bytes).map(|()| count)
+        } else if fd == 2 {
+            let mut err = std::io::stderr().lock();
+            err.write_all(&bytes).map(|()| count)
+        } else {
+            Ok(count)
+        };
+        match written {
+            Ok(n) => n as u64,
+            Err(_) => u64::MAX,
+        }
+    }
+
+    /// The main run loop object: allocated once (32-byte CFType-shaped
+    /// struct) and returned by both `CFRunLoopGetMain` and
+    /// `CFRunLoopGetCurrent` in this single-threaded model.
+    pub fn main_runloop(&mut self) -> Option<u64> {
+        if let Some(rl) = self.main_runloop {
+            return Some(rl);
+        }
+        let rl = self.alloc(32, 8)?;
+        let isa = self.metadata_record(b"CFRunLoop");
+        self.memory.write_u64(rl, isa).ok();
+        self.memory.write_u64(rl + 8, 3).ok();
+        self.main_runloop = Some(rl);
+        Some(rl)
+    }
+
+    pub fn runloop_add_source(&mut self) -> u64 {
+        self.runloop_sources += 1;
+        0
+    }
+
+    pub fn runloop_remove_source(&mut self) -> u64 {
+        self.runloop_sources -= 1;
+        0
+    }
+
+    pub fn runloop_stop(&mut self) {
+        self.runloop_stopped = true;
+    }
+
+    pub fn runloop_wake_up(&mut self) {
+        self.runloop_wakeups += 1;
+    }
+
+    /// Consume the stopped flag: true exactly once after `Stop`.
+    pub fn runloop_take_stopped(&mut self) -> bool {
+        let stopped = self.runloop_stopped;
+        self.runloop_stopped = false;
+        stopped
+    }
+
+    pub fn runloop_take_wakeup(&mut self) -> bool {
+        if self.runloop_wakeups > 0 {
+            self.runloop_wakeups -= 1;
+            true
+        } else {
+            false
+        }
+    }
+
+    /// `String._fromUTF8Repairing(_:)`: validate the byte buffer as
+    /// UTF-8, replacing invalid sequences with U+FFFD. Returns
+    /// `(buffer, byte_count, repairs_made)` for a fresh heap copy.
+    pub fn string_from_utf8_repairing(&mut self, ptr: u64, count: u64) -> Option<(u64, u64, u64)> {
+        let count = usize::try_from(count).ok()?;
+        if count > 1_048_576 {
+            return None;
+        }
+        let bytes = self.memory.read_bytes(ptr, count).ok()?;
+        let (repaired, repairs) = repair_utf8(&bytes);
+        let out_ptr = self.alloc(repaired.len().max(1) as u64, 8)?;
+        self.memory.write_bytes(out_ptr, &repaired).ok()?;
+        Some((out_ptr, repaired.len() as u64, u64::from(repairs)))
+    }
+
+    /// `CGColorCreateDeviceRGB` (and Generic/SRGB variants):
+    /// allocate a color object carrying the four components.
+    pub fn cgcolor_create(&mut self, r: f64, g: f64, b: f64, a: f64) -> Option<u64> {
+        let isa = self.external_class("CGColor")?;
+        let object = self.alloc(32, 8)?;
+        self.memory.write_u64(object, isa).ok()?;
+        self.memory.write_u64(object + 8, 1u64 << 32).ok()?;
+        self.cgcolors.insert(object, [r, g, b, a]);
+        Some(object)
+    }
+
+    pub fn cgcolor_components(&self, object: u64) -> Option<[f64; 4]> {
+        self.cgcolors.get(&object).copied()
+    }
+
+    pub fn ca_transaction_begin(&mut self) {
+        self.ca_transaction_depth += 1;
+    }
+
+    pub fn ca_transaction_commit(&mut self) {
+        self.ca_transaction_depth = self.ca_transaction_depth.saturating_sub(1);
+        if self.ca_transaction_depth == 0 {
+            self.ca_dirty = true;
+        }
+    }
+
+    pub fn ca_transaction_flush(&mut self) {
+        self.ca_dirty = true;
+    }
+
+    fn ca_node(&mut self, object: u64) -> &mut CaNode {
+        self.ca_nodes.entry(object).or_default()
+    }
+
+    /// The `CALayer` associated with a view object (allocated once),
+    /// mirroring the view's frame/background at creation time.
+    pub fn layer_for_view(&mut self, view: u64) -> Option<u64> {
+        if let Some(&layer) = self.layer_for_view.get(&view) {
+            return Some(layer);
+        }
+        let class = self.external_class("CALayer")?;
+        let layer = self.alloc_object(class)?;
+        self.layer_for_view.insert(view, layer);
+        self.view_for_layer.insert(layer, view);
+        let frame = self
+            .ca_nodes
+            .get(&view)
+            .map(|n| n.frame)
+            .unwrap_or([0.0; 4]);
+        let bg = self.ca_nodes.get(&view).and_then(|n| n.background_color);
+        let node = self.ca_node(layer);
+        node.is_layer = true;
+        node.frame = frame;
+        node.background_color = bg;
+        Some(layer)
+    }
+
+    fn ca_sync_layer(&mut self, view: u64) {
+        if let Some(&layer) = self.layer_for_view.get(&view) {
+            let (frame, bg) = match self.ca_nodes.get(&view) {
+                Some(n) => (n.frame, n.background_color),
+                None => return,
+            };
+            let node = self.ca_node(layer);
+            node.frame = frame;
+            if bg.is_some() {
+                node.background_color = bg;
+            }
+        }
+    }
+
+    /// Flatten the captured view/layer tree into drawable rects:
+    /// roots are nodes never added as a child (layer objects that
+    /// belong to a view are skipped — the view draws itself);
+    /// frames accumulate parent offsets; opacity multiplies down.
+    pub fn ca_take_dirty_snapshot(&mut self) -> bool {
+        let dirty = self.ca_dirty;
+        self.ca_dirty = false;
+        dirty
+    }
+
+    pub fn flatten_visible(&mut self) -> Vec<FlatRect> {
+        self.ca_dirty = false;
+        flatten_nodes(
+            &self.ca_nodes,
+            &self.cgcolors,
+            &self.view_for_layer,
+            &self.cgimages,
+        )
+    }
+
+    /// `CFRunLoopTimerCreate`: a timer object (not yet active until
+    /// added to a run loop). Fire date is absolute host time.
+    pub fn cf_timer_create(
+        &mut self,
+        fire_at: f64,
+        interval: f64,
+        callback: u64,
+        info: u64,
+    ) -> Option<u64> {
+        let object = self.token_object("CFRunLoopTimer", 16)?;
+        self.cf_timers.insert(
+            object,
+            CfTimer {
+                fire_at,
+                interval,
+                callback,
+                info,
+                active: false,
+            },
+        );
+        Some(object)
+    }
+
+    /// Mark a timer active (added to a run loop).
+    pub fn cf_timer_activate(&mut self, object: u64) {
+        if let Some(t) = self.cf_timers.get_mut(&object) {
+            t.active = true;
+        }
+    }
+
+    /// Earliest due active timer, consuming/rescheduling it.
+    /// Zero-callback timers are consumed silently.
+    pub fn due_timer(&mut self, now: f64) -> Option<(u64, u64)> {
+        loop {
+            let due = self
+                .cf_timers
+                .iter()
+                .filter(|(_, t)| t.active && t.fire_at <= now)
+                .min_by(|a, b| {
+                    a.1.fire_at
+                        .partial_cmp(&b.1.fire_at)
+                        .unwrap_or(std::cmp::Ordering::Equal)
+                })
+                .map(|(id, _)| *id);
+            let id = due?;
+            let (callback, info, next) = {
+                let t = self.cf_timers.get(&id)?;
+                let next = timer_next_fire(t.fire_at, t.interval, now);
+                (t.callback, t.info, next)
+            };
+            match next {
+                Some(fire_at) => {
+                    if let Some(t) = self.cf_timers.get_mut(&id) {
+                        t.fire_at = fire_at;
+                    }
+                }
+                None => {
+                    if let Some(t) = self.cf_timers.get_mut(&id) {
+                        t.active = false;
+                    }
+                }
+            }
+            if callback != 0 {
+                return Some((callback, info));
+            }
+        }
+    }
+
+    /// `CADisplayLinkCreateWithTarget(target, selector)`.
+    pub fn displaylink_create(&mut self, target: u64, sel_va: u64) -> Option<u64> {
+        let sel = self.memory.read_cstring(sel_va).unwrap_or_default();
+        let object = self.token_object("CADisplayLink", 16)?;
+        self.displaylinks.insert(
+            object,
+            CfDisplayLink {
+                target,
+                sel,
+                active: false,
+                last_tick: self.ca_current_media_time(),
+            },
+        );
+        Some(object)
+    }
+
+    pub fn displaylink_set_active(&mut self, object: u64, active: bool) {
+        let now = self.ca_current_media_time();
+        if let Some(d) = self.displaylinks.get_mut(&object) {
+            d.active = active;
+            if active {
+                d.last_tick = now;
+            }
+        }
+    }
+
+    /// Next due active display link (target, selector, link id),
+    /// advancing its tick clock.
+    pub fn due_displaylink(&mut self, now: f64) -> Option<(u64, String, u64)> {
+        for (id, link) in self.displaylinks.iter_mut() {
+            if link.active && displaylink_due(link.last_tick, now) {
+                link.last_tick = now;
+                if !link.sel.is_empty() {
+                    return Some((link.target, link.sel.clone(), *id));
+                }
+            }
+        }
+        None
+    }
+
+    /// Queue object for `kind`, allocated once per kind for the
+    /// main/global singletons and per call for created queues.
+    pub fn dispatch_queue(&mut self, kind: DispatchQueueKind) -> Option<u64> {
+        match kind {
+            DispatchQueueKind::Main => {
+                if let Some(q) = self.main_queue {
+                    return Some(q);
+                }
+                let q = self.token_object("OS_dispatch_queue", 16)?;
+                self.main_queue = Some(q);
+                Some(q)
+            }
+            DispatchQueueKind::Global => {
+                if let Some(q) = self.global_queue {
+                    return Some(q);
+                }
+                let q = self.token_object("OS_dispatch_queue", 16)?;
+                self.global_queue = Some(q);
+                Some(q)
+            }
+            DispatchQueueKind::Serial | DispatchQueueKind::Concurrent => {
+                self.token_object("OS_dispatch_queue", 16)
+            }
+        }
+    }
+
+    pub fn dispatch_is_main_queue(&self, queue: u64) -> bool {
+        self.main_queue == Some(queue)
+    }
+
+    /// Invoke pointer of a heap/stack block (the `invoke` field at
+    /// offset 16 in the standard block layout).
+    pub fn block_invoke(&self, block: u64) -> Option<u64> {
+        self.memory.read_u64(block + 16).ok()
+    }
+
+    pub fn dispatch_enqueue_main(&mut self, block: u64) {
+        self.main_queue_blocks.push_back(block);
+    }
+
+    pub fn dispatch_pop_main_block(&mut self) -> Option<u64> {
+        self.main_queue_blocks.pop_front()
+    }
+
+    pub fn dispatch_after_insert(&mut self, deadline_secs: f64, block: u64) {
+        self.after_blocks.push((deadline_secs, block));
+    }
+
+    pub fn dispatch_pop_due_after(&mut self, now: f64) -> Option<u64> {
+        let pos = self.after_blocks.iter().position(|(d, _)| *d <= now)?;
+        Some(self.after_blocks.remove(pos).1)
+    }
+
+    /// Monotonic nanoseconds for `dispatch_time`.
+    pub fn dispatch_now_ns(&self) -> u64 {
+        (self.ca_current_media_time() * 1e9) as u64
+    }
+
+    /// `dispatch_queue_create(label, attr)`: concurrent when attr
+    /// is the `__dispatch_queue_attr_concurrent` data symbol value.
+    pub fn dispatch_queue_create(&mut self, attr: u64) -> Option<u64> {
+        let concurrent_addr = self
+            .binds
+            .iter()
+            .find(|(_, b)| b.symbol == "__dispatch_queue_attr_concurrent")
+            .map(|(slot, _)| *slot)
+            .and_then(|slot| self.bind_load_value(slot))
+            .unwrap_or(0);
+        let kind = if attr != 0 && attr == concurrent_addr {
+            DispatchQueueKind::Concurrent
+        } else {
+            DispatchQueueKind::Serial
+        };
+        self.dispatch_queue(kind)
+    }
+
+    pub fn main_actor_metadata(&mut self) -> u64 {
+        self.metadata_record(b"MainActor")
+    }
+
+    pub fn is_main_actor(&self, object: u64) -> bool {
+        self.main_actor_singleton == Some(object) && object != 0
+    }
+
+    /// The shared `MainActor` executor singleton.
+    pub fn main_actor(&mut self) -> Option<u64> {
+        if let Some(a) = self.main_actor_singleton {
+            return Some(a);
+        }
+        let object = self.token_object("MainActor", 16)?;
+        self.main_actor_singleton = Some(object);
+        Some(object)
+    }
+
+    /// Elapsed host time in seconds (`CACurrentMediaTime`).
+    pub fn ca_current_media_time(&self) -> f64 {
+        self.start_instant.elapsed().as_secs_f64()
+    }
+
+    /// Allocate a token object of the given external class, used as
+    /// the identity for CF/CG objects whose state lives host-side.
+    fn token_object(&mut self, class_name: &str, size: u64) -> Option<u64> {
+        let isa = self.external_class(class_name)?;
+        let object = self.alloc(size.max(16), 8)?;
+        self.memory.write_u64(object, isa).ok()?;
+        self.memory.write_u64(object + 8, 1u64 << 32).ok();
+        Some(object)
+    }
+
+    pub fn cfdata_create(&mut self, bytes_ptr: u64, len: u64) -> Option<u64> {
+        let len = usize::try_from(len).ok()?;
+        if len > 16 * 1024 * 1024 {
+            return None;
+        }
+        let bytes = self.memory.read_bytes(bytes_ptr, len).ok()?;
+        let object = self.token_object("CFData", 16)?;
+        self.cfdata_store.insert(object, bytes);
+        Some(object)
+    }
+
+    pub fn cfdata_bytes(&self, object: u64) -> Option<&Vec<u8>> {
+        self.cfdata_store.get(&object)
+    }
+
+    pub fn cfstring_create_with_cstring(&mut self, cstr_ptr: u64) -> Option<u64> {
+        let text = self.memory.read_cstring(cstr_ptr)?;
+        let object = self.token_object("CFString", 16)?;
+        self.cfstring_store.insert(object, text);
+        Some(object)
+    }
+
+    pub fn cfstring_text(&self, object: u64) -> Option<&str> {
+        self.cfstring_store.get(&object).map(String::as_str)
+    }
+
+    /// Stable guest pointer to a copy of a CFData's bytes.
+    pub fn cfdata_get_byte_ptr(&mut self, object: u64) -> Option<u64> {
+        let bytes = self.cfdata_store.get(&object)?.clone();
+        let ptr = self.alloc(bytes.len().max(1) as u64, 8)?;
+        self.memory.write_bytes(ptr, &bytes).ok()?;
+        Some(ptr)
+    }
+
+    pub fn cg_provider_create_with_data(&mut self, data_ptr: u64, len: u64) -> Option<u64> {
+        let len = usize::try_from(len).ok()?;
+        if len > 64 * 1024 * 1024 {
+            return None;
+        }
+        let bytes = self.memory.read_bytes(data_ptr, len).ok()?;
+        let object = self.token_object("CGDataProvider", 16)?;
+        self.cgproviders.insert(object, bytes);
+        Some(object)
+    }
+
+    pub fn cg_provider_create_with_cfdata(&mut self, cfdata: u64) -> Option<u64> {
+        let bytes = self.cfdata_store.get(&cfdata)?.clone();
+        let object = self.token_object("CGDataProvider", 16)?;
+        self.cgproviders.insert(object, bytes);
+        Some(object)
+    }
+
+    /// `CGDataProviderCopyData`: a fresh CFData holding the bytes.
+    pub fn cg_provider_copy_cfdata(&mut self, provider: u64) -> Option<u64> {
+        let bytes = self.cgproviders.get(&provider)?.clone();
+        let object = self.token_object("CFData", 16)?;
+        self.cfdata_store.insert(object, bytes);
+        Some(object)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn cgimage_create(
+        &mut self,
+        width: u64,
+        height: u64,
+        bpc: u64,
+        bytes_per_row: u64,
+        spp: u64,
+        provider: u64,
+    ) -> Option<u64> {
+        let object = self.token_object("CGImage", 16)?;
+        self.cgimages.insert(
+            object,
+            CgImage {
+                width,
+                height,
+                bits_per_component: bpc,
+                bits_per_pixel: bpc.saturating_mul(spp),
+                bytes_per_row,
+                ops: Vec::new(),
+            },
+        );
+        let _ = provider;
+        Some(object)
+    }
+
+    pub fn cgimage_create_with_rect(&mut self, image: u64, rect: [f64; 4]) -> Option<u64> {
+        let (ops, bpc, bpp, bpr) = {
+            let src = self.cgimages.get(&image)?;
+            (
+                src.ops.clone(),
+                src.bits_per_component,
+                src.bits_per_pixel,
+                src.bytes_per_row,
+            )
+        };
+        let object = self.token_object("CGImage", 16)?;
+        self.cgimages.insert(
+            object,
+            CgImage {
+                width: rect[2].max(0.0) as u64,
+                height: rect[3].max(0.0) as u64,
+                bits_per_component: bpc,
+                bits_per_pixel: bpp,
+                bytes_per_row: bpr,
+                ops,
+            },
+        );
+        Some(object)
+    }
+
+    pub fn cgimage(&self, object: u64) -> Option<&CgImage> {
+        self.cgimages.get(&object)
+    }
+
+    pub fn bitmap_context_create(&mut self, width: u64, height: u64) -> Option<u64> {
+        let object = self.token_object("CGContext", 16)?;
+        self.cgcontexts.insert(
+            object,
+            CgContext {
+                width,
+                height,
+                fill: [0.0, 0.0, 0.0, 1.0],
+                transform: [1.0, 0.0, 0.0, 1.0, 0.0, 0.0],
+                ops: Vec::new(),
+                gstate_stack: Vec::new(),
+            },
+        );
+        Some(object)
+    }
+
+    pub fn bitmap_context_create_image(&mut self, ctx: u64) -> Option<u64> {
+        let (w, h, ops) = {
+            let c = self.cgcontexts.get(&ctx)?;
+            (c.width, c.height, c.ops.clone())
+        };
+        let object = self.token_object("CGImage", 16)?;
+        self.cgimages.insert(
+            object,
+            CgImage {
+                width: w,
+                height: h,
+                bits_per_component: 8,
+                bits_per_pixel: 32,
+                bytes_per_row: w.saturating_mul(4),
+                ops,
+            },
+        );
+        Some(object)
+    }
+
+    fn ctx_transform_rect(&self, ctx: u64, rect: [f64; 4]) -> Option<[f64; 4]> {
+        let t = self.cgcontexts.get(&ctx)?.transform;
+        Some(transform_rect(rect, &t))
+    }
+
+    pub fn cg_context_set_fill_color(&mut self, ctx: u64, rgba: [f64; 4]) {
+        if let Some(c) = self.cgcontexts.get_mut(&ctx) {
+            c.fill = rgba;
+        }
+    }
+
+    pub fn cg_context_fill_rect(&mut self, ctx: u64, rect: [f64; 4]) {
+        let (rect, fill) = match (
+            self.ctx_transform_rect(ctx, rect),
+            self.cgcontexts.get(&ctx),
+        ) {
+            (Some(r), Some(c)) => (r, c.fill),
+            _ => return,
+        };
+        if let Some(c) = self.cgcontexts.get_mut(&ctx) {
+            c.ops.push(DrawOp::Fill { rect, rgba: fill });
+        }
+        self.ca_dirty = true;
+    }
+
+    pub fn cg_context_clear_rect(&mut self, ctx: u64, rect: [f64; 4]) {
+        let Some(rect) = self.ctx_transform_rect(ctx, rect) else {
+            return;
+        };
+        if let Some(c) = self.cgcontexts.get_mut(&ctx) {
+            c.ops.push(DrawOp::Clear { rect });
+        }
+        self.ca_dirty = true;
+    }
+
+    pub fn cg_context_draw_image(&mut self, ctx: u64, rect: [f64; 4], image: u64) {
+        let Some(rect) = self.ctx_transform_rect(ctx, rect) else {
+            return;
+        };
+        if let Some(c) = self.cgcontexts.get_mut(&ctx) {
+            c.ops.push(DrawOp::Image { rect, image });
+        }
+        self.ca_dirty = true;
+    }
+
+    pub fn cg_context_save_gstate(&mut self, ctx: u64) {
+        if let Some(c) = self.cgcontexts.get_mut(&ctx) {
+            c.gstate_stack.push((c.fill, c.transform));
+        }
+    }
+
+    pub fn cg_context_restore_gstate(&mut self, ctx: u64) {
+        if let Some(c) = self.cgcontexts.get_mut(&ctx)
+            && let Some((fill, transform)) = c.gstate_stack.pop()
+        {
+            c.fill = fill;
+            c.transform = transform;
+        }
+    }
+
+    pub fn cg_context_concat_transform(&mut self, ctx: u64, m: [f64; 6]) {
+        if let Some(c) = self.cgcontexts.get_mut(&ctx) {
+            c.transform = affine_concat(&c.transform, &m);
+        }
+    }
+
+    pub fn ct_font_create(&mut self, name_obj: u64, size: f64) -> Option<u64> {
+        let name = self
+            .cfstring_store
+            .get(&name_obj)
+            .cloned()
+            .unwrap_or_default();
+        let kind = crate::font::FontKind::from_name(&name);
+        let object = self.token_object("CTFont", 16)?;
+        self.ct_fonts.insert(object, (kind, size));
+        Some(object)
+    }
+
+    pub fn cf_dictionary_create(&mut self) -> Option<u64> {
+        let object = self.token_object("CFDictionary", 16)?;
+        self.cf_dictionaries.insert(object, BTreeMap::new());
+        Some(object)
+    }
+
+    pub fn cf_dictionary_set(&mut self, dict: u64, key: u64, value: u64) {
+        if let Some(d) = self.cf_dictionaries.get_mut(&dict) {
+            d.insert(key, value);
+        }
+    }
+
+    pub fn cf_attributed_string_create(&mut self, string_obj: u64, attrs: u64) -> Option<u64> {
+        let text = self.cfstring_store.get(&string_obj)?.clone();
+        // Resolve font (kind+size) from the attributes dictionary:
+        // any value that is a known CTFont supplies both.
+        let mut found = (crate::font::FontKind::SfPro, 0.0f64);
+        if let Some(dict) = self.cf_dictionaries.get(&attrs) {
+            for value in dict.values() {
+                if let Some(f) = self.ct_fonts.get(value) {
+                    found = *f;
+                    break;
+                }
+            }
+        }
+        let object = self.token_object("CFAttributedString", 16)?;
+        self.ct_attrstrings.insert(object, (text, found.0, found.1));
+        Some(object)
+    }
+
+    pub fn ct_line_create(&mut self, attr_string: u64) -> Option<u64> {
+        if !self.ct_attrstrings.contains_key(&attr_string) {
+            return None;
+        }
+        let object = self.token_object("CTLine", 16)?;
+        self.ct_lines.insert(object, attr_string);
+        Some(object)
+    }
+
+    pub fn ct_line_draw(&mut self, line: u64, ctx: u64) {
+        let attr = match self.ct_lines.get(&line) {
+            Some(a) => *a,
+            None => return,
+        };
+        let (text, font, size) = match self.ct_attrstrings.get(&attr) {
+            Some(v) => v.clone(),
+            None => return,
+        };
+        let Some(c) = self.cgcontexts.get_mut(&ctx) else {
+            return;
+        };
+        let (x, y) = (c.transform[4], c.transform[5]);
+        let rgba = c.fill;
+        c.ops.push(DrawOp::Text {
+            text,
+            size: if size > 0.0 { size } else { 12.0 },
+            rgba,
+            x,
+            y,
+            font,
+        });
+        self.ca_dirty = true;
+    }
+
+    fn make_uifont(&mut self, class_va: u64, kind: crate::font::FontKind, size: f64) -> u64 {
+        match self.alloc_object(class_va) {
+            Some(object) => {
+                self.uifonts.insert(object, (kind, size));
+                object
+            }
+            None => 0,
+        }
+    }
+
+    /// Text of a CFString/NSString object (cfstring store first,
+    /// then the canonical NSString layout {isa, refcount, bytes*, len}).
+    pub fn string_object_text(&self, object: u64) -> String {
+        if let Some(s) = self.cfstring_store.get(&object) {
+            return s.clone();
+        }
+        let Ok(buf) = self.memory.read_u64(object + 16) else {
+            return String::new();
+        };
+        let Ok(len) = self.memory.read_u64(object + 24) else {
+            return String::new();
+        };
+        let Ok(len) = usize::try_from(len) else {
+            return String::new();
+        };
+        match self.memory.read_bytes(buf, len) {
+            Ok(bytes) => String::from_utf8_lossy(&bytes).into_owned(),
+            Err(_) => String::new(),
+        }
+    }
+
+    pub fn objc_msg_send(
+        &mut self,
+        receiver: u64,
+        selector_va: u64,
+        is_super: bool,
+        fp_args: [f64; 4],
+        sret: u64,
+        arg2: u64,
+    ) -> u64 {
+        let Some(selector) = self.memory.read_cstring(selector_va) else {
+            return 0;
+        };
+        if selector.is_empty() {
+            return 0;
+        }
+        let receiver = if is_super {
+            self.memory.read_u64(receiver).unwrap_or(0)
+        } else {
+            receiver
+        };
+        if receiver == 0 {
+            return 0;
+        }
+        match selector.as_str() {
+            "alloc" => self.alloc_object(receiver).unwrap_or(0),
+            "init" | "retain" | "autorelease" => receiver,
+            "release" => 0,
+            "class" => self.memory.read_u64(receiver).unwrap_or(0),
+            "stringForKey:" | "objectForKey:" | "arrayForKey:" | "dictionaryForKey:"
+                if self.user_defaults_singleton == Some(receiver) =>
+            {
+                // No defaults have been written to the store yet.
+                0
+            }
+            "boolForKey:" | "integerForKey:" | "doubleForKey:" | "floatForKey:"
+                if self.user_defaults_singleton == Some(receiver) =>
+            {
+                0
+            }
+            "standardUserDefaults"
+                if self.class_name(receiver).as_deref() == Some("NSUserDefaults") =>
+            {
+                if let Some(singleton) = self.user_defaults_singleton {
+                    singleton
+                } else {
+                    match self.alloc_object(receiver) {
+                        Some(object) => {
+                            self.user_defaults_singleton = Some(object);
+                            object
+                        }
+                        None => 0,
+                    }
+                }
+            }
+            "systemFontOfSize:" | "boldSystemFontOfSize:" | "italicSystemFontOfSize:"
+                if self.class_name(receiver).as_deref() == Some("UIFont") =>
+            {
+                self.make_uifont(receiver, crate::font::FontKind::SfPro, fp_args[0])
+            }
+            "monospacedSystemFontOfSize:weight:"
+                if self.class_name(receiver).as_deref() == Some("UIFont") =>
+            {
+                self.make_uifont(receiver, crate::font::FontKind::SfMono, fp_args[0])
+            }
+            "fontWithName:size:" if self.class_name(receiver).as_deref() == Some("UIFont") => {
+                let name = self.string_object_text(arg2);
+                let kind = crate::font::FontKind::from_name(&name);
+                self.make_uifont(receiver, kind, fp_args[0])
+            }
+            "pointSize" => self
+                .uifonts
+                .get(&receiver)
+                .map(|(_, size)| size.to_bits())
+                .unwrap_or(0),
+            "layer" => self.layer_for_view(receiver).unwrap_or(0),
+            "setFrame:" => {
+                self.ca_node(receiver).frame = fp_args;
+                self.ca_sync_layer(receiver);
+                receiver
+            }
+            "setBounds:" => {
+                let node = self.ca_node(receiver);
+                node.frame[2] = fp_args[2];
+                node.frame[3] = fp_args[3];
+                self.ca_sync_layer(receiver);
+                receiver
+            }
+            "setPosition:" => {
+                let node = self.ca_node(receiver);
+                node.frame[0] = fp_args[0];
+                node.frame[1] = fp_args[1];
+                self.ca_sync_layer(receiver);
+                receiver
+            }
+            "setBackgroundColor:" => {
+                self.ca_node(receiver).background_color = Some(arg2);
+                self.ca_sync_layer(receiver);
+                receiver
+            }
+            "setBorderColor:" => {
+                self.ca_node(receiver).border_color = Some(arg2);
+                receiver
+            }
+            "setBorderWidth:" => {
+                self.ca_node(receiver).border_width = fp_args[0];
+                receiver
+            }
+            "setContents:" => {
+                self.ca_node(receiver).contents = Some(arg2);
+                receiver
+            }
+            "setOpacity:" => {
+                self.ca_node(receiver).opacity = fp_args[0];
+                receiver
+            }
+            "setCornerRadius:" => {
+                self.ca_node(receiver).corner_radius = fp_args[0];
+                receiver
+            }
+            "setHidden:" => {
+                self.ca_node(receiver).hidden = arg2 & 1 != 0;
+                receiver
+            }
+            "setNeedsDisplay" | "setNeedsDisplayInRect:" => {
+                self.ca_dirty = true;
+                receiver
+            }
+            "addSublayer:"
+            | "addSubview:"
+            | "insertSublayer:atIndex:"
+            | "insertSubview:atIndex:" => {
+                let child = arg2;
+                if child != 0 {
+                    self.ca_node(child).parent = Some(receiver);
+                    let siblings = &mut self.ca_node(receiver).children;
+                    if !siblings.contains(&child) {
+                        siblings.push(child);
+                    }
+                }
+                receiver
+            }
+            "removeFromSuperview" | "removeFromSuperlayer" => {
+                let parent = self.ca_node(receiver).parent.take();
+                if let Some(p) = parent {
+                    self.ca_node(p).children.retain(|c| *c != receiver);
+                }
+                receiver
+            }
+            "addToRunLoop:forMode:" => {
+                self.displaylink_set_active(receiver, true);
+                receiver
+            }
+            "start" => {
+                self.displaylink_set_active(receiver, true);
+                receiver
+            }
+            "stop" => {
+                self.displaylink_set_active(receiver, false);
+                receiver
+            }
+            "setPaused:" => {
+                self.displaylink_set_active(receiver, arg2 & 1 == 0);
+                receiver
+            }
+            "frame" | "bounds" => {
+                if sret == 0 {
+                    0
+                } else {
+                    let frame = self
+                        .ca_nodes
+                        .get(&receiver)
+                        .map(|n| n.frame)
+                        .unwrap_or([0.0; 4]);
+                    for (i, v) in frame.iter().enumerate() {
+                        self.memory
+                            .write_u64(sret + (i as u64) * 8, v.to_bits())
+                            .ok();
+                    }
+                    sret
+                }
+            }
+            _ => 0,
+        }
+    }
+
+    pub fn alloc_object(&mut self, class_va: u64) -> Option<u64> {
+        let size = self.class_instance_size(class_va);
+        let object = self.alloc(size, 8)?;
+        self.memory.write_u64(object, class_va).ok()?;
+        Some(object)
+    }
+
+    pub fn lookup_class(&self, name: &str) -> Option<u64> {
+        self.external_classes.get(name).copied()
+    }
+
+    /// Find a method IMP by selector name walking method lists up the
+    /// superclass chain. Returns `(imp_va, selector_string_va)`.
+    pub fn find_imp(&self, class_va: u64, selector: &str) -> Option<(u64, u64)> {
+        let mut cur = class_va;
+        for _ in 0..32 {
+            let data_bits = self.memory.read_u64(cur + 32).ok()?;
+            let data_ptr = data_bits & !3;
+            if data_ptr != 0 {
+                let methods = self.memory.read_u64(data_ptr + 32).unwrap_or(0);
+                if methods != 0 {
+                    let entsize_raw = self.memory.read_u32(methods).unwrap_or(0);
+                    let count = self.memory.read_u32(methods + 4).unwrap_or(0).min(4096);
+                    // METHOD_LIST_IS_RELATIVE is the high bit (0x8000_0000);
+                    // the low bits hold the entry size (12 relative / 24 absolute).
+                    let relative = entsize_raw & 0x8000_0000 != 0;
+                    let stride: u64 = if relative { 12 } else { 24 };
+                    for i in 0..u64::from(count) {
+                        let entry = methods + 8 + i * stride;
+                        let (sel_va, imp_va) = if relative {
+                            let name_off = i64::from(self.memory.read_u32(entry).ok()? as i32);
+                            let imp_off = i64::from(self.memory.read_u32(entry + 8).ok()? as i32);
+                            // The name offset lands on a selref slot whose
+                            // (fixup-resolved) contents are the selector string.
+                            let selref_va = entry.wrapping_add(name_off as u64);
+                            let sel_va = self.memory.read_u64(selref_va).unwrap_or(0);
+                            (sel_va, (entry + 8).wrapping_add(imp_off as u64))
+                        } else {
+                            (
+                                self.memory.read_u64(entry).ok()?,
+                                self.memory.read_u64(entry + 16).ok()?,
+                            )
+                        };
+                        if self.memory.read_cstring(sel_va).as_deref() == Some(selector) {
+                            return Some((imp_va, sel_va));
+                        }
+                    }
+                }
+            }
+            let superclass = self.memory.read_u64(cur + 8).unwrap_or(0);
+            if superclass == 0 {
+                break;
+            }
+            cur = superclass;
+        }
+        None
+    }
+
+    /// Value a guest 8-byte load from a bind slot should observe: the
+    /// trampoline address for function symbols, a fabricated class for
+    /// class/metaclass symbols, and 0 for other data symbols.
+    pub fn bind_load_value(&mut self, slot: u64) -> Option<u64> {
+        let bind = self.binds.get(&slot)?.clone();
+        if !is_data_symbol(&bind.symbol) {
+            // TLS descriptor storage slots start out pointing at
+            // __tlv_bootstrap; once bootstrapped they hold the real
+            // storage pointer.
+            if bind.symbol == "__tlv_bootstrap"
+                && let Some(&block) = self.tlv_storage.get(&slot)
+            {
+                return Some(block);
+            }
+            return self.trampolines.get(&slot).copied();
+        }
+        if let Some(name) = bind.symbol.strip_prefix("_OBJC_CLASS_$_") {
+            self.external_class(name)
+        } else if let Some(name) = bind.symbol.strip_prefix("_OBJC_METACLASS_$_") {
+            let class = self.external_class(name)?;
+            self.memory.read_u64(class).ok()
+        } else if bind.symbol.starts_with("_OBJC_IVAR_$_") {
+            Some(0)
+        } else if let Some(&va) = self.data_bindings.get(&slot) {
+            Some(va)
+        } else if bind.symbol.ends_with("__swiftEmptyArrayStorage") {
+            // libswiftCore's empty `_ArrayBuffer` singleton: static
+            // refcount, `isa` = ArrayBuffer metadata, count 0 at +16,
+            // bridged capacity word 1 (capacity 0, uniquely referenced)
+            // at +24, elements (none) at +32.
+            let va = self.alloc(64, 8)?;
+            self.data_bindings.insert(slot, va);
+            let isa = self.metadata_record(b"$sSaB0V");
+            self.memory.write_u64(va, isa).ok();
+            // Static singleton: immortal InlineRefCounts word.
+            self.memory
+                .write_u64(va + 8, (1u64 << 63) | (2u64 << 33) | 0xFFFF_FFFF)
+                .ok();
+            self.memory.write_u64(va + 24, 1).ok();
+            Some(va)
+        } else {
+            let va = self.alloc(64, 8)?;
+            self.data_bindings.insert(slot, va);
+            if bind.symbol.ends_with("_CGAffineTransformIdentity") {
+                for (i, v) in [1.0f64, 0.0, 0.0, 1.0, 0.0, 0.0].iter().enumerate() {
+                    self.memory.write_u64(va + (i as u64) * 8, v.to_bits()).ok();
+                }
+            }
+            Some(va)
+        }
+    }
+
+    pub fn trampoline_info(&self, pc: u64) -> Option<(String, String)> {
+        let (start, end) = self.island_range;
+        if pc < start || pc >= end {
+            return None;
+        }
+        self.trampoline_symbols
+            .get(&pc)
+            .map(|bind| (bind.symbol.clone(), bind.library.clone()))
+    }
+
+    /// `__availability_version_check`: `count` entries of
+    /// `{platform, packedVersion}` pairs at `versions_ptr`
+    /// (`packedVersion = major<<16 | minor<<8 | patch`). Returns 1 when
+    /// every iOS (platform 2) entry is at most the emulated iOS 17.0.0.
+    pub fn availability_check(&self, count: u64, versions_ptr: u64) -> u64 {
+        if count == 0 || count > 16 {
+            return 0;
+        }
+        for i in 0..count {
+            let base = versions_ptr + i * 8;
+            let Ok(platform) = self.memory.read_u32(base) else {
+                return 0;
+            };
+            let Ok(version) = self.memory.read_u32(base + 4) else {
+                return 0;
+            };
+            if platform == 2 && version > (17 << 16) {
+                return 0;
+            }
+        }
+        1
+    }
+
+    /// Decode a binary typeref mangling stream: symbolic references
+    /// (kind byte 0x01 direct / 0x02 indirect, followed by a
+    /// little-endian i32 offset added to the payload field address)
+    /// naming nominal descriptors. Returns the decoded type name
+    /// (`Nominal<Arg, ...>`) and the generic argument count, or `None`
+    /// when the stream carries no resolvable reference.
+    fn decode_symbolic_type(&self, bytes: &[u8], name_ptr: u64) -> Option<(String, usize)> {
+        let mut refs: Vec<String> = Vec::new();
+        let mut i = 0usize;
+        while i + 4 < bytes.len() {
+            let kind = bytes[i];
+            if (1..=8).contains(&kind) {
+                let payload =
+                    i32::from_le_bytes([bytes[i + 1], bytes[i + 2], bytes[i + 3], bytes[i + 4]]);
+                let field_va = name_ptr + i as u64 + 1;
+                let target = field_va.wrapping_add(i64::from(payload) as u64);
+                let resolved = if kind == 0x02 {
+                    self.binds
+                        .get(&target)
+                        .and_then(|bind| parse_nominal_name(&bind.symbol))
+                } else if kind == 0x01 {
+                    let rel = self.memory.read_u32(target + 8).ok()? as i32;
+                    let name_va = (target + 8).wrapping_add(i64::from(rel) as u64);
+                    self.memory.read_cstring(name_va)
+                } else {
+                    None
+                };
+                if let Some(name) = resolved {
+                    refs.push(name);
+                }
+                i += 5;
+                continue;
+            }
+            i += 1;
+        }
+        let (first, rest) = refs.split_first()?;
+        let type_name = if rest.is_empty() {
+            first.clone()
+        } else {
+            format!("{}<{}>", first, rest.join(", "))
+        };
+        Some((type_name, rest.len()))
+    }
+
+    /// `_swift_getTypeByMangledNameInContext`: extract an Objective-C type
+    /// (`So<length><name>C`) from the mangled bytes and return its
+    /// fabricated external class, or 0 when no such type encodes.
+    pub fn type_by_mangled_name(&mut self, name_ptr: u64, len: u64) -> u64 {
+        let Ok(count) = usize::try_from(len) else {
+            return 0;
+        };
+        let Some(bytes) = self.memory.read_bytes(name_ptr, count).ok() else {
+            return 0;
+        };
+        let mut i = 0;
+        while i + 2 < bytes.len() {
+            if &bytes[i..i + 2] == b"So" {
+                let mut j = i + 2;
+                let mut name_len: usize = 0;
+                let mut digits = 0usize;
+                while j < bytes.len() && bytes[j].is_ascii_digit() {
+                    name_len = name_len * 10 + usize::from(bytes[j] - b'0');
+                    j += 1;
+                    digits += 1;
+                }
+                if digits > 0
+                    && name_len > 0
+                    && j + name_len < bytes.len()
+                    && bytes[j + name_len] == b'C'
+                    && let Ok(name) = std::str::from_utf8(&bytes[j..j + name_len])
+                {
+                    return self.external_class(name).unwrap_or(0);
+                }
+            }
+            i += 1;
+        }
+        // Binary typeref stream with symbolic references: decode the
+        // nominal type (first reference) and generic argument count
+        // (remaining references), cache the record by decoded name,
+        // and stamp the pattern field count (superclass + flags +
+        // generic arguments) at +0x10, the word guest instantiation
+        // helpers read before copying fields from +0x20.
+        if let Some((type_name, arg_count)) = self.decode_symbolic_type(&bytes, name_ptr) {
+            let va = self.metadata_record(type_name.as_bytes());
+            if va != 0 {
+                self.memory.write_u64(va + 0x10, 2 + arg_count as u64).ok();
+            }
+            return va;
+        }
+        // Non-ObjC type: return a cached metadata record (see
+        // `metadata_record` for the layout).
+        self.metadata_record(&bytes)
+    }
+
+    /// Cached fabricated type-metadata record for an opaque key: a
+    /// 16-byte template (instantiation trampoline at +8) followed by a
+    /// 72-byte allocation whose first word points back at the template;
+    /// the record address is `base + 8`, so `[record-8]` is the template.
+    fn metadata_record(&mut self, key: &[u8]) -> u64 {
+        if let Some(&va) = self.type_metadata_cache.get(key) {
+            return va;
+        }
+        let Some(template) = self.alloc(16, 8) else {
+            return 0;
+        };
+        self.memory
+            .write_u64(template + 8, self.instantiate_trampoline)
+            .ok();
+        let Some(base) = self.alloc(72, 8) else {
+            return 0;
+        };
+        self.memory.write_u64(base, template).ok();
+        let va = base + 8;
+        self.type_metadata_cache.insert(key.to_vec(), va);
+        va
+    }
+
+    /// `_swift_getWitnessTable`: cached 32-byte witness-table allocation
+    /// keyed by (protocol, type); null/unmapped arguments return 0.
+    pub fn swift_get_witness_table(&mut self, protocol_va: u64, type_va: u64) -> u64 {
+        if protocol_va == 0
+            || type_va == 0
+            || self.memory.read_u64(protocol_va).is_err()
+            || self.memory.read_u64(type_va).is_err()
+        {
+            return 0;
+        }
+        if let Some(&table) = self.witness_tables.get(&(protocol_va, type_va)) {
+            return table;
+        }
+        let Some(table) = self.alloc(32, 8) else {
+            return 0;
+        };
+        self.witness_tables.insert((protocol_va, type_va), table);
+        table
+    }
+
+    /// `_swift_initStaticObject(object)`: stamps the immortal
+    /// InlineRefCounts word at object+8 (official HeapObject layout:
+    /// metadata at +0, refcounts at +8) and returns the object
+    /// unchanged. A null object returns 0.
+    pub fn swift_init_static_object(&mut self, object: u64) -> u64 {
+        if object == 0 {
+            return 0;
+        }
+        // Immortal: UseSlowRC | StrongExtra=2 | low32 all ones.
+        self.memory
+            .write_u64(object + 8, (1u64 << 63) | (2u64 << 33) | 0xFFFF_FFFF)
+            .ok();
+        object
+    }
+
+    /// `_swift_allocObject(metadata, size, alignMask)`: allocates
+    /// `size + 16` zeroed bytes with alignment `alignMask + 1` clamped to
+    /// [8, 4096], stamps the metadata pointer at `base+0` and the new
+    /// InlineRefCounts word (strongExtra=0, unowned=1 → 3) at `base + 8`,
+    /// and returns the base. Zero metadata returns 0.
+    pub fn swift_alloc_object(&mut self, metadata: u64, size: u64, align_mask: u64) -> u64 {
+        if metadata == 0 {
+            return 0;
+        }
+        let Some(total) = size.checked_add(16) else {
+            return 0;
+        };
+        let align = align_mask.wrapping_add(1).clamp(8, 4096);
+        let Some(base) = self.alloc(total, align) else {
+            return 0;
+        };
+        self.memory.write_u64(base, metadata).ok();
+        self.memory.write_u64(base + 8, 3).ok();
+        base
+    }
+
+    /// `sysctlbyname(name, oldp, oldlenp)`: size-query semantics.
+    /// Returns 0 on success and `u64::MAX` (-1) on error.
+    pub fn sysctlbyname(&mut self, name_ptr: u64, oldp: u64, oldlenp: u64) -> u64 {
+        let Some(name) = self.memory.read_cstring(name_ptr) else {
+            return u64::MAX;
+        };
+        let data: Vec<u8> = match name.as_str() {
+            "hw.machine" => b"arm64\0".to_vec(),
+            "hw.model" => b"iPhone15,2\0".to_vec(),
+            "hw.ncpu" => 8u32.to_le_bytes().to_vec(),
+            "hw.memsize" => (8u64 << 30).to_le_bytes().to_vec(),
+            "kern.osversion" => b"21A320\0".to_vec(),
+            _ => return u64::MAX,
+        };
+        let needed = data.len() as u64;
+        let capacity = if oldlenp == 0 {
+            needed
+        } else {
+            match self.memory.read_u64(oldlenp) {
+                Ok(v) => v,
+                Err(_) => return u64::MAX,
+            }
+        };
+        if oldp == 0 {
+            if oldlenp != 0 && self.memory.write_u64(oldlenp, needed).is_err() {
+                return u64::MAX;
+            }
+            return 0;
+        }
+        if capacity < needed {
+            if oldlenp != 0 {
+                self.memory.write_u64(oldlenp, needed).ok();
+            }
+            return u64::MAX;
+        }
+        if self.memory.write_bytes(oldp, &data).is_err() {
+            return u64::MAX;
+        }
+        if oldlenp != 0 && self.memory.write_u64(oldlenp, needed).is_err() {
+            return u64::MAX;
+        }
+        0
+    }
+
+    /// `Array._allocateBufferUninitialized(minimumCapacity)`:
+    /// `_ArrayBuffer` layout — metadata at +0, InlineRefCounts word
+    /// (3 for a new uniquely-referenced buffer) at +8, count word
+    /// (0) at +16, bridged capacity word `(capacity << 1) | 1` at +24,
+    /// elements at +32. Element size comes from the element metadata's
+    /// `instanceSize` (fallback 8). Zero metadata returns 0.
+    pub fn swift_allocate_buffer_uninitialized(&mut self, capacity: u64, metadata: u64) -> u64 {
+        if metadata == 0 {
+            return 0;
+        }
+        let elem_size = self.class_instance_size(metadata);
+        let Some(total) = capacity
+            .checked_mul(elem_size)
+            .and_then(|n| n.checked_add(32))
+        else {
+            return 0;
+        };
+        let Some(base) = self.alloc(total, 8) else {
+            return 0;
+        };
+        self.memory.write_u64(base, metadata).ok();
+        self.memory.write_u64(base + 8, 3).ok();
+        self.memory.write_u64(base + 24, (capacity << 1) | 1).ok();
+        base
+    }
+
+    /// Decode a stub's `adrp`+`ldr` pair to its GOT slot and resolve it.
+    pub fn resolve_stub(&self, stub_addr: u64) -> (String, String) {
+        let unknown = || ("<unknown>".to_string(), "<unknown>".to_string());
+        let Ok(w0) = self.memory.read_u32(stub_addr) else {
+            return unknown();
+        };
+        let Ok(w1) = self.memory.read_u32(stub_addr + 4) else {
+            return unknown();
+        };
+        if w0 & 0x9F00_0000 != 0x9000_0000 {
+            return unknown();
+        }
+        let imm_lo = i64::from((w0 >> 29) & 0x3);
+        let imm_hi = i64::from((w0 >> 5) & 0x7_FFFF);
+        let mut imm = (imm_hi << 2) | imm_lo;
+        if imm & (1 << 20) != 0 {
+            imm -= 1 << 21;
+        }
+        let page = (stub_addr & !0xFFF).wrapping_add((imm << 12) as u64);
+        // ldr Xt, [Xn, #imm12] (unsigned 64-bit immediate)
+        if w1 & 0xFFC0_0000 != 0xF940_0000 {
+            return unknown();
+        }
+        let got = page + (u64::from((w1 >> 10) & 0xFFF) << 3);
+        match self.binds.get(&got) {
+            Some(info) => (info.symbol.clone(), info.library.clone()),
+            None => unknown(),
+        }
+    }
+
+    /// Whether `pc` lies in any loaded image's `__stubs` section.
+    pub fn in_stub_range(&self, pc: u64) -> bool {
+        self.stub_ranges
+            .iter()
+            .any(|(start, end, _)| pc >= *start && pc < *end)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{
+        CaNode, displaylink_due, flatten_nodes, parse_nominal_name, repair_utf8, timer_next_fire,
+    };
+    use std::collections::BTreeMap;
+
+    #[test]
+    fn nominal_names_from_descriptor_symbols() {
+        assert_eq!(
+            parse_nominal_name("_$ss23_ContiguousArrayStorageCMn").as_deref(),
+            Some("_ContiguousArrayStorage")
+        );
+        assert_eq!(
+            parse_nominal_name("_$ss6UInt32VMn").as_deref(),
+            Some("UInt32")
+        );
+        assert_eq!(
+            parse_nominal_name("_$s7Stremio16DeepLinkDelegatePMn").as_deref(),
+            Some("DeepLinkDelegate")
+        );
+        assert_eq!(parse_nominal_name("_swift_allocObject"), None);
+        assert_eq!(parse_nominal_name("_$ss5Int32V").as_deref(), Some("Int32"));
+    }
+
+    #[test]
+    fn utf8_repair_cases() {
+        assert_eq!(repair_utf8(b"en-US"), (b"en-US".to_vec(), false));
+        assert_eq!(
+            repair_utf8(&[0x61, 0xFF, 0x62]),
+            (vec![0x61, 0xEF, 0xBF, 0xBD, 0x62], true)
+        );
+        assert_eq!(
+            repair_utf8("héllo".as_bytes()),
+            ("héllo".as_bytes().to_vec(), false)
+        );
+        assert_eq!(
+            repair_utf8(&[0xE2, 0x82]),
+            (vec![0xEF, 0xBF, 0xBD, 0xEF, 0xBF, 0xBD], true)
+        );
+    }
+
+    #[test]
+    fn flatten_accumulates_offsets_and_opacity() {
+        let mut nodes: BTreeMap<u64, CaNode> = BTreeMap::new();
+        let mut colors: BTreeMap<u64, [f64; 4]> = BTreeMap::new();
+        colors.insert(9, [1.0, 0.0, 0.0, 0.5]);
+        let root = CaNode {
+            frame: [0.0, 0.0, 400.0, 800.0],
+            background_color: Some(9),
+            opacity: 0.5,
+            children: vec![2],
+            ..CaNode::default()
+        };
+        nodes.insert(1, root);
+        let child = CaNode {
+            frame: [10.0, 20.0, 100.0, 50.0],
+            background_color: Some(9),
+            parent: Some(1),
+            ..CaNode::default()
+        };
+        nodes.insert(2, child);
+        let rects = flatten_nodes(&nodes, &colors, &BTreeMap::new(), &BTreeMap::new());
+        assert_eq!(rects.len(), 2);
+        assert_eq!(rects[0].rgba, [1.0, 0.0, 0.0, 0.25]);
+        assert_eq!((rects[1].x, rects[1].y), (10.0, 20.0));
+        assert_eq!(rects[1].rgba[3], 0.25);
+    }
+
+    #[test]
+    fn timer_and_displaylink_due_logic() {
+        assert_eq!(timer_next_fire(1.0, 0.0, 2.0), None);
+        assert_eq!(timer_next_fire(1.0, 0.5, 1.2), Some(1.5));
+        assert_eq!(timer_next_fire(1.0, 0.5, 3.7), Some(4.0));
+        assert!(displaylink_due(1.0, 1.02));
+        assert!(!displaylink_due(1.0, 1.001));
+    }
+}

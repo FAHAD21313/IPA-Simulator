@@ -1,0 +1,129 @@
+{
+  "calls": [
+    {
+      "index": 1,
+      "kind": "stub-import",
+      "symbol": "_objc_opt_self",
+      "library": "/usr/lib/libobjc.A.dylib",
+      "return_policy": "implemented",
+      "stub": "0x100000440",
+      "pc": "0x100000408",
+      "registers": {
+        "x0": "0x100004100",
+        "x1": "0x0",
+        "x2": "0x0",
+        "x3": "0x0",
+        "x4": "0x0",
+        "x5": "0x0",
+        "x6": "0x0",
+        "x7": "0x0"
+      },
+      "sp": "0x100108000",
+      "lr": "0x10000040c"
+    },
+    {
+      "index": 2,
+      "kind": "stub-import",
+      "symbol": "_$s5UIKit17UIApplicationMainys5Int32VAD_SpySpys4Int8VGGSgSSSgAJtF",
+      "library": "/usr/lib/swift/libswiftUIKit.dylib",
+      "return_policy": "host-window",
+      "stub": "0x10000044c",
+      "pc": "0x100000418",
+      "registers": {
+        "x0": "0x100004100",
+        "x1": "0x0",
+        "x2": "0x0",
+        "x3": "0x0",
+        "x4": "0x100004280",
+        "x5": "0x11",
+        "x6": "0x0",
+        "x7": "0x0"
+      },
+      "sp": "0x100108000",
+      "lr": "0x10000041c"
+    },
+    {
+      "index": 3,
+      "kind": "stub-import",
+      "symbol": "_hello_after",
+      "library": "/usr/lib/libSystem.B.dylib",
+      "return_policy": "zero",
+      "stub": "0x100000458",
+      "pc": "0x100000490",
+      "registers": {
+        "x0": "0x100004100",
+        "x1": "0x100004360",
+        "x2": "0x100108200",
+        "x3": "0x0",
+        "x4": "0x100004280",
+        "x5": "0x11",
+        "x6": "0x0",
+        "x7": "0x0"
+      },
+      "sp": "0x100107ff0",
+      "lr": "0x100000494"
+    },
+    {
+      "index": 4,
+      "kind": "stub-import",
+      "symbol": "_hello_after2",
+      "library": "/usr/lib/libSystem.B.dylib",
+      "return_policy": "zero",
+      "stub": "0x100000464",
+      "pc": "0x10000049c",
+      "registers": {
+        "x0": "0x1001081d8",
+        "x1": "0x100004360",
+        "x2": "0x100108200",
+        "x3": "0x0",
+        "x4": "0x100004280",
+        "x5": "0x11",
+        "x6": "0x0",
+        "x7": "0x0"
+      },
+      "sp": "0x100107ff0",
+      "lr": "0x1000004a0"
+    },
+    {
+      "index": 5,
+      "kind": "stub-import",
+      "symbol": "_hello_after",
+      "library": "/usr/lib/libSystem.B.dylib",
+      "return_policy": "zero",
+      "stub": "0x100000458",
+      "pc": "0x100000420",
+      "registers": {
+        "x0": "0x0",
+        "x1": "0x0",
+        "x2": "0x0",
+        "x3": "0x0",
+        "x4": "0x100004280",
+        "x5": "0x11",
+        "x6": "0x0",
+        "x7": "0x0"
+      },
+      "sp": "0x100108000",
+      "lr": "0x100000424"
+    },
+    {
+      "index": 6,
+      "kind": "svc",
+      "immediate": "0x80",
+      "pc": "0x100000424",
+      "registers": {
+        "x0": "0x0",
+        "x1": "0x0",
+        "x2": "0x0",
+        "x3": "0x0",
+        "x4": "0x100004280",
+        "x5": "0x11",
+        "x6": "0x0",
+        "x7": "0x0"
+      },
+      "sp": "0x100108000",
+      "lr": "0x100000424"
+    }
+  ],
+  "stop_reason": "svc",
+  "instructions_executed": 20
+}

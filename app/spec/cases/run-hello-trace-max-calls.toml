@@ -1,0 +1,10 @@
+bin.name = "ipa-simulator"
+args = [
+  "run",
+  "--trace",
+  "--max-calls",
+  "1",
+  "hello-trace.ipa",
+]
+status.code = 0
+fs.sandbox = true

@@ -1,0 +1,48 @@
+{
+  "calls": [
+    {
+      "index": 1,
+      "kind": "stub-import",
+      "symbol": "_objc_retain",
+      "library": "/usr/lib/libobjc.A.dylib",
+      "return_policy": "identity",
+      "stub": "0x100000420",
+      "pc": "0x100000404",
+      "registers": {
+        "x0": "0x12c",
+        "x1": "0x0",
+        "x2": "0x0",
+        "x3": "0x0",
+        "x4": "0x0",
+        "x5": "0x0",
+        "x6": "0x0",
+        "x7": "0x0"
+      },
+      "sp": "0x100108000",
+      "lr": "0x100000408"
+    },
+    {
+      "index": 2,
+      "kind": "stub-import",
+      "symbol": "_exit",
+      "library": "/usr/lib/libSystem.B.dylib",
+      "return_policy": "never-return",
+      "stub": "0x10000042c",
+      "pc": "0x100000408",
+      "registers": {
+        "x0": "0x12c",
+        "x1": "0x0",
+        "x2": "0x0",
+        "x3": "0x0",
+        "x4": "0x0",
+        "x5": "0x0",
+        "x6": "0x0",
+        "x7": "0x0"
+      },
+      "sp": "0x100108000",
+      "lr": "0x10000040c"
+    }
+  ],
+  "stop_reason": "exit",
+  "instructions_executed": 3
+}

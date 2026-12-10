@@ -1,0 +1,86 @@
+trace:
+  1. stub-import _CFRunLoopGetMain (/System/Library/Frameworks/CoreFoundation.framework/CoreFoundation)
+     return_policy: implemented
+     stub: 0x100000480
+     pc: 0x100000400
+     x0: 0x0
+     x1: 0x0
+     x2: 0x0
+     x3: 0x0
+     x4: 0x0
+     x5: 0x0
+     x6: 0x0
+     x7: 0x0
+     sp: 0x100108000
+     lr: 0x100000404
+  2. stub-import _CFRunLoopAddSource (/System/Library/Frameworks/CoreFoundation.framework/CoreFoundation)
+     return_policy: implemented
+     stub: 0x10000048c
+     pc: 0x100000414
+     x0: 0x100108000
+     x1: 0x1234
+     x2: 0x0
+     x3: 0x0
+     x4: 0x0
+     x5: 0x0
+     x6: 0x0
+     x7: 0x0
+     sp: 0x100108000
+     lr: 0x100000418
+  3. stub-import _CFRunLoopStop (/System/Library/Frameworks/CoreFoundation.framework/CoreFoundation)
+     return_policy: implemented
+     stub: 0x100000498
+     pc: 0x10000041c
+     x0: 0x100108000
+     x1: 0x1234
+     x2: 0x0
+     x3: 0x0
+     x4: 0x0
+     x5: 0x0
+     x6: 0x0
+     x7: 0x0
+     sp: 0x100108000
+     lr: 0x100000420
+  4. stub-import _CFRunLoopRunInMode (/System/Library/Frameworks/CoreFoundation.framework/CoreFoundation)
+     return_policy: implemented
+     stub: 0x1000004a4
+     pc: 0x100000428
+     x0: 0x100108000
+     x1: 0x1
+     x2: 0x0
+     x3: 0x0
+     x4: 0x0
+     x5: 0x0
+     x6: 0x0
+     x7: 0x0
+     sp: 0x100108000
+     lr: 0x10000042c
+  5. stub-import _hello_after (/usr/lib/libSystem.B.dylib)
+     return_policy: zero
+     stub: 0x1000004b0
+     pc: 0x10000042c
+     x0: 0x2
+     x1: 0x1
+     x2: 0x0
+     x3: 0x0
+     x4: 0x0
+     x5: 0x0
+     x6: 0x0
+     x7: 0x0
+     sp: 0x100108000
+     lr: 0x100000430
+  6. svc 0x80
+     pc: 0x100000430
+     x0: 0x0
+     x1: 0x1
+     x2: 0x0
+     x3: 0x0
+     x4: 0x0
+     x5: 0x0
+     x6: 0x0
+     x7: 0x0
+     sp: 0x100108000
+     lr: 0x100000430
+stop_reason: svc
+calls: 6
+instructions_executed: 12

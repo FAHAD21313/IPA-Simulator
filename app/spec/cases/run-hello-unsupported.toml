@@ -1,0 +1,7 @@
+bin.name = "ipa-simulator"
+args = [
+  "run",
+  "unsupported.ipa",
+]
+status.code = 5
+fs.sandbox = true

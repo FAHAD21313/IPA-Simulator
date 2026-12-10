@@ -1,0 +1,44 @@
+trace:
+  1. stub-import _swift_allocObject (/usr/lib/swift/libswiftCore.dylib)
+     return_policy: implemented
+     stub: 0x100000480
+     pc: 0x100000410
+     x0: 0x100004100
+     x1: 0x18
+     x2: 0x7
+     x3: 0x0
+     x4: 0x0
+     x5: 0x0
+     x6: 0x0
+     x7: 0x0
+     sp: 0x100108000
+     lr: 0x100000414
+  2. stub-import _hello_after (/usr/lib/libSystem.B.dylib)
+     return_policy: zero
+     stub: 0x10000048c
+     pc: 0x100000424
+     x0: 0x5a
+     x1: 0x18
+     x2: 0x7
+     x3: 0x0
+     x4: 0x0
+     x5: 0x0
+     x6: 0x0
+     x7: 0x0
+     sp: 0x100108000
+     lr: 0x100000428
+  3. svc 0x80
+     pc: 0x100000428
+     x0: 0x0
+     x1: 0x18
+     x2: 0x7
+     x3: 0x0
+     x4: 0x0
+     x5: 0x0
+     x6: 0x0
+     x7: 0x0
+     sp: 0x100108000
+     lr: 0x100000428
+stop_reason: svc
+calls: 3
+instructions_executed: 10

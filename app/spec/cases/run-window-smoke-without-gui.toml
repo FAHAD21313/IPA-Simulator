@@ -1,0 +1,9 @@
+bin.name = "ipa-simulator"
+args = [
+  "run",
+  "--trace",
+  "--window-smoke",
+  "hello-trace.ipa",
+]
+status.code = 2
+fs.sandbox = true

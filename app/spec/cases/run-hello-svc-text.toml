@@ -1,0 +1,7 @@
+bin.name = "ipa-simulator"
+args = [
+  "run",
+  "svc.ipa",
+]
+status.code = 0
+fs.sandbox = true

@@ -1,0 +1,9 @@
+bin.name = "ipa-simulator"
+args = [
+  "run",
+  "--trace",
+  "--json",
+  "hello-exit.ipa",
+]
+status.code = 44
+fs.sandbox = true

@@ -1,0 +1,10 @@
+bundle: com.example.hello
+executable: Hello
+version: 1.0 (1)
+minimum_os: 15.0
+arch: arm64
+entry_point: 0x100000400
+crypt_id: 0
+linked_libraries:
+  /usr/lib/libSystem.B.dylib
+embedded_frameworks: (none)

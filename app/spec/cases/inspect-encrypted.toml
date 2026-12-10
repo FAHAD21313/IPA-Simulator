@@ -1,0 +1,7 @@
+bin.name = "ipa-simulator"
+args = [
+  "inspect",
+  "bad.ipa",
+]
+status.code = 3
+fs.sandbox = true

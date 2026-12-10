@@ -1,0 +1,301 @@
+{
+  "schema": "rust-anything/spec-approved@1",
+  "cases": {
+    "inspect-encrypted": {
+      "hash": "042e0120875a68c3a8cc27d098839f9402c9c3114f306a4efb4a795ad3bb2f82",
+      "at": "2026-12-10T13:33:23Z"
+    },
+    "inspect-hello-json": {
+      "hash": "d8717bbbe957505037bd20f0e9185ec86bed2a0b0b05875b23f0de190a9c71d0",
+      "at": "2026-12-10T13:33:23Z"
+    },
+    "inspect-hello-text": {
+      "hash": "a114ea05bd8be3d98cc18f8c7a190b433e0eea7d23ed1475a5254999fca25b00",
+      "at": "2026-12-10T13:33:23Z"
+    },
+    "inspect-missing": {
+      "hash": "c237b7d5cf949685f88816e204ad8ea7694165bad326655a21feb32f6ad11a5e",
+      "at": "2026-12-10T13:33:23Z"
+    },
+    "inspect-stremio-json": {
+      "hash": "4fcfb8b9cc90dd79abf7b0c84cddfa53feaa31e8942476f14d03592efbdc4b80",
+      "at": "2026-12-10T13:33:23Z"
+    },
+    "inspect-wrong-arch": {
+      "hash": "5730dc102de857a1e5b412a527b2abb2f10be30d094b5cabe16bf139af037400",
+      "at": "2026-12-10T13:33:23Z"
+    },
+    "run-gui-without-trace": {
+      "hash": "1e0c32bddce7d49531be8aeafc974d6dd91d01d4258896c2b25bb2a2085fb638",
+      "at": "2026-12-10T13:49:07Z"
+    },
+    "run-hello-alloc-buffer-text": {
+      "hash": "9b25c8db9c37bf38fac487916149d7c7b24ba3b709cfc01f4ff8dd9f12205023",
+      "at": "2026-12-10T14:54:22Z"
+    },
+    "run-hello-alloc-object-text": {
+      "hash": "0d6e061f1c5e84dfc208b816e281f6cad251ec46aa40262efbcf1a3af0b2ba18",
+      "at": "2026-12-10T14:44:19Z"
+    },
+    "run-hello-atomics-json": {
+      "hash": "5c91a7692c3c4e55367447b226964343d6af4baacf0c9fbe728f8b1db2355bdc",
+      "at": "2026-12-10T14:20:17Z"
+    },
+    "run-hello-atomics-text": {
+      "hash": "e56be5f61e8d8d371dfe0f6e54ca12b2058d54ea8b3c648617d711c2bdf2b44d",
+      "at": "2026-12-10T14:20:17Z"
+    },
+    "run-hello-availability-text": {
+      "hash": "ddf2cd2d1465cfe9d276b3765af32bb1ebdf3e2b0a9cbfa4b698b80d29c9100d",
+      "at": "2026-12-10T14:38:48Z"
+    },
+    "run-hello-bitfield-json": {
+      "hash": "6d529485d2db70798d2fbb929f8727845dbe0da3e389303c1ac8062e54bd5ff3",
+      "at": "2026-12-10T14:24:31Z"
+    },
+    "run-hello-bitfield-text": {
+      "hash": "8883b874c3a3a3f9cd0d13c921fad98d5364e4822c849911520d7acad9a8507f",
+      "at": "2026-12-10T14:24:31Z"
+    },
+    "run-hello-bridge-json": {
+      "hash": "4caa701ec54b5c1b1ecc7ae2563553c93a8347c2b80a3f68d6e584666918514b",
+      "at": "2026-12-10T14:59:28Z"
+    },
+    "run-hello-bridge-text": {
+      "hash": "650feee78990f45967d52eae6fbdf7434e361a93f6abe6b23f657c4ede80defb",
+      "at": "2026-12-10T14:59:28Z"
+    },
+    "run-hello-ca-layer-text": {
+      "hash": "8d364235cd390ed17b1a2233cd1a77ff73782dcb823829c6b04c75a930b471f2",
+      "at": "2026-12-10T15:35:37Z"
+    },
+    "run-hello-cg-image-text": {
+      "hash": "40884b6fd6e030ec23e2e7eb0fd849f98d621bfefa042cff69f97fe1e1b700db",
+      "at": "2026-12-10T15:39:39Z"
+    },
+    "run-hello-condsel-text": {
+      "hash": "3aa10651d3ae9e4042d29d0bac2ddd57712b40e6c56a738bcfdd98cd5be8be04",
+      "at": "2026-12-10T14:47:40Z"
+    },
+    "run-hello-data-bind-text": {
+      "hash": "d212b4d15c0eea6b65183882097d13081614c98e9333c4605bdf2c4058d3febe",
+      "at": "2026-12-10T14:37:28Z"
+    },
+    "run-hello-dispatch-once-text": {
+      "hash": "1a1b2a36168e3dcc516eb81dbfd3dbbdbde3086abd06dd957f9b2265f82b88b2",
+      "at": "2026-12-10T14:59:28Z"
+    },
+    "run-hello-dispatch-text": {
+      "hash": "500706654b2544d01b8a5022e5921662cf475f03b3a523e253692773e84deeb0",
+      "at": "2026-12-10T15:45:16Z"
+    },
+    "run-hello-empty-array-text": {
+      "hash": "90b02c40d828cfcdf61d1d94667dff19b0f8cad968029f7c5dc932a627fb7c6d",
+      "at": "2026-12-10T15:07:15Z"
+    },
+    "run-hello-exit-json": {
+      "hash": "c641252b604561b40030480b62e941ee0a8a09709922f4be4e51a046084142fa",
+      "at": "2026-12-10T13:47:25Z"
+    },
+    "run-hello-exit-max-calls": {
+      "hash": "61711ac852d45af8647c4f5dd4151e22804bb5cc432c4b7e8a03bb694930b551",
+      "at": "2026-12-10T13:47:25Z"
+    },
+    "run-hello-exit-text": {
+      "hash": "5546b1c437f436baf10f755eb3b00cc6881d38a8c12f03d2d87c0395764b6730",
+      "at": "2026-12-10T13:47:25Z"
+    },
+    "run-hello-extended-reg-json": {
+      "hash": "b5eb7bfb21b52a3c3263b75160d85854ccd170b6138795f58c7033c6c05cb394",
+      "at": "2026-12-10T14:25:13Z"
+    },
+    "run-hello-extended-reg-text": {
+      "hash": "bad40343ae52852cce0b2d85b2387de30b538a923a66b712bb81de4f9cc411a7",
+      "at": "2026-12-10T14:25:13Z"
+    },
+    "run-hello-format1-json": {
+      "hash": "26debe76798790beef48cb12e51d249175c1b6ea6dc3a3157dbceb69c7176264",
+      "at": "2026-12-10T14:20:45Z"
+    },
+    "run-hello-format1-text": {
+      "hash": "392680cbfac9e26d3c43da81d852cc6e259be3c2efed00aef703bcba4d7cbb8a",
+      "at": "2026-12-10T14:20:45Z"
+    },
+    "run-hello-fp-loadstore-text": {
+      "hash": "001683489d35bf198428b70966ed1951ee8dcb166294f8cf4887f344c8db92aa",
+      "at": "2026-12-10T14:59:28Z"
+    },
+    "run-hello-framework-text": {
+      "hash": "4786ed4f2fcc78512b5916901e8d8d11935b49185353234f56d76a5dddb480d8",
+      "at": "2026-12-10T15:49:26Z"
+    },
+    "run-hello-get-type-swift-text": {
+      "hash": "ec206a8838537b12e471f1504a5daef4dde18427aa7656a251feab3eb8e31a57",
+      "at": "2026-12-10T14:59:28Z"
+    },
+    "run-hello-get-type-text": {
+      "hash": "308e92525ad31a5f018e2b567c9f54bdedb0eca0f4f1e72459b89afaeed47f74",
+      "at": "2026-12-10T14:59:28Z"
+    },
+    "run-hello-gui-smoke-text": {
+      "hash": "a7ed3868509abcb3d133c514d9022e0d24d1a7e3346a35780edd3ed0149f07a1",
+      "at": "2026-12-10T13:49:07Z"
+    },
+    "run-hello-heap-object-text": {
+      "hash": "3f10a5e6aaba53dd0628004d6325c62c81b5363664a2ae69b8f7e56e1c8c72f9",
+      "at": "2026-12-10T16:46:07Z"
+    },
+    "run-hello-init-static-text": {
+      "hash": "46446be0d4a2c5038885f793ddda71a236e1f2ed119d968b531e7e31156d2646",
+      "at": "2026-12-10T16:46:07Z"
+    },
+    "run-hello-logimm-json": {
+      "hash": "ec4c07a4bf8ac6c75a3be57a0bf09b7a914e3985f45c3e2773e9f2de73cb6f80",
+      "at": "2026-12-10T14:34:50Z"
+    },
+    "run-hello-logimm-text": {
+      "hash": "4888dc3965a0dbfcfc7ad20c20c4ecc0bc42d521a47b521d8e02458a78238c80",
+      "at": "2026-12-10T14:34:50Z"
+    },
+    "run-hello-loop-limit": {
+      "hash": "5602a80ff0f6176359e07b26c1c7ee1d15db35c94ac764e0b70cf2fba62a427a",
+      "at": "2026-12-10T13:33:23Z"
+    },
+    "run-hello-msg-send-json": {
+      "hash": "336038780973106d76d13323b50c90ad427d48b912eddf502854e538ffb4458a",
+      "at": "2026-12-10T14:59:28Z"
+    },
+    "run-hello-msg-send-text": {
+      "hash": "66c1153241b2a2077e8c2f95f61f900599c826ffbb29cca39d971ba073f4af7e",
+      "at": "2026-12-10T14:59:28Z"
+    },
+    "run-hello-objc-opt-self-json": {
+      "hash": "77cbc0867eb896d0e0dbb5b72953bfd6a21267a260d7dbe3400a0abe57c5e37f",
+      "at": "2026-12-10T14:59:28Z"
+    },
+    "run-hello-objc-opt-self-text": {
+      "hash": "45438c83704f115555d97f5485c88a7743672ab00b2012a72ef032afba356691",
+      "at": "2026-12-10T14:59:28Z"
+    },
+    "run-hello-runloop-text": {
+      "hash": "e03f75202020864383204f719abdc92fbfa0a874502d84d0d3417a444ef5c857",
+      "at": "2026-12-10T15:28:14Z"
+    },
+    "run-hello-simd-text": {
+      "hash": "f69740817b23f85276431d03d5f3acf1e1d0bbf8b5cafe3383ca694484baf380",
+      "at": "2026-12-10T14:50:56Z"
+    },
+    "run-hello-stub-json": {
+      "hash": "83a2adb1af5dc6ea12a6d0c25863da84412229f0072cab77d33d1f0364a04cc4",
+      "at": "2026-12-10T13:33:23Z"
+    },
+    "run-hello-stub-text": {
+      "hash": "7273a3fc24479acabfc6ac12ddd11a348b9fb4d07fd8624d0a4ada15c9dc6a14",
+      "at": "2026-12-10T13:33:23Z"
+    },
+    "run-hello-svc-text": {
+      "hash": "cdbdb74e9edf0323fae5f62273e2c4a44aa9849727b3009c24741d5742c8685d",
+      "at": "2026-12-10T13:33:23Z"
+    },
+    "run-hello-swift-bridges-json": {
+      "hash": "3cb6001fd350aeefc23f9c0dc4cd0eb08ed3656c69a5bacb303ca46a53625e84",
+      "at": "2026-12-10T14:59:28Z"
+    },
+    "run-hello-swift-bridges-text": {
+      "hash": "1fc795261ac4837e962e33401f961b27179a5fc0f4830534cbef351658ef3524",
+      "at": "2026-12-10T14:59:28Z"
+    },
+    "run-hello-sysctl-text": {
+      "hash": "9eb951f2f75b97d5229416ed7b114d99170e150f0c1da3a10daf6db5407cd3e9",
+      "at": "2026-12-10T14:59:28Z"
+    },
+    "run-hello-timer-text": {
+      "hash": "a9f56983d91681fd0953f3fb0442b893a6185fe0722c5538a8eff1bba4dc9f6a",
+      "at": "2026-12-10T15:42:59Z"
+    },
+    "run-hello-trace-json": {
+      "hash": "234ffd7805adaca43bd5ba1dbf98d40175d951aeead379b8bbe5148b867025fb",
+      "at": "2026-12-10T13:42:37Z"
+    },
+    "run-hello-trace-max-calls": {
+      "hash": "21d8c36ba40b460105560f51a827be13ca0130eaa69cef68d329ce67092fea48",
+      "at": "2026-12-10T13:42:37Z"
+    },
+    "run-hello-trace-policy-json": {
+      "hash": "1542a3a4dbfe78446732e860aa00a83120804c8721666432547b9c17eefee9ef",
+      "at": "2026-12-10T13:42:37Z"
+    },
+    "run-hello-trace-policy-text": {
+      "hash": "7606f5b8d9f754b1223f5b39df40e5d52d1a948ae304e2f3465d299ecf9144d3",
+      "at": "2026-12-10T13:42:37Z"
+    },
+    "run-hello-trace-text": {
+      "hash": "9fb11eaff7d759a5fc0dc4e7cf2e2b5fad29ef9e6e8795fc94cba5e2f31555fe",
+      "at": "2026-12-10T13:42:37Z"
+    },
+    "run-hello-trace-unsupported": {
+      "hash": "7396342b08c817843dfc58af490ebc626000c671a735494393d9b6224a3d44a0",
+      "at": "2026-12-10T13:42:37Z"
+    },
+    "run-hello-trampoline-json": {
+      "hash": "66a0c771c89bbee35f7e09eef7a30591ac68de263604cd61a485b985351bd5b1",
+      "at": "2026-12-10T14:13:36Z"
+    },
+    "run-hello-trampoline-text": {
+      "hash": "e3a0b9c2dae920267d5215cff964bcf199939a53f5bdb04ab6851026b24b7256",
+      "at": "2026-12-10T14:13:36Z"
+    },
+    "run-hello-ui-main-json": {
+      "hash": "6af2dda1fbd0b0468b79f2af5c8e49eb04d96c93f8f80dcd708ca86c6a85282c",
+      "at": "2026-12-10T15:25:05Z"
+    },
+    "run-hello-ui-main-text": {
+      "hash": "c5391f305c3951fc57dfc4703c482d81a0a36658ca464fdaf16d3ae1a85a8ee5",
+      "at": "2026-12-10T15:25:05Z"
+    },
+    "run-hello-unsupported": {
+      "hash": "fd941d3b6ae9d7b17c594dc154ee57b5b7aa7e8827cea021b9395e0dda40a7a7",
+      "at": "2026-12-10T13:33:23Z"
+    },
+    "run-hello-utf8-repair-text": {
+      "hash": "74eeb47b05d8193829421bdfcf4158613bf9e487ccc77a9c1ac0d87c267b222e",
+      "at": "2026-12-10T15:29:18Z"
+    },
+    "run-hello-witness-text": {
+      "hash": "cb7e6d138c30585225c415d311db5243b2d9a3296faeecd37af15d23aea5dbd8",
+      "at": "2026-12-10T14:37:28Z"
+    },
+    "run-stremio-exit-text": {
+      "hash": "941c3e0eb912ea250997dfc68b80cbca8a4a6421482626ae3105cf4a92ed2b5c",
+      "at": "2026-12-10T14:03:40Z"
+    },
+    "run-stremio-gui-smoke-text": {
+      "hash": "5d8cf54046a182c4040b72ff95c58f310c60fa8d3648c42ed585dc80419301d1",
+      "at": "2026-12-10T16:47:56Z"
+    },
+    "run-stremio-text": {
+      "hash": "0a3e3b83e68451c84fcbd6ff546abe91f7c5f041f3019b1181c828a5e21327ca",
+      "at": "2026-12-10T16:48:18Z"
+    },
+    "run-stremio-trace-policy-text": {
+      "hash": "c97f34ef05eecb450818895478b323263db7f4e9dc9df1df45fcf017444cde2c",
+      "at": "2026-12-10T16:47:56Z"
+    },
+    "run-stremio-trace-text": {
+      "hash": "a2b2bd47b6e93383796f9f6528ef3838b21d552236c78e09f05d8c1d6117aad0",
+      "at": "2026-12-10T16:47:56Z"
+    },
+    "run-trace-invalid-max-calls": {
+      "hash": "4b25d58b2eadd790de343857aac2c88906ad4ce6b10005389c222640bd051bd5",
+      "at": "2026-12-10T13:49:07Z"
+    },
+    "run-window-smoke-without-gui": {
+      "hash": "9a9074335c8ab5efe65cffe01902f32672a8c894c95bacc1141133daa6d62678",
+      "at": "2026-12-10T13:49:07Z"
+    },
+    "usage-no-args": {
+      "hash": "2ac9fe5bdbd0b0187aec293cfc4feea6dca6aa367044f6b67610640f74701457",
+      "at": "2026-12-10T13:49:07Z"
+    }
+  }
+}

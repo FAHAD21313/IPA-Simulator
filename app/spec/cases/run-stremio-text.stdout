@@ -1,0 +1,17 @@
+first_external_call:
+  kind: stub-import
+  symbol: _malloc
+  library: /usr/lib/libSystem.B.dylib
+  stub: 0x103a97360
+  pc: 0x1024b9768
+  instructions_executed: 1052
+  x0: 0x5a00
+  x1: 0x0
+  x2: 0x0
+  x3: 0x0
+  x4: 0x0
+  x5: 0x0
+  x6: 0x0
+  x7: 0x0
+  sp: 0x101213fe0
+  lr: 0x1024b976c

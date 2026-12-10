@@ -1,0 +1,10 @@
+bin.name = "ipa-simulator"
+args = [
+  "run",
+  "--trace",
+  "--max-calls",
+  "3",
+  "Stremio-2.1.4-29-plain.ipa",
+]
+status.code = 0
+fs.sandbox = true

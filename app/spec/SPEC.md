@@ -1,0 +1,1114 @@
+# ipa-simulator
+
+A Windows compatibility layer, written entirely in Rust, whose long-term goal is to run
+iOS IPA applications natively on Windows (no full-device emulation): a Mach-O loader,
+a Darwin-to-Win32 translation layer, and clean-room reimplementations of Apple's
+Objective-C runtime and frameworks (Foundation, then UIKit).
+
+This spec covers **phase 1** (load + interpret to the first external call) and
+**phase 2** (`run --trace`: keep executing past imported calls, recording each one).
+Later phases (window/UI) reuse the same crates.
+
+## CLI
+
+```
+ipa-simulator inspect [--json] <ipa>
+ipa-simulator run [--json] [--trace] [--max-calls <n>] [--gui] [--window-smoke] <ipa>
+```
+
+For `run`, `--json`, `--trace`, `--max-calls <n>`, `--gui` and `--window-smoke` may appear in any order after the
+subcommand and before the path; each at most once. `--max-calls` requires `--trace` and
+a positive integer. `--gui` requires `--trace`; `--window-smoke` requires `--gui`.
+For `inspect`, only `--json` (immediately after the subcommand) is
+accepted. `inspect` prints bundle and Mach-O facts and exits. `run` loads the main
+executable and executes it (below) until the first external call, then prints that call
+and exits 0; with `--trace` it instead follows the phase-2 rules below.
+
+Inputs: one `.ipa` file path. No stdin. Phase-1 test target, already downloaded:
+`samples/Stremio-2.1.4-29-plain.ipa` (Stremio 2.1.4 build 29, `com.stremio.pal`,
+88,270,094 bytes, main binary 16,992,648 bytes, ARM64, iOS 15.0+, `cryptid=0`,
+`LC_MAIN` entryoff `0x1d87f0`).
+
+## `inspect` output
+
+Text (default), exactly these lines in this order:
+
+```
+bundle: <CFBundleIdentifier>
+executable: <CFBundleExecutable>
+version: <CFBundleShortVersionString> (<CFBundleVersion>)
+minimum_os: <MinimumOSVersion>
+arch: arm64
+entry_point: 0x<hex, no padding>
+crypt_id: <int>
+linked_libraries:
+  <one linked-library install name per line, Mach-O load-command order>
+embedded_frameworks:
+  <name, e.g. KSPlayer>            (alphabetical, only the executable members of
+  ...                               Payload/*.app/Frameworks/*.framework/)
+```
+or the single line `embedded_frameworks: (none)` when there are none.
+
+JSON (`--json`): pretty-printed (2-space indent) object plus a trailing newline, keys
+in this order: `bundle_id`, `executable`, `version`, `build`, `minimum_os`, `arch`,
+`entry_point` (hex string), `crypt_id` (int), `linked_libraries` (strings, load-command
+order), `embedded_frameworks` (objects `{"name": ..., "size": <executable bytes>}`,
+alphabetical by name).
+
+## `run` behaviour (phase 1)
+
+1. Unpack the IPA in memory, read `Info.plist`, take the main executable named there.
+2. Parse its Mach-O (a fat file's `arm64` slice is used; phase 1 does not run
+   embedded frameworks).
+3. Load segments at their preferred `vmaddr` (`__PAGEZERO` is not mapped and faults on
+   access). Apply dyld chained fixups: walk each segment's chain pages, resolve rebase
+   entries to absolute VAs (preferred base ⇒ identity), and record every bind entry as
+   `got_va -> (symbol, library install name)`. Legacy `LC_DYLD_INFO(ONLY)` bind/lazy-bind
+   opcodes are also resolved into the same map.
+4. Start the pure-Rust ARM64 interpreter (behind a `CpuBackend` trait; a JIT replaces it
+   later) directly at `LC_MAIN` — dyld initializers are **not** run in phase 1.
+   Initial state: `x0..x30 = 0`, `NZCV = 0`, `lr = 0`,
+   `sp = align_up(last_segment_vm_end, 0x1000) + 0x100000` (a 1 MiB descending stack
+   lives directly below it), `pc = __TEXT.vmaddr + LC_MAIN.entryoff`.
+5. The interpreter implements the A64 subset needed on the path (pair load/store with
+   pre/post-index, `mov` register/immediate, `add/sub` immediate, `adrp/adr`,
+   `bl/b/ret`, unsigned `ldr/str`, `cmp`, conditional/unconditional branches), and
+   fails on anything else (exit 5, below). It stops after 10,000,000 executed
+   instructions.
+6. **First external call** = the interpreter is about to fetch an instruction whose
+   address lies in the main executable's `__stubs` section, or it fetches an `svc`.
+   For a stub, the symbol is resolved by decoding the stub's `adrp`+`ldr` pair to its
+   GOT slot and looking the slot up in the bind map from step 3 (`<unknown>` for both
+   symbol and library when the slot is not in the map). The stub's own instructions are
+   never executed; the branch that reached it counts as executed, an `svc` does not.
+
+`run` output, stub kind (text):
+
+```
+first_external_call:
+  kind: stub-import
+  symbol: <symbol>
+  library: <install name>
+  stub: 0x<stub address>
+  pc: 0x<address of branch into stub>
+  instructions_executed: <int>
+  x0: 0x<hex>   (likewise x1..x7)
+  sp: 0x<hex>
+  lr: 0x<hex>
+```
+
+`svc` kind replaces `symbol`/`library`/`stub` with the single line
+`immediate: 0x<svc immediate>`. With `--json` the same data is one pretty object with
+keys `kind`, then (`symbol`, `library`, `stub`) or (`immediate`), then `pc`,
+`instructions_executed`, `registers` (`x0`..`x7` hex strings), `sp`, `lr`.
+All hex is lowercase without padding. Predicted Stremio result (verified by
+disassembling the real binary): symbol `_objc_opt_self`, library
+`/usr/lib/libobjc.A.dylib`, stub `0x100b941f4`, pc `0x1001d8810`,
+x0 `0x100f03620`, `instructions_executed: 8`.
+
+## Phase 2: `run --trace`
+
+Trace mode executes like `run`, except that reaching an imported stub does not stop
+the run:
+
+- Each stub arrival is recorded (snapshot at arrival, branch counted as executed,
+  exactly as in phase 1), then `x0` is set to 0 and execution resumes at `lr`.
+  Returning 0 is a placeholder, not an implementation of the imported function.
+- `--max-calls <n>` (default 100) caps the number of recorded stub calls. When the
+  cap is reached the run stops immediately after recording that call.
+- An `svc` is recorded as a final event and stops the run (it is not returned from).
+- The 10,000,000-instruction limit still applies.
+- Every run ends with a `stop_reason`: `max-calls`, `svc`, `unsupported-instruction`,
+  `memory-fault`, or `instruction-limit`. The first two exit 0; the last three also
+  print the usual phase-1 error line to stderr and exit 5 — but the trace collected
+  so far is still printed to stdout in all cases.
+
+Text output, exactly:
+
+```
+trace:
+  1. stub-import <symbol> (<library>)
+     stub: 0x<hex>
+     pc: 0x<branch pc>
+     x0: 0x<hex>   (likewise x1..x7)
+     sp: 0x<hex>
+     lr: 0x<hex>
+  2. svc 0x<immediate>
+     pc: 0x<hex>
+     x0: 0x<hex>   (likewise x1..x7)
+     sp: 0x<hex>
+     lr: 0x<hex>
+stop_reason: <reason>
+calls: <number of recorded events, svc included>
+instructions_executed: <int>
+```
+
+JSON output is one pretty object: `calls` (each entry `index`, `kind`, then for stubs
+`symbol`/`library`/`stub` or for svc `immediate`, then `pc`, `registers` {x0..x7},
+`sp`, `lr`), then `stop_reason`, `instructions_executed`.
+
+Predicted Stremio trace with `--max-calls 3`: `_objc_opt_self` (pc `0x1001d8810`),
+then `_objc_opt_self` again (same pc, sp `0x101213fa0`), then
+`_$ss11CommandLineO10unsafeArgvSpySpys4Int8VGSgGvgZ` (pc `0x1001d8708`,
+sp `0x101213fb0`); `instructions_executed: 28`.
+
+## Phase 3: trace return policies
+
+Trace-mode stub returns are no longer always 0. A built-in table keyed by exact
+symbol name decides the `x0` value set before resuming at `lr` (no other register,
+flag, memory or stack effect; this is a return-value placeholder, not a real
+implementation of the function):
+
+- `identity` (return `x0` unchanged): `_objc_retain`, `_objc_retainAutorelease`,
+  `_objc_retainAutoreleaseReturnValue`, `_objc_retainAutoreleasedReturnValue`,
+  `_objc_autorelease`, `_swift_retain`, `_swift_retain_n`, `_swift_bridgeObjectRetain`.
+- `zero` (return 0): everything else, including `_objc_release`, `_objc_storeStrong`,
+  `_swift_release`, `_swift_bridgeObjectRelease`, `_objc_opt_self` and all
+  `objc_msgSend*` variants.
+
+Each recorded stub event gains a `return_policy` field (`identity` or `zero`:
+text line after the header line, JSON key after `library`); `svc` events never
+return and have no such field. Limits are unchanged (10,000,000 instructions;
+`--max-calls` default 100, raised manually for deeper traces). Non-trace `run`
+is unchanged.
+
+Predicted Stremio trace with `--max-calls 9`: the phase-2 first three calls (all
+`zero`), then `_$ss11CommandLineO4argcs5Int32VvgZ` twice, `_swift_getObjCClassFromMetadata`,
+`_NSStringFromClass`, `_objc_retainAutoreleasedReturnValue` (`identity`, x0 still 0
+on this path), and
+`_$sSS10FoundationE36_unconditionallyBridgeFromObjectiveCySSSo8NSStringCSgFZ`;
+`instructions_executed: 39`.
+
+## Phase 4: `_exit` never-return policy (trace only)
+
+In trace mode, the exact symbol `_exit` never returns:
+
+- Its record carries `return_policy: never-return`, then the run stops with
+  `stop_reason: exit`, nothing on stderr, and the host process exits with
+  `(x0 & 0xFF)` taken at arrival.
+- The `_exit` event is included in `calls` but does not count toward
+  `--max-calls`; the never-return check wins over the cap for that event.
+- Every other symbol — including `_abort` and other never-return functions —
+  keeps its phase-3 policy. Non-trace `run` is unchanged.
+
+Predicted Stremio trace (default `--max-calls 100`): the phase-3 calls 1–9, then
+`_objc_release` (pc `0x100022050`), the Swift `UIApplicationMain` wrapper
+(pc `0x1001d875c`), `_swift_bridgeObjectRelease` (pc `0x1001d8768`), and finally
+`_exit` (pc `0x1001d8770`, x0 0) — `stop_reason: exit`, host exit 0,
+`instructions_executed: 56`.
+
+## Phase 5: host window at `UIApplicationMain` (trace + `--gui`)
+
+With `--gui`, trace mode opens a real host window when the guest calls the exact
+Swift symbol `_$s5UIKit17UIApplicationMainys5Int32VAD_SpySpys4Int8VGGSgSSSgAJtF`:
+
+- That record's `return_policy` is `host-window` (instead of `zero`); it counts
+  toward `--max-calls` like other returning stubs, and the window action runs on
+  return unless the cap stops at that event.
+- The window is drawn from scratch with Win32/GDI in Rust: dark portrait frame,
+  accent bar, the bundle executable as title and
+  `<bundle_id> · v<version> (<build>)` as subtitle. It is a host startup frame,
+  not guest UIKit views (those need the stdlib/frameworks implemented later).
+- Interactive `--gui` pumps messages until the user closes the window, then
+  returns 0 to the guest. `--window-smoke` (test mode) pumps a bounded number of
+  frames, closes the window itself, then returns 0.
+- If window creation fails, the trace stops with `stop_reason: host-window-failed`,
+  the usual error line on stderr, exit 5, and the collected trace on stdout.
+- Without `--gui` the symbol keeps its phase-3 `zero` policy; non-trace `run`
+  never opens a window.
+
+Predicted Stremio `--gui --window-smoke` trace: identical to the phase-4 exit
+trace except call 11 (`UIApplicationMain`) carries `host-window`.
+
+## Phase 6: real `_objc_opt_self` (trace only)
+
+`_objc_opt_self` gets a real host implementation in trace mode (policy
+`implemented`); every other symbol keeps its phase-3/4 policy.
+
+The guest argument points to a class struct (`isa` at +0, `superclass` at +8,
+`cache` at +16, `vtable` at +24, `data` at +32, low two bits are flags).
+The implementation validates that shape (non-zero `isa`, masked `data`
+pointer whose `name` field at +24 reads a valid C string) and then:
+
+- Superclass: if the bind map has an `_OBJC_CLASS_$_<Name>` entry for the
+  superclass slot, fabricate (or reuse by name) an external class for `<Name>`
+  and write its address into the slot.
+- Cache: if the cache slot is zero or unmapped, allocate 32 zero bytes and
+  write the address into the slot.
+- Return the class pointer unchanged. On any validation failure return 0.
+
+Fabricated external classes live in a guest heap reserved directly above the
+stack top (16 MiB, bump-allocated, initially zero; the stack top itself is
+unchanged from earlier phases). Allocation order per class is fixed:
+name bytes (align 8), `class_rw_data` (72 bytes; `instanceSize` 8 at +8,
+name pointer at +24), metaclass rw (72 bytes; `instanceSize` 40 at +8, same
+name), metaclass (40 bytes; `isa` = itself, `data` = its rw), class
+(40 bytes; `isa` = metaclass, `data` = its rw). External classes are cached
+by name, so repeated calls are idempotent.
+
+Predicted Stremio effect: calls 1–2 (`_objc_opt_self`) carry `implemented`,
+the superclass slot is patched to a fabricated `UIResponder` class, and
+call 6 (`_swift_getObjCClassFromMetadata`) sees x0 = the class pointer
+`0x100f03620` instead of 0. Instruction counts are unchanged.
+
+## Phase 7: real `CommandLine` getters, `_swift_getObjCClassFromMetadata`, `_NSStringFromClass`
+
+Four more symbols get real trace-mode implementations (policy `implemented`):
+
+- `_$ss11CommandLineO10unsafeArgvSpySpys4Int8VGSgGvgZ` (`unsafeArgv`):
+  allocates (once, cached) a guest `char**` whose first entry points at the
+  bundle executable name from `Info.plist`, followed by a null entry.
+- `_$ss11CommandLineO4argcs5Int32VvgZ` (`argc`): returns 1 once the argv
+  array above exists, otherwise 0.
+- `_swift_getObjCClassFromMetadata`: validates the phase-6 class shape and
+  returns the pointer unchanged on success, 0 on failure.
+- `_NSStringFromClass`: validates the class, fabricates/reuses an external
+  `NSString` class, allocates a 32-byte object
+  (`isa` at +0, class-name `char*` at +8, byte length at +16) and returns it.
+
+Predicted Stremio effects: call 3 (`unsafeArgv`, x0 = class pointer) returns
+an argv array at heap `0x101214118`; calls 4–5 (`argc`) see that array then
+return 1; call 6 returns the class pointer; call 7 (`_NSStringFromClass`)
+sees the class pointer and returns an object at heap `0x101214218`; call 11
+(`UIApplicationMain`) sees x0 = 1 (argc) and x1 = the argv array.
+
+## Phase 8: real `_unconditionallyBridgeFromObjectiveC`
+
+The Foundation bridge symbol
+`_$sSS10FoundationE36_unconditionallyBridgeFromObjectiveCySSSo8NSStringCSgFZ`
+gets a real trace-mode implementation (policy `implemented`):
+
+- Input `x0` is an NSString object in the phase-7 layout
+  (`isa` at +0, name `char*` at +8, byte length at +16). It is validated
+  (non-zero isa, length matches the C string) and the bytes are copied to a
+  fresh guest-heap buffer.
+- The Swift String result is returned as its two words: `x0` = buffer
+  pointer, `x1` = byte count. On validation failure both words are 0.
+
+Predicted Stremio effect: call 9 returns the copied `AppDelegate` buffer at
+heap `0x101214238` with count 11, so call 11 (`UIApplicationMain`) sees
+x4 = that buffer and x5 = 11, and call 12 sees x0 = 11. Counts unchanged.
+
+## Phase 9: real `_objc_msgSend` / `_objc_msgSendSuper2`
+
+Both symbols get real trace-mode dispatch (policy `implemented`):
+
+- The selector is the C string at `x1`; an unreadable/empty selector
+  returns 0. A nil receiver returns 0 for every selector.
+- `alloc`: the receiver is a class; allocate `instanceSize` bytes from its
+  `class_rw_data` (fallback 8), zeroed, with `isa` = the class, and return
+  the object. `init`, `autorelease`, `retain`: return the receiver.
+  `release`: return 0. `class`: return the receiver's `isa` word.
+  Any other selector returns 0.
+- `_objc_msgSendSuper2` (and `_objc_msgSendSuper`) takes an `objc_super`
+  struct pointer in `x0`; the receiver is its first field, then the same
+  dispatch applies.
+- Struct/floating-point returns are not modelled; they read as 0.
+
+## Phase 10: real `UIApplicationMain` delegate launch (trace + `--gui`)
+
+When the guest calls Swift's `UIApplicationMain` under `--gui`, the host now
+launches the delegate before showing the window:
+
+- The delegate class name is read from the Swift String pair (`x4` buffer,
+  `x5` byte count) and looked up in the class registry (guest classes
+  registered by `_objc_opt_self`, fabricated external classes).
+- A `UIApplication` object and the delegate object are allocated in the
+  guest heap (sizes from their `class_rw_data`).
+- The IMP for `application:didFinishLaunchingWithOptions:` is found by
+  walking the delegate class's method list (relative flag `0x80000000`
+  with 12-byte entries whose name offsets land on selref slots, or
+  absolute 24-byte entries) up the superclass chain. Execution then jumps
+  to that IMP with `x0` = delegate, `x1` = selector string,
+  `x2` = the `UIApplication` object, `x3` = 0, and a sentinel return
+  address of 0. The interpreter's own loop executes the IMP (trace records
+  inside it count normally); when the IMP returns to the sentinel, the
+  saved caller state is restored, the host window is shown, and
+  `UIApplicationMain` then returns 0 to the guest (its result when the
+  run loop ends; the IMP's leftover registers are not its result).
+- If the delegate class or its IMP is not found, the phase-5 behaviour
+  applies unchanged (show the window, return 0). Without `--gui` nothing
+  changes (the symbol returns 0 immediately, as before).
+
+## Phase 11: bind-slot trampolines
+
+Guest code often loads a function pointer directly from a GOT/bind slot and
+calls it, bypassing `__stubs`. Those slots hold chained-bind encodings in
+memory, so calling through them faults. Phase 11 resolves them:
+
+- At load, every bind slot whose symbol is not a known data symbol
+  (`_OBJC_CLASS_$_`, `_OBJC_METACLASS_$_`, `_OBJC_PROTOCOL_$_`,
+  `_OBJC_IVAR_$_` prefixes, or an `empty_cache` symbol) is assigned a
+  trampoline address in a reserved island directly above the guest heap
+  (`stack_top + 16 MiB`, 16 bytes per slot, in slot-address order).
+- An 8-byte guest load from a bind slot is intercepted: function slots
+  return their trampoline address; class/metaclass data slots return a
+  fabricated external class (metaclass where requested); other data slots
+  return 0. Host-side reads (e.g. `_objc_opt_self` patching) still see the
+  raw slot contents and the bind map.
+- Control reaching a trampoline address is treated exactly like a
+  `__stubs` arrival in both run modes: the event's `stub` is the
+  trampoline address and its symbol/library come from the bind map, then
+  the usual policy for that symbol applies.
+
+## Phase 12: atomics and ARM64E chained fixups (quality foundations)
+
+Two general, reusable pieces — no app-specific shortcuts:
+
+- **Atomic/exclusive instructions.** The load/store-exclusive class
+  (`STLR/LDLAR/LDAR`, `STXR/LDXR` and acquire variants, pair forms, and
+  `CAS`) is implemented with its architectural semantics in the current
+  single-threaded guest model: loads/stores access guest memory at the
+  right size, `CAS` compares against `Rs` and stores only on equality
+  returning the old value, and exclusive stores always succeed with
+  status 0 because no other guest thread can interleave. Ordering bits
+  are no-ops under sequential execution and must be revisited if guest
+  threads are ever added.
+- **Chained fixups pointer format 1 (ARM64E).** In addition to format 6
+  (`PTR_64_OFFSET`), format 1 entries decode as: unauthenticated rebases
+  reconstruct the full VA from `target:43|high8`; authenticated rebases
+  resolve to `image_base + target` (auth diversity/key bits are stripped
+  at load, guest pointers are canonical unauthenticated VAs in this ABI
+  model); binds (authenticated or not) record `ordinal` in the bind map.
+
+## Phase 13: bitfield moves, EXTR, and real `dispatch_once_f`
+
+General A64 completeness, no app-specific shortcuts:
+
+- **Bitfield moves** (`SBFM`/`BFM`/`UBFM` immediate, including their
+  `ASR/LSR/LSL/SXT*/SBFX/UBFX/SBFIZ/UBFIZ/BFI/BFXIL` aliases) implemented
+  with the architectural extract/insert/sign-extend semantics per form.
+- **EXTR** (and its `ROR` immediate alias) implemented as the combined
+  shift-or-extract across the two source registers.
+- **`dispatch_once_f`** (libSystem) implemented for real in trace mode
+  (policy `implemented`): when the once token at `x0` is not
+  `u64::MAX`, the work function at `x2` is executed on the guest via the
+  trampoline frame with `x0` = context (`x1`), its return is discarded,
+  the token is then stored as `u64::MAX`, and the call returns 0. A done
+  token returns 0 immediately. An unreadable token is a memory fault.
+  The work pointer may itself be a trampoline address; the main loop
+  then records that imported call normally and completes the once.
+
+## Phase 14: ADD/SUB extended register
+
+The extended-register forms of add/subtract (`UXTB/UXTH/UXTW/UXTX` and
+`SXTB/SXTH/SXTW/SXTX` operand extension by `option`, then an immediate
+left shift of 0–4 by `imm3`) are implemented with their architectural
+semantics, including flag updates for the `S` variants and the SP-aware
+`Rn`/`Rd` register file (`x31` is the stack pointer for both operands;
+the extending source register reads as zero at index 31). Shift amounts
+above 4 are reserved and fail as unsupported instructions.
+
+## Phase 15: availability check and type-by-mangled-name
+
+- `__availability_version_check` (policy `implemented`): `x0` is a count
+  and `x1` points to that many `{platform, packedVersion}` pairs
+  (`packedVersion = major<<16 | minor<<8 | patch`, as constructed by
+  guest code on its stack). Entries for other platforms are ignored;
+  iOS entries (platform 2) must all be at most the emulated iOS 17.0.0.
+  An unreadable array reads as 0.
+- `_swift_getTypeByMangledNameInContext` and
+  `_swift_getTypeByMangledName` (policy `implemented`): the mangled name
+  bytes (`x0`, length `x1`) are scanned for an Objective-C type encoding
+  `So<decimal-length><name>C`; on a match the fabricated external class
+  for `<name>` is returned (for ObjC-imported types the Swift type
+  metadata is the ObjC class itself). Other types return a cached
+  64-byte zeroed metadata record allocated from the guest heap (keyed by
+  the exact name bytes) — fields stay zero until real metadata
+  instantiation lands, but the record is mapped memory, not null.
+
+## Phase 16: logical immediates, FP/SIMD scalar transfers, ObjC class metadata
+
+- **Logical immediate** (`AND/ORR/EOR/ANDS` with bitmask immediates) is
+  implemented with the architectural `DecodeBitMasks` algorithm
+  (element size from the highest set bit of `N:~imms`, rotation by
+  `immr`, replication across the register width), including flag
+  updates for `ANDS`.
+- **FP/SIMD scalar unsigned/unscaled/register-offset transfers**
+  (byte through quadword, including `STR/LDR Q` 128-bit forms) operate
+  on a 128-bit vector register file with zero-extending loads, in the
+  same addressing modes as their GPR counterparts.
+- `_swift_getObjCClassMetadata` is implemented like
+  `_swift_getObjCClassFromMetadata`: shape-validated pass-through of
+  the class pointer, 0 on invalid shapes.
+
+## Phase 17: Swift-aware bind classification, data-binding storage, witness tables
+
+- **Symbol classification** for bind slots follows the Swift mangling
+  grammar: `_$s`/`_$S` symbols whose names end in a function suffix
+  (`FZ`, `FTq`, `Tq`, `Ma`, `vgZ`, `vsZ`, `WZ`, or `F`) are functions;
+  all other Swift symbols (protocol descriptors ending `P`, witness
+  tables ending `WP`, metadata variables, globals) are data. ObjC
+  class/metaclass/protocol/ivar and empty-cache symbols stay data.
+- **Data bind loads** (8-byte) allocate and cache 64 bytes of backing
+  storage per slot on first use and return its address, instead of 0;
+  class/metaclass symbols fabricate classes as before, and ivar-offset
+  symbols still read as integer 0.
+- **`_swift_getWitnessTable`** (policy `implemented`): with both
+  arguments mapped, returns a cached 32-byte witness-table allocation
+  keyed by `(protocol, type)`; null or unmapped arguments return 0.
+
+## Phase 25: unified Swift HeapObject layout
+
+(Superseded for pure-Swift objects by phase 36's canonical
+metadata@+0 / refcounts@+8 words; the historical layout was:)
+
+All host-fabricated heap objects share the canonical Swift layout:
+16-byte allocation header with the fast-refcount word at `base+0`
+(strong count 1, encoded `1 << 32`) and the `isa` metadata pointer at
+`base+8`; object fields follow at `base+16`. This applies to
+`_swift_allocObject` (isa stamped at +8), `_ArrayBuffer` (count at
++16, bridged capacity word at +24, elements at +32, refcount stamped
+at +0), and
+`NSString` objects (`isa` at +0, refcount at +8, name pointer at +16,
+byte length at +24 — the CFRuntimeBase-shaped layout the bridge
+reads). Type-metadata records keep their distinct prefix layout
+(template word at `record-8`, phase 23).
+
+## Phase 19: real `_swift_allocObject`
+
+`_swift_allocObject(metadata, size, alignMask)` (policy `implemented`)
+allocates `size + 16` zeroed bytes from the guest heap (alignment
+`alignMask + 1` clamped to [8, 4096]), stamps the fast-refcount word
+at `base+0` and the metadata pointer at `base + 8` (the object `isa`
+slot; guest code then populates fields from `base + 16`), and returns
+the base. A zero metadata pointer returns 0.
+
+## Phase 20: conditional select family
+
+`CSEL/CSINC/CSINV/CSNEG` (including `CSET/CINC/CINV/CNEG` aliases) are
+implemented with their architectural semantics, truncated to the
+destination width: `CSEL` picks `Rn` or `Rm` by the condition;
+`CSINC` picks `Rm` or `Rn + 1`; `CSINV` picks `Rn` or `~Rm`;
+`CSNEG` picks `Rn` or `-Rm` (the register named first is taken when
+the condition holds for `CSINV`/`CSNEG`, and the unincremented second
+source for `CSINC`).
+
+## Phase 21: SIMD vector moves/logical, pair transfers, `sysctlbyname`
+
+- **MOVI/MVNI vector immediate** with the scattered `imm8` fields
+  (bits 18–16 and 9–5), honouring `cmode` lane shapes (byte-replicated
+  for `1110`, shifted immediates for the other documented modes);
+  the FP-immediate `cmode=1111` form remains unsupported and fails
+  loudly.
+- **Vector logical** (`AND/BIC/ORR/ORN/EOR/EON`, three-same template)
+  over the full 128-bit register (or low 64 bits when `Q=0`).
+- **FP pair load/store** (`STP/LDP` with `V=1`) for 32/64/128-bit
+  elements in offset, pre- and post-index modes.
+- **`sysctlbyname`** (policy `implemented`): reads the name string,
+  serves `hw.machine` (`"arm64"`), `hw.model`, `hw.ncpu`, `hw.memsize`
+  and `kern.osversion` with dyld size-query semantics (null buffer
+  returns the needed size via `oldlenp`; a short buffer returns -1 with
+  the needed size stored; unknown names return -1).
+
+## Phase 22: real `_allocateBufferUninitialized`
+
+`Array._allocateBufferUninitialized(minimumCapacity)` (policy
+`implemented`) allocates an `_ArrayBuffer` heap object in guest memory:
+16-byte refcount/isa header, count word (0) at +16, bridged capacity
+word `(capacity << 1) | 1` at +24, elements at +32. The element size
+is read from the element metadata at `x1` (`instanceSize` word at
++0x30, falling back to 8 when zero); the total allocation is
+`32 + capacity * elementSize`. A zero metadata pointer returns 0.
+
+## Phase 23: metadata record prefix + instantiation trampoline
+
+Type-metadata records returned by `_swift_getTypeByMangledNameInContext`
+for non-ObjC types are now allocated with the Swift metadata layout
+guest code relies on: an 8-byte prefix word immediately before the
+record points at a 16-byte template struct whose `+8` field holds a
+trampoline address for `_swift_instantiateGenericMetadata` (a synthetic
+island entry assigned at load). Guest wrappers load `[record-8]`, then
+call `[template+8]`; that arrival is recorded like any trampoline stub
+(policy `zero` for the synthetic symbol in trace mode). ObjC-type
+returns (fabricated external classes) are unchanged.
+
+## Phase 24: real `_swift_initStaticObject`
+
+`_swift_initStaticObject(object)` (policy `implemented`) stamps the
+static strong refcount word (`1 << 32` in the fast-refcount encoding)
+at `object` and returns the object pointer unchanged; a null object
+returns 0.
+
+## Phase 26: Swift stdlib data globals + Foundation singleton batch
+
+Integrated runtime unit (batch, not per-crash patches):
+
+- `__swiftEmptyArrayStorage` (libswiftCore data global) is classified
+  as data and its backing storage is populated as the canonical empty
+  `_ArrayBuffer`: static refcount at +0, `isa` = fabricated
+  ArrayBuffer type metadata at +8, count 0 at +16, bridged capacity
+  word 1 at +24.
+- `_ArrayBuffer` allocation uses the canonical layout of phase 22
+  (count at +16, `(capacity << 1) | 1` at +24).
+- `objc_msgSend` implements `+[NSUserDefaults standardUserDefaults]`:
+  on the `NSUserDefaults` class it returns a cached singleton instance
+  (allocated once with `isa` = the class); other receivers return 0
+  for this selector.
+- Type-metadata records for non-ObjC types share one cached-record
+  helper (template prefix at `record-8`, instantiation trampoline at
+  `template+8`).
+
+## Phase 27: generated A64 decode table (batch ISA codegen)
+
+The official AARCHMRS `Instructions.json` (local copy in
+`spec/isa_ref/`, generated/verified by `verify_isa.py`) is turned
+into a compact static decode table by
+`python spec/isa_ref/gen_isa_tables.py`, which writes
+`app/src/isa_tables.rs` (4429 A64 `Instruction.Instruction` leaf
+encodings as `(mask, value, name)`, sorted by descending mask
+specificity; the JSON is never embedded in the binary). Mask/value
+derivation follows the documented rule: character `i` of each
+encoding `value` string maps to bit `start+width-1-i`; `0`/`1` are
+fixed bits, `x` is don't-care. `isa::decode_instruction(word)`
+returns the first matching entry name; the env-gated guest trace
+prints it. A batch unit test verifies all 4429 entries against
+several don't-care fills plus the README cross-checks
+(`ADD_64_addsub_imm` mask/value, `LDR_64_ldst_immpost` mask/value).
+Execution semantics remain the hand-written families in `cpu.rs`
+(operations pseudocode is stubbed in the BSD JSON subset); the
+generated table is the identification layer for all A64 encodings.
+
+## Phase 28: symbolic-reference types, CCMP/divide/multiply, bridges, TLS
+
+Batch closures from guest-trace analysis:
+
+- `_swift_getTypeByMangledNameInContext` decodes binary typeref
+  streams: symbolic references (kind 0x01 direct / 0x02 indirect,
+  i32 offset added to the payload field address) resolve to nominal
+  descriptors (indirect targets via the bind map's descriptor
+  symbols, e.g. `_$ss23_ContiguousArrayStorageCMn`; direct targets
+  via the descriptor name field at +8). The decoded type name
+  (`Nominal<Args...>`) keys the cached metadata record, whose
+  pattern field count (2 + generic argument count) is stamped at
+  +0x10 for guest instantiation helpers.
+- Conditional compare `CCMP/CCMN` (register and immediate forms)
+  with architectural condition/imm4-flag semantics; data-processing
+  2-source `UDIV/SDIV/LSLV/LSRV/ASRV/RORV` (divide-by-zero yields
+  zero, `INT_MIN/-1` wraps); multiply family `MADD/MSUB`,
+  `SMADDL/SMSUBL`, `UMADDL/UMSUBL`, `SMULH/UMULH`.
+- `_bridgeToObjectiveC` (Swift String -> NSString) for small-string
+  and heap forms into the canonical NSString layout;
+  `+[NSUserDefaults standardUserDefaults]` singleton with empty
+  store semantics for `stringForKey:`/`objectForKey:`/numeric and
+  collection getters (nil/0); `Locale.preferredLanguages` returning
+  a one-element `_ArrayBuffer<String>` (`en-US`).
+- `__tlv_bootstrap`: allocates the TLS storage block (zeroed) for a
+  descriptor, stores its pointer in the descriptor slot, and
+  returns it; later guest loads from bootstrapped slots observe the
+  storage pointer instead of the bootstrap sentinel trampoline.
+
+## Phase 29: import classification + CFRunLoop unit
+
+- All 2851 unique Mach-O bind symbols of the sample binary are
+  classified into integrated units in `spec/IMPORTS.md` (regenerate
+  with `python app/spec/classify_imports.py`): libobjc, libswiftCore
+  C API, Swift mangled libraries, CoreFoundation/Foundation/UIKit/
+  QuartzCore/CoreGraphics C APIs and external classes, libSystem/
+  dispatch/dyld, and other frameworks. The implemented subset is
+  read from `IMPLEMENTED_SYMBOLS` in `cpu.rs`.
+- CFRunLoop unit (policy `implemented`): `CFRunLoopGetMain` /
+  `CFRunLoopGetCurrent` return one cached 32-byte main-run-loop
+  object; `CFRunLoopAddSource`/`AddTimer`/`RemoveSource` track
+  source counts; `CFRunLoopStop` arms a one-shot stopped result;
+  `CFRunLoopWakeUp` arms a handled-source result;
+  `CFRunLoopRunInMode(mode, timeout, afterSources)` returns
+  2 (stopped) once after Stop, 4 (handled source) once after
+  WakeUp, otherwise pumps host thread messages for a bounded
+  slice (timeout capped at 50 ms per turn in this
+  single-threaded host model) and returns 3 (timed out), or 1
+  (finished) when a quit message was pumped. `CFRunLoopRun`
+  repeats turns until a non-timeout result (bounded to three
+  timed-out turns). The timeout double is read from FP register
+  d0 per AAPCS64.
+
+## Phase 30: libSystem memory/random/write + UTF-8 repair
+
+- `malloc`/`calloc`/`realloc` over the guest heap with size
+  tracking for copies (`free` is a no-op in the bump model);
+  `CCRandomGenerateBytes` fills the buffer from a deterministic
+  SplitMix64 stream and returns 0 (-4300 on unwritable buffer);
+  `write(fd, buf, count)` forwards to host stdout/stderr and
+  returns the byte count (-1 on unreadable buffer).
+- `String._fromUTF8Repairing(_:)`: validates the byte buffer as
+  UTF-8 and replaces invalid sequences with U+FFFD, returning
+  `(heap buffer, byte count, repairs_made)` in x0/x1/x2.
+
+## Phase 31: first-frame render path (QuartzCore capture + host raster)
+
+- FP conversion family: `FMOV` (general, both directions,
+  single/double) and float<->integer conversions (`SCVTF/UCVTF`,
+  `FCVTN/P/M/Z/A` signed and unsigned) with architectural
+  rounding modes and saturation; fixed-point scale forms remain
+  unsupported (loud failure).
+- QuartzCore capture unit: `CGColorCreateDeviceRGB`/`GenericRGB`/
+  `SRGB` allocate color objects with stored components;
+  `CGColorGetComponents` writes them out; `CGColorGetRed/Green/
+  Blue/Alpha` return values in d0. `CATransactionBegin/Commit/
+  Flush` track transaction depth and mark the tree dirty.
+  `objc_msgSend` captures view/layer state: `layer` (associated
+  CALayer per view, frame/background mirrored), `setFrame:` /
+  `setBounds:` / `setPosition:` (CGRect/CGPoint in d0-d3),
+  `setBackgroundColor:` / `setBorderColor:` (x2),
+  `setContents:` (x2), `setOpacity:` / `setCornerRadius:` /
+  `setBorderWidth:` (d0), `setHidden:` (x2 BOOL),
+  `setNeedsDisplay` (dirty), `addSublayer:`/`addSubview:`(+insert
+  variants, x2 child), `removeFromSuperview`/`Superlayer`,
+  and `frame`/`bounds` sret getters (x8).
+- Rendering: at window show time the captured tree is flattened
+  (`flatten_visible`: parent offsets accumulated, opacity
+  multiplied, view-owned layers skipped, hidden subtrees culled)
+  and software-rasterized into the host window over the startup
+  background (solid rects blended by effective alpha; contents
+  without a color render as light gray). Host input events
+  (mouse button / key) increment a pending counter consumed by
+  `CFRunLoopRunInMode` as a handled-source result (4).
+
+## Phase 32: CGImage/bitmap-context/CoreText capture + cooperative pump
+
+- CoreGraphics capture unit: `CGDataProvider` (from data or
+  CFData) with `CGDataProviderCopyData` returning a fresh CFData;
+  `CFDataCreate/GetLength/GetBytePtr` and
+  `CFStringCreateWithCString/GetLength` over host-side stores;
+  `CGImageCreate` (provider images) and
+  `CGImageCreateWithImageInRect`, with width/height/bits getters;
+  `CGBitmapContextCreate` contexts recording operations
+  (fill color via `CGContextSetRGBFillColor` /
+  `SetFillColorWithColor`, `FillRect`, `ClearRect`,
+  `DrawImage`, CTM translate/scale/rotate/concat and
+  save/restore stacks), materialized by
+  `CGBitmapContextCreateImage`.
+- CoreText capture: `CTFontCreateWithName`,
+  `CFAttributedStringCreate`, `CTLineCreateWithAttributedString`,
+  and `CTLineDraw` recording text operations (string, size,
+  current fill color, current transform origin) into the context.
+- `CGAffineTransformMakeTranslation/Scale/Rotation/Concat`
+  write matrices to the sret buffer (x8);
+  `_CGAffineTransformIdentity` data storage is populated with the
+  identity matrix; `CACurrentMediaTime` returns elapsed host time
+  in d0; `CFRelease` is a no-op.
+- Flattening expands image/context operations recursively into
+  absolute `FlatOp` fills/text (depth-capped), and the host
+  window draws them (blended fills, GDI text at recorded size).
+- Cooperative interleaving: the first guest run-loop turn in
+  `--gui` mode shows the host window and snapshots layers;
+  later turns refresh the snapshot when the guest committed
+  (`CATransaction`/draw ops marked dirty), pump host messages
+  for a bounded slice, and report host input events as
+  handled-source results. `show_and_pump` now reuses the same
+  shown window (create-once via `show_window`).
+
+## Phase 33: cooperative guest-runloop interleaving
+
+After the delegate IMP returns (or immediately on the
+`ShowNow` path), the interpreter enters a cooperative loop
+between the suspended guest return point and the host window:
+
+- Each slice pumps host messages for 16 ms, refreshes the
+  layer snapshot when the guest committed state, and jumps to
+  the next due guest callback via a sentinel trampoline frame
+  (`UiTick` completion discards the callback result and resumes
+  the suspended state): due `CFRunLoopTimer` C callbacks
+  (info in x0, rescheduled by interval or consumed) and due
+  60 Hz `CADisplayLink` target/selector IMPs.
+- Smoke mode bounds the loop to 30 slices then destroys the
+  window and resumes the guest; interactive mode pumps until
+  the window closes. `CFRunLoopRunInMode` also fires a due
+  timer directly (frame jump, then returns handled-source 4).
+- `CFRunLoopTimerCreate` / `CADisplayLinkCreateWithTarget`
+  allocate captured objects; `addToRunLoop:forMode:`, `start`,
+  `stop`, and `setPaused:` (msgSend) toggle display-link
+  activity; `CFRunLoopAddTimer` activates its timer.
+
+## Phase 34: libdispatch + Swift Concurrency executor unit
+
+- Queues: `dispatch_get_main_queue` / `dispatch_get_global_queue`
+  return cached singleton queue objects;
+  `dispatch_queue_create(label, attr)` creates a queue
+  (concurrent when attr is the
+  `__dispatch_queue_attr_concurrent` value).
+- Blocks: `dispatch_async` on the main queue enqueues onto a
+  FIFO drained by run-loop turns (RunInMode/coop slices);
+  other async/sync submissions and `dispatch_async_f`/
+  `dispatch_sync_f` execute the block invoke pointer
+  (offset +16) immediately via a sentinel frame in this
+  single-threaded host model. `dispatch_after` inserts a
+  deadline block fired by run-loop/coop turns.
+  `dispatch_time` computes absolute monotonic nanoseconds;
+  `dispatch_release` is a no-op. Block execution restores the
+  caller state afterwards (UiTick), except blocks fired from
+  `CFRunLoopRunInMode`, which then return handled-source (4).
+- Swift Concurrency: `MainActor` metadata accessor returns a
+  cached type-metadata record; `MainActor.shared` and
+  `unownedExecutor` return one cached executor singleton;
+  `swift_task_isCurrentExecutor` is true exactly for that
+  singleton (the only executor in this model);
+  `swift_task_reportUnexpectedExecutor` is a no-op reporter.
+
+## Phase 35: multi-image embedded framework loading
+
+`run` now loads embedded framework executables
+(`Payload/*.app/Frameworks/*.framework/<name>`, read by
+`package::load_package` into `framework_binaries`) alongside the
+main executable:
+
+- Each framework image is relocated with a slide into an arena
+  above the trampoline island (1 MiB-aligned cursors after a
+  reserved 1 MiB island span; exceeding the island span is a
+  loud malformed-binary error). Segment bytes land at
+  `vmaddr + slide`; chained fixups (formats 6 and 1) and legacy
+  dyld binds resolve slots at slid addresses, and rebase values
+  gain the slide. All images' binds merge into one map (slots
+  are VA-distinct) feeding the shared trampoline island, and
+  every image's `__stubs` range participates in stub-arrival
+  detection (`in_stub_range`).
+- The `LC_MAIN` entry point remains the main executable's.
+  Framework initializers run since phase 36.
+
+## Phase 36: image initializers, legacy rebases, libc++ string/libSystem units, canonical HeapObject, official fonts
+
+Dyld image initializers now run before `LC_MAIN` in dyld order
+(embedded frameworks in linked-library order, then the main
+image), collected from `__init_offsets` (falling back to
+`__mod_init_func`) and executed through `InitDone` sentinel
+frames in both run loops. Closing the MobileVLCKit initializer
+in batches completed the remaining FP/SIMD execution families
+(three-same integer/compare, FP three-same and DP1/DP2/DP3,
+scalar/vector FMOV immediates, the ASIMDMISC block including
+FCVTN/FCVTL, scalar CNT, and ASIMDALL reductions) and fixed the
+`SCVTF`/`UCVTF` shape rule (the integer width comes from `sf`,
+the float width from `ftype`, independently).
+
+Legacy `dyld_info` rebase streams are now applied for images
+without chained fixups (e.g. NodeMobile): all opcode forms,
+including `DO_REBASE_ADD_ADDR_ULEB` as rebase-once-then-advance
+by the ULEB step (verified against the NodeMobile stream, which
+only parses fully under that reading). This slides internal
+pointers such as vtables that previously stayed at preferred
+addresses.
+
+A libSystem/libc++ batch landed with canonical semantics:
+`std::__1::__next_prime` (deterministic Miller–Rabin over u64,
+`isa::next_prime_u64`, batch-tested against known primes and
+strong pseudoprimes); `memcpy`/`memmove`/`memset`/`bzero`/
+`__memcpy_chk` returning the destination, `strlen`/`strcmp`/
+`strncmp`; `cos`/`sin`/`cosf`/`sinf`; a `sscanf` subset;
+`mach_timebase_info` (1:1); and a single-threaded pthread
+mutex/cond no-op model. The libc++ `std::string` model covers
+char and wide strings (`to_string` via the `x8` sret,
+constructors, `assign`/`append`/`push_back`/`operator=`,
+`c_str`/`data`/`size`/`length`/`empty`/`compare`, `resize`)
+using the layout verified against guest inline string code:
+short strings keep bytes at +0 with the shifted size byte at
++23 (char) or +20 (wide); long strings store data at +0, size
+at +8, and capacity at +16 with bit 63 set; the flag is the
+sign of the byte at +23. Guest lengths are chunk-copied and
+capped so no guest-controlled value can force a huge host
+allocation (an observed 32 GiB allocation failure traced back
+to the self-return loop documented below, not to these paths,
+which are guarded regardless).
+
+Fabricated Swift heap objects now use the official HeapObject
+layout everywhere (`spec/apple_ref/swift_abi/`): metadata at
++0, `InlineRefCounts` at +8 — word 3 for new objects
+(strongExtra=0, unowned=1), the immortal
+`(1<<63)|(2<<33)|0xFFFFFFFF` word for statics
+(`_swift_initStaticObject`, `__swiftEmptyArrayStorage`). This
+corrects `_swift_allocObject`, `_allocateBufferUninitialized`,
+`Locale.preferredLanguages`' array buffer, and the CFRunLoop
+singleton; synthetic fixtures were updated to the canonical
+words.
+
+Text rendering uses a pure-Rust TrueType engine (`src/font.rs`:
+cmap format 4/12, `glyf` simple+composite outlines, winding
+rasterization) over the official iOS font bundle in
+`spec/apple_ref/fonts/`: SF Arabic is embedded (glyf), SF Pro
+loads from the bundle at runtime, with per-character fallback
+between them (CoreText-style). `CTFont*`/`CFAttributedString`
+font resolution and `UIFont` class methods (`systemFontOfSize:`,
+`boldSystemFontOfSize:`, `monospacedSystemFontOfSize:weight:`,
+`fontWithName:size:`, `pointSize`) feed the font kind/size into
+recorded text ops, and the host window rasterizes flattened
+layers through a full framebuffer (alpha-blended rects and
+glyph coverage) instead of GDI text.
+
+### Status at the phase-36 stopping point (diagnosed, partly fixed)
+
+Progress measurements (release binary, Stremio sample): plain
+`run` stops at the first external call (`_malloc` inside the
+MobileVLCKit initializer, 1052 instructions). Trace runs reach
+100K calls / 2.44M instructions cleanly. Two further defects
+were diagnosed and fixed generally:
+
+- **Segment write protection.** Guest memory was one flat
+  writable buffer, so a stray guest `memcpy` silently corrupted
+  code/data. `GuestMemory` now records dyld-style read-only
+  ranges (`__TEXT`, `__DATA_CONST`, `__LINKEDIT`, and segments
+  whose `initprot` lacks the write bit) and enforces them after
+  loading (`freeze_protection`, with a stack-window exemption
+  because our flat layout places the stack over the tail of
+  `__LINKEDIT`). Illegal guest writes now fault loudly with pc
+  and address instead of corrupting silently.
+- **C++ data-bind classification.** `is_data_symbol` now covers
+  Itanium data entities (`__ZTV`/`__ZTI`/`__ZTS`/`__ZTT`
+  vtables/typeinfo, `__ZGV` guard variables, `__ZGR` reference
+  temporaries, non-lambda `__ZZ` function-local statics, and
+  `__ZN...E<member>E` static data members with no argument
+  list). Previously such slots returned island trampoline
+  addresses, so guest code zeroing a static object wrote into
+  the trampoline island (found via NodeMobile's
+  `_ZGVN3ada22url_search_params_iter...5EMPTYE` guard and its
+  `_ZN...5EMPTYE` object).
+
+One defect remains open and blocks deep trace runs (~244K
+calls / ~7.05M instructions in both GUI and non-GUI trace
+modes, reproducible in release):
+
+- **Self-return dispatch loop.** Execution reaches a NodeMobile
+  function epilogue (`RET` at guest `0x10a5b1858`) whose stack
+  slot for x30 contains an island trampoline address
+  (`0x10222d160`/`0x10222d1c0`). The `RET` lands on the
+  trampoline, dispatch returns to `lr` (the same trampoline
+  address), and the stub event repeats forever with zero
+  stepped instructions — the instruction limit never triggers
+  because no instruction executes, and the resulting events
+  vector balloons (observed ~22 GiB RSS, then a 32 GiB stdout
+  string allocation failure in `trace_text`). Evidence so far:
+  the epilogue stack slots for x20/x30 hold consecutive island
+  addresses while the paired slots (x19/x29) are intact;
+  preceding calls are `_strlen`, `_memcpy` (dst descending the
+  stack by 0x150 per recursion level, len 7), `__ZdlPv`,
+  `_getpid`, `_strchr`; guest memory itself is *not* corrupted
+  (file bytes match). The writer that plants island addresses
+  into the two stack slots was not yet pinned: candidates are
+  a guest `memcpy` overrun into the live frame or a host
+  dispatch writing through a mis-modeled pointer. Next step is
+  a targeted watchpoint on the exact slot addresses
+  (`[sp+0x10]`/`[sp+0x20]` writes via both `write_bytes` and
+  `write_u64`, printing the writing pc), then fix the root
+  mis-modeling — not the symptom.
+
+Spec status at stop: `spec check` reports 73/74 approved cases
+passing (fmt/clippy/test/unsafe/placeholder checks all ok).
+The only failing case is `run-stremio-exit-text`, whose
+expected stdout predates initializer-first execution (first
+call is now `_malloc` in the MobileVLCKit initializer instead
+of `_objc_opt_self`); it needs the same regeneration +
+re-approval already applied to `run-stremio-text`,
+`run-stremio-trace-text`, `run-stremio-trace-policy-text`, and
+`run-stremio-gui-smoke-text`, plus the two HeapObject fixtures
+(`run-hello-init-static-text`, `run-hello-heap-object-text`)
+updated to the canonical words. Full Stremio GUI operation
+has not been observed yet: deep traces still stop at the
+self-return loop above, before any Stremio-drawn frame.
+
+## Errors and exit codes
+
+One line on stderr, never a panic (in trace mode an execution error still prints
+the collected trace to stdout first). Exit codes: `0` success
+(`inspect` done, `run` reached the first external call, or trace stopped at
+`max-calls`/`svc`); `2` usage/IO;
+`3` invalid IPA package; `4` unsupported binary; `5` execution stopped abnormally.
+
+| Case | Exit | stderr (exact) |
+|---|---|---|
+| Bad usage (no/unknown subcommand, missing/extra/duplicate arg, misplaced or duplicated flag, `--max-calls` without `--trace`, missing/invalid/non-positive `--max-calls` value, `--gui` without `--trace`, `--window-smoke` without `--gui`) | 2 | `usage: ipa-simulator <inspect\|run> [--json] [--trace] [--max-calls <n>] [--gui] [--window-smoke] <ipa>` |
+| Input unreadable/missing | 2 | `ipa-simulator: <path as given>: <io error>` e.g. `No such file or directory (os error 2)` |
+| Not a readable ZIP (corrupt or encrypted variant) | 3 | `ipa-simulator: <path>: not a readable IPA package (corrupt ZIP or encrypted variant)` |
+| No `Payload/*.app` bundle with `Info.plist` + executable | 3 | `ipa-simulator: <path>: no app bundle (Payload/*.app) with Info.plist and executable found` |
+| Main file not Mach-O | 4 | `ipa-simulator: <executable>: not a Mach-O binary` |
+| Wrong CPU (thin non-arm64, or fat with no arm64 slice) | 4 | `ipa-simulator: <executable>: unsupported CPU type 0x<8 hex digits> (expected arm64)` |
+| Encrypted Mach-O (`cryptid != 0`) | 4 | `ipa-simulator: <executable>: encrypted Mach-O (cryptid <n>) is not supported` |
+| Unsupported instruction | 5 | `ipa-simulator: unsupported instruction 0x<8 hex digits> at pc 0x<hex>` |
+| Guest memory fault | 5 | `ipa-simulator: memory fault at pc 0x<hex> accessing 0x<hex>` |
+| Instruction limit | 5 | `ipa-simulator: instruction limit exceeded (10000000) at pc 0x<hex>` |
+
+Restriction: in a fat binary, an `arm64` slice is used when present; the reported CPU
+type in errors is the first slice's type otherwise.
+
+## Out of scope
+
+- Any window or UIKit rendering (later phase).
+- Full application execution of the embedded frameworks
+  (`NodeMobile`, `KSPlayer`, `MobileVLCKit`, `StremioServer`):
+  they are loaded, relocated, and their dyld initializers run
+  (phase 36), but app-level execution beyond initialization is
+  still being closed in tracing batches.
+- Implementing any imported function (libSystem, libobjc, Foundation, UIKit, …):
+  phase 1 only detects and reports the first one; trace mode returns a policy
+  placeholder (phase-2 zero, phase-3 table) with no side effects and does not
+  implement SVC semantics either.
+- A full A64 implementation — only the subset in `run` step 5; the rest is exit 5.
+- JIT compilation; the interpreter is deliberately first for correctness.
+- Decrypting FairPlay/AltStore-PAL encrypted packages.
+
+## Plan
+
+1. IPA unpack + `Info.plist` + Mach-O parse/inspect (CLI cases).
+2. Guest memory + segment loading + chained fixups/bind map.
+3. Pure-Rust A64 interpreter subset behind `CpuBackend`, starting at `LC_MAIN`.
+4. Import-stub/SVC detection: stop + report at first external call.
+5. Error cases: encrypted IPA, corrupt/missing input, wrong arch, unsupported
+   instruction, instruction limit.
+6. Trace mode: record each stub call, return 0, resume at `lr`.
+7. `--max-calls` cap, SVC-as-final-event, and stop-reason summary.
+8. Preserve collected trace on execution errors (stdout trace + stderr line, exit 5).
+9. Built-in trace return-policy table (retain family identity, everything else zero)
+   with a per-record `return_policy` field.
+10. `_exit` never-return policy in trace mode: `stop_reason: exit`, host exit
+    code `(x0 & 0xFF)`, not counted toward `--max-calls`.
+11. Host window (Win32/GDI from scratch) at `UIApplicationMain` under
+    `--trace --gui`, with bounded `--window-smoke` auto-close for tests.
+12. Real `_objc_opt_self` in trace mode: validate the guest class struct,
+    fabricate/reuse external superclass classes and an empty cache in a guest
+    heap above the stack, return the class pointer (policy `implemented`).
+13. Real `CommandLine.unsafeArgv`/`argc` over a fabricated guest argv,
+    `_swift_getObjCClassFromMetadata` (shape-validated pass-through), and
+    `_NSStringFromClass` allocating a documented 32-byte string object.
+14. Real `_unconditionallyBridgeFromObjectiveC`: validate the phase-7
+    NSString layout, copy its bytes to the guest heap, return buffer+count
+    in `x0`/`x1`.
+15. Real `UIApplicationMain` under `--gui`: resolve the delegate class by
+    the Swift-String name in `x4`/`x5`, allocate app+delegate objects, and
+    trampoline into `application:didFinishLaunchingWithOptions:` in the
+    interpreter loop (sentinel return restores the caller, then the window
+    shows). Missing delegate/IMP falls back to phase-5 behaviour.
+16. Bind-slot trampolines: function bind slots resolve (on guest 8-byte
+    loads) to a reserved island above the heap; arriving there is a stub
+    event with the slot's symbol. Data-classified slots resolve to
+    fabricated classes or 0 instead.
+17. Atomic/exclusive instruction family with architectural single-thread
+    semantics (CAS compare-and-swap, exclusive status success), and
+    chained-fixups format 1 (ARM64E) including authenticated entries
+    canonicalised at load.
+18. Bitfield-move family (`SBFM/BFM/UBFM` with all aliases) and `EXTR`
+    with architectural extract/insert semantics, plus a real
+    `dispatch_once_f` (token check, work execution via trampoline frame,
+    token completion store).
+19. ADD/SUB extended-register forms with all eight extend options and
+    `imm3` shifts, SP-aware operands, and flag-setting variants.
+20. Real `__availability_version_check` over packed guest version arrays
+    (emulated iOS 17.0.0) and ObjC-type extraction for
+    `_swift_getTypeByMangledNameInContext` returning fabricated classes.
+21. Logical-immediate DecodeBitMasks, FP/SIMD scalar load/store over a
+    128-bit vector register file, and `_swift_getObjCClassMetadata`
+    shape-validated pass-through.
+22. Swift-mangling-aware bind classification (function suffixes vs data
+    symbols), per-slot backing storage for data binds, and a cached
+    `_swift_getWitnessTable` allocation keyed by (protocol, type).
+23. Real `_swift_allocObject`: `size + 16` zeroed heap allocation with
+    the metadata pointer stamped at `base + 16`, honouring the alignment
+    mask; zero metadata returns 0.
+24. Conditional-select family (`CSEL/CSINC/CSINV/CSNEG` and aliases)
+    with architectural pick/increment/invert/negate semantics.
+25. SIMD vector subset (MOVI/MVNI immediates, vector logical ops,
+    FP pair transfers) over the 128-bit vector file, and a real
+    `sysctlbyname` with size-query semantics for common `hw.*` keys.
+26. Real `_allocateBufferUninitialized`: `_ArrayBuffer` layout
+    (header, count at +16, bridged capacity word at +24, elements at
+    +32) sized by the element metadata's `instanceSize`.
+27. Metadata-record prefix layout for `getType` results: template
+    pointer at `record-8`, instantiation trampoline at `template+8`,
+    so guest instantiation wrappers can call through it.
+28. Real `_swift_initStaticObject`: stamps the static fast-refcount
+    word at the object and returns it unchanged (null returns 0).
+29. Generated A64 decode table (4429 leaf encodings) from official
+    AARCHMRS JSON via `gen_isa_tables.py`, verified by a batch unit
+    test over all entries and don't-care fills.
+30. Symbolic-reference typeref decoding for `getType` (nominal names
+    from descriptor binds/direct descriptors, pattern field count),
+    `CCMP/CCMN`, 2-source divide/variable-shift, and multiply
+    families (`MADD`..`UMULH`) with architectural semantics.
+31. `_bridgeToObjectiveC`, `NSUserDefaults` singleton + empty-store
+    getters, `Locale.preferredLanguages`, and `__tlv_bootstrap`
+    TLS storage allocation.
+32. Full bind classification into `spec/IMPORTS.md` and the
+    CFRunLoop unit (main-loop singleton, source/timer bookkeeping,
+    stop/wakeup one-shot results, bounded message pumping).
+33. libSystem `malloc`/`calloc`/`realloc`/`free`,
+    `CCRandomGenerateBytes`, `write`, and real
+    `String._fromUTF8Repairing` with U+FFFD replacement.
+34. FP convert/move family, QuartzCore capture (CGColor,
+    CATransaction, CALayer/UIView state via msgSend), flattened
+    software rasterization into the host window, and host input
+    events feeding RunInMode handled-source results.
+35. CGImage/bitmap-context/CoreText capture with recorded draw
+    operations expanded at flatten time, affine transform
+    makers, and cooperative guest-runloop/host-window
+    interleaving (show on first turn, refresh on commit).
+36. Cooperative UI pumping after the delegate IMP: host message
+    slices interleaved with due timer/display-link guest
+    callbacks (sentinel frames), smoke-bounded or until closed.
+37. Multi-image loading: embedded frameworks relocated above
+    the trampoline island with slid fixups/binds, merged bind
+    map and per-image stub ranges.
+37. libdispatch unit (main/global/created queues, async/sync/
+    after block execution via sentinel frames, main-queue FIFO
+    drained by run-loop turns) and Swift Concurrency MainActor
+    executor (`shared`/`unownedExecutor` singleton,
+    `isCurrentExecutor`).
+15. Real `objc_msgSend` dispatch over guest classes: `alloc` (sized by
+    `instanceSize`, `isa` stamped), `init`/`retain`/`autorelease` identity,
+    `release` zero, `class` returns `isa`, nil/unknown returns 0;
+    `msgSendSuper2` unwraps its `objc_super` first field.
+38. Dyld image initializers before `LC_MAIN` in dyld order
+    (frameworks in linked-library order, main image last), the
+    remaining FP/SIMD execution families (ASIMDMISC incl.
+    FCVTN/FCVTL, scalar misc, ASIMDALL reductions), legacy
+    `dyld_info` rebase application, the libc++/libSystem batch
+    (`__next_prime`, string/memory/math helpers, `std::string`
+    char+wide model, pthread no-op model), canonical HeapObject
+    words (metadata@+0, refcounts@+8), and official-font text
+    rendering (embedded SF Arabic + runtime SF Pro, pure-Rust
+    glyf rasterizer, framebuffer host window).
+
+## Decisions
+
+- [x] Target app type for the MVP: UIKit GUI app
+- [x] How ARM64 runs on this x86_64 Windows host: pure-Rust interpreter first, behind a `CpuBackend` trait (JIT later)
+- [x] Phase-1 test app: Stremio 2.1.4 (29) plain IPA from `dl.strem.io` (the AltStore PAL variant is encrypted and unusable off an Apple device)
+- [x] Phase-1 success criterion: loader + interpreter runs until the first external call, then stops and reports it
+- [x] CLI shape: two subcommands, `inspect` and `run`, each taking `[--json] <ipa>`
+- [x] Output format: readable text by default, `--json` for automation; exit codes 0/2/3/4/5 as tabled above
+- [x] "First external call": arrival at a `__stubs` address (branch counts as executed) or an `svc` fetch (svc not counted); reports kind, symbol/library or immediate, stub/pc, x0–x7, sp, lr, executed count
+- [x] Start directly at `LC_MAIN`; dyld initializers are not run in phase 1
+- [x] Errors: single-line stderr messages and distinct exit codes exactly as tabled above
+- [x] Phase-2 CLI: `run --trace` (combinable with `--json`, flags in any order before the path)
+- [x] Phase-2 bound: `--max-calls <n>` with default 100; reaching it stops successfully
+- [x] Phase-2 SVC: recorded as the final event and stops the run (never returned from)
+- [x] Phase-2 records: full per-call snapshot (symbol/library/stub/pc, x0–x7, sp, lr) plus stop-reason summary
+- [x] Phase-2 on execution error: collected trace still printed to stdout, phase-1 error line to stderr, exit 5
+- [x] Phase-3 policies: built into trace mode by exact symbol name; retain/autorelease family returns x0 unchanged, everything else (including release, opt_self, msgSend) returns 0
+- [x] Phase-3 limits unchanged: 10,000,000 instructions, `--max-calls` default 100 raised manually for deeper traces
+- [x] Phase-3 records: every stub event carries `return_policy` (`identity`/`zero`); svc events have none
+- [x] Phase-4 never-return: exact symbol `_exit` only, trace mode only, recorded as `never-return`, stops with `stop_reason: exit` and host exit `(x0 & 0xFF)`, not counted toward `--max-calls`
+- [x] Phase-5 host window: exact Swift `UIApplicationMain` symbol, trace + `--gui` only, `host-window` policy; `--window-smoke` auto-closes deterministically; window failure stops with `host-window-failed` (exit 5) preserving the trace
+- [x] Phase-6 `_objc_opt_self`: trace-only real implementation over a guest heap above the stack; superclass/cache slots patched from the bind map, external classes fabricated once by name, invalid shapes return 0
+- [x] Phase-7 Swift stdlib/Foundation bridges: `unsafeArgv`/`argc` over a cached guest argv (executable name only), `_swift_getObjCClassFromMetadata` pass-through on valid class shape, `_NSStringFromClass` allocating `{isa, name*, length}` objects
+- [x] Phase-8 NSString→Swift String bridge: validated copy to a guest-heap buffer, returned as `(buffer, byte count)` in `x0`/`x1`, zeros on invalid input
+- [x] Phase-9 `objc_msgSend`/`msgSendSuper2`: selector dispatch in guest memory for `alloc`/`init`/`retain`/`autorelease`/`release`/`class`, nil and unknown selectors return 0
+- [x] Phase-10 `UIApplicationMain` launch: delegate resolved by name from the registry, guest IMP for `application:didFinishLaunchingWithOptions:` executed via a sentinel trampoline inside the trace loop, window shown after it returns
+- [x] Phase-11 bind trampolines: guest loads from function bind slots return island addresses above the heap and dispatch as stub events from both run modes; data slots fabricate classes or read 0
+- [x] Quality rule (user correction): production semantics for general ABIs/formats, reusable across apps; unimplemented things fail loudly, trace placeholders are diagnostic-only, never product behaviour
+- [x] Phase-12 atomics + ARM64E fixups: exclusive/acquire/release/CAS family under a documented single-thread model, and chained pointer format 1 with auth stripping at load
+- [x] Phase-13 CPU completeness + `dispatch_once_f`: full bitfield-move semantics (extract/insert/sign-extend forms) and EXTR, plus token-checked once execution through the trampoline frame with completion store
+- [x] Phase-14 ADD/SUB extended register: all extend options (zero/sign, byte/half/word/full) with `imm3` shift, SP-aware operands, and S-variant flags
+- [x] Phase-15 dyld/Swift availability + type lookup: packed-version array comparison against emulated iOS 17.0.0, and ObjC type extraction from canonical mangling returning fabricated classes (0 when no ObjC type encodes)
+- [x] Phase-16 CPU/FP completeness: logical-immediate DecodeBitMasks, FP/SIMD scalar transfers over a 128-bit vector file, and `_swift_getObjCClassMetadata` pass-through
+- [x] Phase-17 bind classification + witness tables: Swift function-suffix classification for `_$s` symbols, cached 64-byte backing storage for data binds (ivar offsets still read 0), and a cached `_swift_getWitnessTable` allocation
+- [x] Phase-18 guest trace + type metadata records: env-gated (`IPA_SIM_GUEST_TRACE`) ring-buffer instruction trace printed on trace errors, and cached zeroed metadata records for non-ObjC types from `_swift_getTypeByMangledNameInContext` instead of null
+- [x] Phase-19 `_swift_allocObject`: heap allocation of `size + 16` zeroed bytes with alignment-mask handling and the metadata `isa` stamped at `base + 16`
+- [x] Phase-20 conditional select: `CSEL/CSINC/CSINV/CSNEG` with architectural pick/increment/invert/negate semantics for all aliases
+- [x] Phase-21 SIMD + sysctl: MOVI/MVNI vector immediates, vector logical ops, FP pair transfers, and `sysctlbyname` size-query semantics for `hw.machine`/`hw.model`/`hw.ncpu`/`hw.memsize`/`kern.osversion`
+- [x] Phase-22 `_allocateBufferUninitialized`: `_ArrayBuffer` layout (header/`isa`, count at +16, bridged capacity word at +24, elements at +32) sized from the element metadata
+- [x] Phase-23 metadata prefix + instantiation trampoline: `getType` records allocated behind a template pointer whose `+8` field is a synthetic `_swift_instantiateGenericMetadata` trampoline, matching guest wrapper loads at `[record-8]`/`[template+8]`
+- [x] Phase-24 `_swift_initStaticObject`: stamps the static fast-refcount word (`1 << 32`) at the object and returns it unchanged
+- [x] Phase-27 generated A64 decode table: 4429 entries from official AARCHMRS JSON via codegen, batch-verified; JSON not embedded in the binary
+- [x] Phase-28 batch closures: symbolic-reference `getType` decoding, `CCMP/CCMN`, divide/variable-shift and multiply families, `_bridgeToObjectiveC`, `NSUserDefaults` singleton/empty getters, `Locale.preferredLanguages`, `__tlv_bootstrap` TLS storage
+- [x] Phase-29 bind classification (`spec/IMPORTS.md`, 2851 symbols) + CFRunLoop unit (singleton main loop, source bookkeeping, stop/wakeup semantics, bounded pumping)
+- [x] Phase-30 libSystem memory/random/write family and `String._fromUTF8Repairing` (U+FFFD replacement, repairs flag)
+- [x] Phase-31 first-frame render path: FP convert/move family, CGColor/CATransaction/CALayer capture, flattened rasterization to the host window, host input events into the run loop
+- [x] Phase-32 CGImage/bitmap-context/CoreText capture (recorded ops expanded at flatten), affine makers, cooperative runloop/window interleaving
+- [x] Phase-33 cooperative UI pumping: timer/display-link guest callbacks between host message slices, RunInMode timer firing, smoke-bounded slices
+- [x] Phase-34 libdispatch + Swift Concurrency: queue singletons/creation, block execution (async/sync/after, main-queue FIFO), MainActor executor singleton and isCurrentExecutor
+- [x] Phase-35 multi-image framework loading: slid segment/fixup/bind relocation above the island arena, merged binds, per-image stub ranges

@@ -1,0 +1,186 @@
+trace:
+  1. stub-import _objc_opt_self (/usr/lib/libobjc.A.dylib)
+     return_policy: implemented
+     stub: 0x100b941f4
+     pc: 0x1001d8810
+     x0: 0x100f03620
+     x1: 0x0
+     x2: 0x0
+     x3: 0x0
+     x4: 0x0
+     x5: 0x0
+     x6: 0x0
+     x7: 0x0
+     sp: 0x101213fe0
+     lr: 0x1001d8814
+  2. stub-import _objc_opt_self (/usr/lib/libobjc.A.dylib)
+     return_policy: implemented
+     stub: 0x100b941f4
+     pc: 0x1001d8810
+     x0: 0x100f03620
+     x1: 0x0
+     x2: 0x0
+     x3: 0x0
+     x4: 0x0
+     x5: 0x0
+     x6: 0x0
+     x7: 0x0
+     sp: 0x101213fa0
+     lr: 0x1001d8814
+  3. stub-import _$ss11CommandLineO10unsafeArgvSpySpys4Int8VGSgGvgZ (/usr/lib/swift/libswiftCore.dylib)
+     return_policy: implemented
+     stub: 0x100b92ab4
+     pc: 0x1001d8708
+     x0: 0x100f03620
+     x1: 0x0
+     x2: 0x0
+     x3: 0x0
+     x4: 0x0
+     x5: 0x0
+     x6: 0x0
+     x7: 0x0
+     sp: 0x101213fb0
+     lr: 0x1001d870c
+  4. stub-import _$ss11CommandLineO4argcs5Int32VvgZ (/usr/lib/swift/libswiftCore.dylib)
+     return_policy: implemented
+     stub: 0x100b92ac0
+     pc: 0x1001d8710
+     x0: 0x101214118
+     x1: 0x0
+     x2: 0x0
+     x3: 0x0
+     x4: 0x0
+     x5: 0x0
+     x6: 0x0
+     x7: 0x0
+     sp: 0x101213fb0
+     lr: 0x1001d8714
+  5. stub-import _$ss11CommandLineO4argcs5Int32VvgZ (/usr/lib/swift/libswiftCore.dylib)
+     return_policy: implemented
+     stub: 0x100b92ac0
+     pc: 0x1001d8714
+     x0: 0x1
+     x1: 0x0
+     x2: 0x0
+     x3: 0x0
+     x4: 0x0
+     x5: 0x0
+     x6: 0x0
+     x7: 0x0
+     sp: 0x101213fb0
+     lr: 0x1001d8718
+  6. stub-import _swift_getObjCClassFromMetadata (/usr/lib/swift/libswiftCore.dylib)
+     return_policy: implemented
+     stub: 0x100b94824
+     pc: 0x1001d8720
+     x0: 0x100f03620
+     x1: 0x0
+     x2: 0x0
+     x3: 0x0
+     x4: 0x0
+     x5: 0x0
+     x6: 0x0
+     x7: 0x0
+     sp: 0x101213fb0
+     lr: 0x1001d8724
+  7. stub-import _NSStringFromClass (/System/Library/Frameworks/Foundation.framework/Foundation)
+     return_policy: implemented
+     stub: 0x100b937c8
+     pc: 0x1001d8724
+     x0: 0x100f03620
+     x1: 0x0
+     x2: 0x0
+     x3: 0x0
+     x4: 0x0
+     x5: 0x0
+     x6: 0x0
+     x7: 0x0
+     sp: 0x101213fb0
+     lr: 0x1001d8728
+  8. stub-import _objc_retainAutoreleasedReturnValue (/usr/lib/libobjc.A.dylib)
+     return_policy: identity
+     stub: 0x100b94230
+     pc: 0x1001d872c
+     x0: 0x101214218
+     x1: 0x0
+     x2: 0x0
+     x3: 0x0
+     x4: 0x0
+     x5: 0x0
+     x6: 0x0
+     x7: 0x0
+     sp: 0x101213fb0
+     lr: 0x1001d8730
+  9. stub-import _$sSS10FoundationE36_unconditionallyBridgeFromObjectiveCySSSo8NSStringCSgFZ (/usr/lib/swift/libswiftFoundation.dylib)
+     return_policy: implemented
+     stub: 0x100b91b9c
+     pc: 0x1001d8734
+     x0: 0x101214218
+     x1: 0x0
+     x2: 0x0
+     x3: 0x0
+     x4: 0x0
+     x5: 0x0
+     x6: 0x0
+     x7: 0x0
+     sp: 0x101213fb0
+     lr: 0x1001d8738
+  10. stub-import _objc_release (/usr/lib/libobjc.A.dylib)
+     return_policy: zero
+     stub: 0x100b94200
+     pc: 0x100022050
+     x0: 0x101214218
+     x1: 0xb
+     x2: 0x0
+     x3: 0x0
+     x4: 0x0
+     x5: 0x0
+     x6: 0x0
+     x7: 0x0
+     sp: 0x101213fb0
+     lr: 0x1001d8744
+  11. stub-import _$s5UIKit17UIApplicationMainys5Int32VAD_SpySpys4Int8VGGSgSSSgAJtF (/usr/lib/swift/libswiftUIKit.dylib)
+     return_policy: zero
+     stub: 0x100b915cc
+     pc: 0x1001d875c
+     x0: 0x1
+     x1: 0x101214118
+     x2: 0x0
+     x3: 0x0
+     x4: 0x101214238
+     x5: 0xb
+     x6: 0x0
+     x7: 0x0
+     sp: 0x101213fb0
+     lr: 0x1001d8760
+  12. stub-import _swift_bridgeObjectRelease (/usr/lib/swift/libswiftCore.dylib)
+     return_policy: zero
+     stub: 0x100b9465c
+     pc: 0x1001d8768
+     x0: 0xb
+     x1: 0x101214118
+     x2: 0x0
+     x3: 0x0
+     x4: 0x101214238
+     x5: 0xb
+     x6: 0x0
+     x7: 0x0
+     sp: 0x101213fb0
+     lr: 0x1001d876c
+  13. stub-import _exit (/usr/lib/libSystem.B.dylib)
+     return_policy: never-return
+     stub: 0x100b93dec
+     pc: 0x1001d8770
+     x0: 0x0
+     x1: 0x101214118
+     x2: 0x0
+     x3: 0x0
+     x4: 0x101214238
+     x5: 0xb
+     x6: 0x0
+     x7: 0x0
+     sp: 0x101213fb0
+     lr: 0x1001d8774
+stop_reason: exit
+calls: 13
+instructions_executed: 56

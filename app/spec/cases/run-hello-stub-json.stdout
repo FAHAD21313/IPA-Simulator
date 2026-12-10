@@ -1,0 +1,20 @@
+{
+  "kind": "stub-import",
+  "symbol": "_hello_external",
+  "library": "/usr/lib/libSystem.B.dylib",
+  "stub": "0x100000420",
+  "pc": "0x100000408",
+  "instructions_executed": 3,
+  "registers": {
+    "x0": "0x2a",
+    "x1": "0x7",
+    "x2": "0x0",
+    "x3": "0x0",
+    "x4": "0x0",
+    "x5": "0x0",
+    "x6": "0x0",
+    "x7": "0x0"
+  },
+  "sp": "0x100108000",
+  "lr": "0x10000040c"
+}

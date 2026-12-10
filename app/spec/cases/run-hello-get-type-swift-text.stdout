@@ -1,0 +1,72 @@
+trace:
+  1. stub-import _swift_getTypeByMangledNameInContext (/usr/lib/swift/libswiftCore.dylib)
+     return_policy: implemented
+     stub: 0x100000440
+     pc: 0x100000410
+     x0: 0x100004360
+     x1: 0x2a
+     x2: 0x0
+     x3: 0x0
+     x4: 0x0
+     x5: 0x0
+     x6: 0x0
+     x7: 0x0
+     sp: 0x100108000
+     lr: 0x100000414
+  2. stub-import _hello_after (/usr/lib/libSystem.B.dylib)
+     return_policy: zero
+     stub: 0x10000044c
+     pc: 0x100000418
+     x0: 0x100108018
+     x1: 0x2a
+     x2: 0x0
+     x3: 0x0
+     x4: 0x0
+     x5: 0x0
+     x6: 0x0
+     x7: 0x0
+     sp: 0x100108000
+     lr: 0x10000041c
+  3. stub-import _swift_getTypeByMangledNameInContext (/usr/lib/swift/libswiftCore.dylib)
+     return_policy: implemented
+     stub: 0x100000440
+     pc: 0x10000042c
+     x0: 0x100004360
+     x1: 0x2a
+     x2: 0x0
+     x3: 0x0
+     x4: 0x0
+     x5: 0x0
+     x6: 0x0
+     x7: 0x0
+     sp: 0x100108000
+     lr: 0x100000430
+  4. stub-import _hello_after2 (/usr/lib/libSystem.B.dylib)
+     return_policy: zero
+     stub: 0x100000458
+     pc: 0x100000434
+     x0: 0x100108018
+     x1: 0x100108018
+     x2: 0x0
+     x3: 0x0
+     x4: 0x0
+     x5: 0x0
+     x6: 0x0
+     x7: 0x0
+     sp: 0x100108000
+     lr: 0x100000438
+  5. svc 0x80
+     pc: 0x100000438
+     x0: 0x0
+     x1: 0x100108018
+     x2: 0x0
+     x3: 0x0
+     x4: 0x0
+     x5: 0x0
+     x6: 0x0
+     x7: 0x0
+     sp: 0x100108000
+     lr: 0x100000438
+stop_reason: svc
+calls: 5
+instructions_executed: 14

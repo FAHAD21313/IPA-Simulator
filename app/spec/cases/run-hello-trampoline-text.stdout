@@ -1,0 +1,44 @@
+trace:
+  1. stub-import _hello_after (/usr/lib/libSystem.B.dylib)
+     return_policy: zero
+     stub: 0x101108000
+     pc: 0x10000040c
+     x0: 0x2a
+     x1: 0x0
+     x2: 0x0
+     x3: 0x0
+     x4: 0x0
+     x5: 0x0
+     x6: 0x0
+     x7: 0x0
+     sp: 0x100108000
+     lr: 0x100000410
+  2. stub-import _hello_after (/usr/lib/libSystem.B.dylib)
+     return_policy: zero
+     stub: 0x101108000
+     pc: 0x100000414
+     x0: 0x7
+     x1: 0x0
+     x2: 0x0
+     x3: 0x0
+     x4: 0x0
+     x5: 0x0
+     x6: 0x0
+     x7: 0x0
+     sp: 0x100108000
+     lr: 0x100000418
+  3. svc 0x80
+     pc: 0x100000418
+     x0: 0x0
+     x1: 0x0
+     x2: 0x0
+     x3: 0x0
+     x4: 0x0
+     x5: 0x0
+     x6: 0x0
+     x7: 0x0
+     sp: 0x100108000
+     lr: 0x100000418
+stop_reason: svc
+calls: 3
+instructions_executed: 6

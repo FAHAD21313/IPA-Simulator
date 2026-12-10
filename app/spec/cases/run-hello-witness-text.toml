@@ -1,0 +1,8 @@
+bin.name = "ipa-simulator"
+args = [
+  "run",
+  "--trace",
+  "hello-witness.ipa",
+]
+status.code = 0
+fs.sandbox = true

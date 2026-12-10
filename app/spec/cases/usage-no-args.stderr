@@ -1,0 +1,1 @@
+usage: ipa-simulator <inspect|run> [--json] [--trace] [--max-calls <n>] [--gui] [--window-smoke] <ipa>

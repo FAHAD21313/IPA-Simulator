@@ -1,0 +1,16 @@
+# Build artifacts
+app/target/
+target/
+*.pdb
+*.exe
+*.dll
+*.lib
+
+# OS / editor noise
+.DS_Store
+Thumbs.db
+desktop.ini
+*.swp
+*~
+.idea/
+.vscode/

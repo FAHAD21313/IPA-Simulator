@@ -1,0 +1,104 @@
+{
+  "BuildMachineOSBuild": "26A434",
+  "CFBundleDevelopmentRegion": "en",
+  "CFBundleDisplayName": "Stremio",
+  "CFBundleExecutable": "Stremio",
+  "CFBundleIcons": {
+    "CFBundlePrimaryIcon": {
+      "CFBundleIconFiles": [
+        "StremioIcon60x60"
+      ],
+      "CFBundleIconName": "StremioIcon"
+    }
+  },
+  "CFBundleIcons~ipad": {
+    "CFBundlePrimaryIcon": {
+      "CFBundleIconFiles": [
+        "StremioIcon60x60",
+        "StremioIcon76x76"
+      ],
+      "CFBundleIconName": "StremioIcon"
+    }
+  },
+  "CFBundleIdentifier": "com.stremio.pal",
+  "CFBundleInfoDictionaryVersion": "6.0",
+  "CFBundleName": "Stremio",
+  "CFBundlePackageType": "APPL",
+  "CFBundleShortVersionString": "2.1.4",
+  "CFBundleSupportedPlatforms": [
+    "iPhoneOS"
+  ],
+  "CFBundleURLTypes": [
+    {
+      "CFBundleTypeRole": "Viewer",
+      "CFBundleURLIconFile": "logo",
+      "CFBundleURLName": "com.stremio",
+      "CFBundleURLSchemes": [
+        "stremio"
+      ]
+    }
+  ],
+  "CFBundleVersion": "29",
+  "DTCompiler": "com.apple.compilers.llvm.clang.1_0",
+  "DTPlatformBuild": "24A94232",
+  "DTPlatformName": "iphoneos",
+  "DTPlatformVersion": "27.1",
+  "DTSDKBuild": "24A94232",
+  "DTSDKName": "iphoneos27.1",
+  "DTXcode": "2710",
+  "DTXcodeBuild": "27A9275",
+  "ITSAppUsesNonExemptEncryption": false,
+  "LSApplicationCategoryType": "public.app-category.entertainment",
+  "LSApplicationQueriesSchemes": [
+    "vidhub",
+    "open-vidhub",
+    "vlc-x-callback",
+    "youtube",
+    "vlc",
+    "outplayer",
+    "infuse",
+    "nativeplayer",
+    "iina",
+    "mpv",
+    "moonplayer",
+    "altstore-pal"
+  ],
+  "LSRequiresIPhoneOS": true,
+  "MinimumOSVersion": "15.0",
+  "NSAppTransportSecurity": {
+    "NSAllowsArbitraryLoads": true
+  },
+  "NSSupportsLiveActivities": true,
+  "NSUserActivityTypes": [
+    "handoff"
+  ],
+  "UIAppFonts": [
+    "PlusJakartaSans-Medium.ttf",
+    "PlusJakartaSans-Bold.ttf",
+    "PlusJakartaSans-Regular.ttf"
+  ],
+  "UIApplicationSceneManifest": {
+    "UIApplicationSupportsMultipleScenes": false
+  },
+  "UIApplicationSupportsIndirectInputEvents": true,
+  "UIBackgroundModes": [
+    "audio"
+  ],
+  "UIDeviceFamily": [
+    1,
+    2
+  ],
+  "UILaunchStoryboardName": "LaunchScreen",
+  "UIRequiredDeviceCapabilities": [
+    "arm64"
+  ],
+  "UISupportedInterfaceOrientations": [
+    "UIInterfaceOrientationLandscapeRight",
+    "UIInterfaceOrientationLandscapeLeft",
+    "UIInterfaceOrientationPortrait",
+    "UIInterfaceOrientationPortraitUpsideDown"
+  ],
+  "UISupportsDocumentBrowser": true,
+  "UIUserInterfaceStyle": "Dark",
+  "UIViewControllerBasedStatusBarAppearance": true
+}

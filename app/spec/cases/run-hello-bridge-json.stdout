@@ -1,0 +1,87 @@
+{
+  "calls": [
+    {
+      "index": 1,
+      "kind": "stub-import",
+      "symbol": "_$sSS10FoundationE36_unconditionallyBridgeFromObjectiveCySSSo8NSStringCSgFZ",
+      "library": "/usr/lib/swift/libswiftFoundation.dylib",
+      "return_policy": "implemented",
+      "stub": "0x100000440",
+      "pc": "0x100000408",
+      "registers": {
+        "x0": "0x100004300",
+        "x1": "0x0",
+        "x2": "0x0",
+        "x3": "0x0",
+        "x4": "0x0",
+        "x5": "0x0",
+        "x6": "0x0",
+        "x7": "0x0"
+      },
+      "sp": "0x100108000",
+      "lr": "0x10000040c"
+    },
+    {
+      "index": 2,
+      "kind": "stub-import",
+      "symbol": "_hello_after",
+      "library": "/usr/lib/libSystem.B.dylib",
+      "return_policy": "zero",
+      "stub": "0x10000044c",
+      "pc": "0x100000418",
+      "registers": {
+        "x0": "0x53",
+        "x1": "0x11",
+        "x2": "0x0",
+        "x3": "0x0",
+        "x4": "0x0",
+        "x5": "0x0",
+        "x6": "0x0",
+        "x7": "0x0"
+      },
+      "sp": "0x100108000",
+      "lr": "0x10000041c"
+    },
+    {
+      "index": 3,
+      "kind": "stub-import",
+      "symbol": "_hello_after2",
+      "library": "/usr/lib/libSystem.B.dylib",
+      "return_policy": "zero",
+      "stub": "0x100000458",
+      "pc": "0x100000420",
+      "registers": {
+        "x0": "0x11",
+        "x1": "0x11",
+        "x2": "0x0",
+        "x3": "0x0",
+        "x4": "0x0",
+        "x5": "0x0",
+        "x6": "0x0",
+        "x7": "0x0"
+      },
+      "sp": "0x100108000",
+      "lr": "0x100000424"
+    },
+    {
+      "index": 4,
+      "kind": "svc",
+      "immediate": "0x80",
+      "pc": "0x100000424",
+      "registers": {
+        "x0": "0x0",
+        "x1": "0x11",
+        "x2": "0x0",
+        "x3": "0x0",
+        "x4": "0x0",
+        "x5": "0x0",
+        "x6": "0x0",
+        "x7": "0x0"
+      },
+      "sp": "0x100108000",
+      "lr": "0x100000424"
+    }
+  ],
+  "stop_reason": "svc",
+  "instructions_executed": 9
+}

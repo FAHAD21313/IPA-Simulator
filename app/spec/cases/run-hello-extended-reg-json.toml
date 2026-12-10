@@ -1,0 +1,9 @@
+bin.name = "ipa-simulator"
+args = [
+  "run",
+  "--trace",
+  "--json",
+  "hello-ext.ipa",
+]
+status.code = 0
+fs.sandbox = true

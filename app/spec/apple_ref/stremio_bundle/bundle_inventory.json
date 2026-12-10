@@ -1,0 +1,2600 @@
+{
+  "_meta": {
+    "source_ipa": "Stremio-2.1.4-29-plain.ipa",
+    "source_ipa_bytes": 88270094,
+    "source_ipa_sha256": "9112e942a4ab493586941fd6e3b5a642655e2fd762b01101b09b902cec18251c",
+    "app_bundle": "Stremio.app",
+    "total_entries_in_app": 342,
+    "total_uncompressed_bytes_in_app": 179055926,
+    "note": "Paths are relative to Stremio.app/. Main executable and embedded framework binaries are listed, not copied."
+  },
+  "summary": {
+    "by_category": {
+      "image_or_asset": 7,
+      "app_root_file": 80,
+      "plist": 26,
+      "resource_bundle_file": 46,
+      "media": 1,
+      "embedded_framework_file": 8,
+      "embedded_framework_binary": 4,
+      "localization": 105,
+      "other": 56,
+      "json_data": 4,
+      "font": 3,
+      "javascript": 2
+    },
+    "by_top_level_entry": {
+      "Assets.car": 1,
+      "DSFRegex_DSFRegex.bundle": 3,
+      "Download.m4a": 1,
+      "FFmpegKit_FFmpegKit.bundle": 3,
+      "Firebase_FirebaseCore.bundle": 3,
+      "Firebase_FirebaseCoreExtension.bundle": 3,
+      "Firebase_FirebaseCoreInternal.bundle": 3,
+      "Firebase_FirebaseCrashlytics.bundle": 3,
+      "Firebase_FirebaseInstallations.bundle": 3,
+      "Frameworks": 13,
+      "GoogleDataTransport_GoogleDataTransport.bundle": 3,
+      "GoogleService-Info.plist": 1,
+      "GoogleUtilities_GoogleUtilities-Environment.bundle": 3,
+      "GoogleUtilities_GoogleUtilities-Logger.bundle": 3,
+      "GoogleUtilities_GoogleUtilities-NSData.bundle": 3,
+      "GoogleUtilities_GoogleUtilities-UserDefaults.bundle": 3,
+      "Info.plist": 1,
+      "KSPlayer_KSPlayer.bundle": 15,
+      "LaunchScreen.storyboardc": 4,
+      "Login.storyboardc": 4,
+      "Metadata.appintents": 3,
+      "PkgInfo": 1,
+      "PlugIns": 105,
+      "PlusJakartaSans-Bold.ttf": 1,
+      "PlusJakartaSans-Medium.ttf": 1,
+      "PlusJakartaSans-Regular.ttf": 1,
+      "Promises_FBLPromises.bundle": 3,
+      "Promises_Promises.bundle": 3,
+      "SDWebImage_SDWebImage.bundle": 3,
+      "Settings.bundle": 21,
+      "SnapKit_SnapKit.bundle": 3,
+      "Stremio": 1,
+      "StremioIcon60x60@2x.png": 1,
+      "StremioIcon76x76@2x~ipad.png": 1,
+      "SwiftProtobuf_SwiftProtobuf.bundle": 3,
+      "SwiftSubtitles_SwiftSubtitles.bundle": 3,
+      "TinyCSV_TinyCSV.bundle": 3,
+      "ar.lproj": 2,
+      "be.lproj": 2,
+      "bg.lproj": 2,
+      "bn.lproj": 2,
+      "ca.lproj": 2,
+      "cs.lproj": 2,
+      "da.lproj": 2,
+      "de.lproj": 2,
+      "el.lproj": 2,
+      "en.lproj": 2,
+      "eo.lproj": 2,
+      "es.lproj": 2,
+      "et.lproj": 2,
+      "eu.lproj": 2,
+      "fa.lproj": 2,
+      "fi.lproj": 2,
+      "fr.lproj": 2,
+      "he.lproj": 2,
+      "hi.lproj": 2,
+      "hr.lproj": 2,
+      "hu.lproj": 2,
+      "id.lproj": 2,
+      "interfaceLanguages.json": 1,
+      "it.lproj": 2,
+      "ja.lproj": 2,
+      "ko.lproj": 2,
+      "lt.lproj": 2,
+      "menus.json": 1,
+      "mk.lproj": 2,
+      "my.lproj": 2,
+      "nanopb_nanopb.bundle": 3,
+      "nb.lproj": 2,
+      "ne.lproj": 2,
+      "nl.lproj": 2,
+      "nn.lproj": 2,
+      "pa.lproj": 2,
+      "pl.lproj": 2,
+      "pt-BR.lproj": 2,
+      "pt-PT.lproj": 2,
+      "ro.lproj": 2,
+      "ru.lproj": 2,
+      "server.js": 1,
+      "sk.lproj": 2,
+      "sl.lproj": 2,
+      "sr.lproj": 2,
+      "sv.lproj": 2,
+      "ta.lproj": 2,
+      "te.lproj": 2,
+      "tr.lproj": 2,
+      "trailer-wrapper.js": 1,
+      "uk.lproj": 2,
+      "ur.lproj": 2,
+      "vi.lproj": 2,
+      "zh-CN.lproj": 2,
+      "zh-HK.lproj": 2,
+      "zh-TW.lproj": 2
+    }
+  },
+  "embedded_frameworks": [
+    {
+      "framework": "KSPlayer.framework",
+      "binary_path": "Frameworks/KSPlayer.framework/KSPlayer",
+      "binary_size": 41471336,
+      "file_count": 3,
+      "files": [
+        {
+          "path": "Frameworks/KSPlayer.framework/",
+          "size": 0
+        },
+        {
+          "path": "Frameworks/KSPlayer.framework/Info.plist",
+          "size": 752
+        },
+        {
+          "path": "Frameworks/KSPlayer.framework/KSPlayer",
+          "size": 41471336
+        }
+      ]
+    },
+    {
+      "framework": "MobileVLCKit.framework",
+      "binary_path": "Frameworks/MobileVLCKit.framework/MobileVLCKit",
+      "binary_size": 33376488,
+      "file_count": 3,
+      "files": [
+        {
+          "path": "Frameworks/MobileVLCKit.framework/",
+          "size": 0
+        },
+        {
+          "path": "Frameworks/MobileVLCKit.framework/Info.plist",
+          "size": 745
+        },
+        {
+          "path": "Frameworks/MobileVLCKit.framework/MobileVLCKit",
+          "size": 33376488
+        }
+      ]
+    },
+    {
+      "framework": "NodeMobile.framework",
+      "binary_path": "Frameworks/NodeMobile.framework/NodeMobile",
+      "binary_size": 44624608,
+      "file_count": 3,
+      "files": [
+        {
+          "path": "Frameworks/NodeMobile.framework/",
+          "size": 0
+        },
+        {
+          "path": "Frameworks/NodeMobile.framework/Info.plist",
+          "size": 890
+        },
+        {
+          "path": "Frameworks/NodeMobile.framework/NodeMobile",
+          "size": 44624608
+        }
+      ]
+    },
+    {
+      "framework": "StremioServer.framework",
+      "binary_path": "Frameworks/StremioServer.framework/StremioServer",
+      "binary_size": 6020448,
+      "file_count": 3,
+      "files": [
+        {
+          "path": "Frameworks/StremioServer.framework/",
+          "size": 0
+        },
+        {
+          "path": "Frameworks/StremioServer.framework/Info.plist",
+          "size": 724
+        },
+        {
+          "path": "Frameworks/StremioServer.framework/StremioServer",
+          "size": 6020448
+        }
+      ]
+    }
+  ],
+  "files": [
+    {
+      "path": "Assets.car",
+      "size": 24674856,
+      "compressed_size": 24433185,
+      "is_directory": false,
+      "category": "image_or_asset"
+    },
+    {
+      "path": "DSFRegex_DSFRegex.bundle/",
+      "size": 0,
+      "compressed_size": 0,
+      "is_directory": true,
+      "category": "app_root_file"
+    },
+    {
+      "path": "DSFRegex_DSFRegex.bundle/Info.plist",
+      "size": 683,
+      "compressed_size": 510,
+      "is_directory": false,
+      "category": "plist"
+    },
+    {
+      "path": "DSFRegex_DSFRegex.bundle/PrivacyInfo.xcprivacy",
+      "size": 373,
+      "compressed_size": 224,
+      "is_directory": false,
+      "category": "resource_bundle_file"
+    },
+    {
+      "path": "Download.m4a",
+      "size": 61632,
+      "compressed_size": 2815,
+      "is_directory": false,
+      "category": "media"
+    },
+    {
+      "path": "FFmpegKit_FFmpegKit.bundle/",
+      "size": 0,
+      "compressed_size": 0,
+      "is_directory": true,
+      "category": "app_root_file"
+    },
+    {
+      "path": "FFmpegKit_FFmpegKit.bundle/Info.plist",
+      "size": 687,
+      "compressed_size": 509,
+      "is_directory": false,
+      "category": "plist"
+    },
+    {
+      "path": "FFmpegKit_FFmpegKit.bundle/PrivacyInfo.xcprivacy",
+      "size": 893,
+      "compressed_size": 292,
+      "is_directory": false,
+      "category": "resource_bundle_file"
+    },
+    {
+      "path": "Firebase_FirebaseCore.bundle/",
+      "size": 0,
+      "compressed_size": 0,
+      "is_directory": true,
+      "category": "app_root_file"
+    },
+    {
+      "path": "Firebase_FirebaseCore.bundle/Info.plist",
+      "size": 699,
+      "compressed_size": 515,
+      "is_directory": false,
+      "category": "plist"
+    },
+    {
+      "path": "Firebase_FirebaseCore.bundle/PrivacyInfo.xcprivacy",
+      "size": 855,
+      "compressed_size": 300,
+      "is_directory": false,
+      "category": "resource_bundle_file"
+    },
+    {
+      "path": "Firebase_FirebaseCoreExtension.bundle/",
+      "size": 0,
+      "compressed_size": 0,
+      "is_directory": true,
+      "category": "app_root_file"
+    },
+    {
+      "path": "Firebase_FirebaseCoreExtension.bundle/Info.plist",
+      "size": 717,
+      "compressed_size": 523,
+      "is_directory": false,
+      "category": "plist"
+    },
+    {
+      "path": "Firebase_FirebaseCoreExtension.bundle/PrivacyInfo.xcprivacy",
+      "size": 478,
+      "compressed_size": 232,
+      "is_directory": false,
+      "category": "resource_bundle_file"
+    },
+    {
+      "path": "Firebase_FirebaseCoreInternal.bundle/",
+      "size": 0,
+      "compressed_size": 0,
+      "is_directory": true,
+      "category": "app_root_file"
+    },
+    {
+      "path": "Firebase_FirebaseCoreInternal.bundle/Info.plist",
+      "size": 715,
+      "compressed_size": 522,
+      "is_directory": false,
+      "category": "plist"
+    },
+    {
+      "path": "Firebase_FirebaseCoreInternal.bundle/PrivacyInfo.xcprivacy",
+      "size": 855,
+      "compressed_size": 300,
+      "is_directory": false,
+      "category": "resource_bundle_file"
+    },
+    {
+      "path": "Firebase_FirebaseCrashlytics.bundle/",
+      "size": 0,
+      "compressed_size": 0,
+      "is_directory": true,
+      "category": "app_root_file"
+    },
+    {
+      "path": "Firebase_FirebaseCrashlytics.bundle/Info.plist",
+      "size": 713,
+      "compressed_size": 522,
+      "is_directory": false,
+      "category": "plist"
+    },
+    {
+      "path": "Firebase_FirebaseCrashlytics.bundle/PrivacyInfo.xcprivacy",
+      "size": 1383,
+      "compressed_size": 367,
+      "is_directory": false,
+      "category": "resource_bundle_file"
+    },
+    {
+      "path": "Firebase_FirebaseInstallations.bundle/",
+      "size": 0,
+      "compressed_size": 0,
+      "is_directory": true,
+      "category": "app_root_file"
+    },
+    {
+      "path": "Firebase_FirebaseInstallations.bundle/Info.plist",
+      "size": 717,
+      "compressed_size": 522,
+      "is_directory": false,
+      "category": "plist"
+    },
+    {
+      "path": "Firebase_FirebaseInstallations.bundle/PrivacyInfo.xcprivacy",
+      "size": 1105,
+      "compressed_size": 323,
+      "is_directory": false,
+      "category": "resource_bundle_file"
+    },
+    {
+      "path": "Frameworks/",
+      "size": 0,
+      "compressed_size": 0,
+      "is_directory": true,
+      "category": "app_root_file"
+    },
+    {
+      "path": "Frameworks/KSPlayer.framework/",
+      "size": 0,
+      "compressed_size": 0,
+      "is_directory": true,
+      "category": "embedded_framework_file"
+    },
+    {
+      "path": "Frameworks/KSPlayer.framework/Info.plist",
+      "size": 752,
+      "compressed_size": 544,
+      "is_directory": false,
+      "category": "embedded_framework_file"
+    },
+    {
+      "path": "Frameworks/KSPlayer.framework/KSPlayer",
+      "size": 41471336,
+      "compressed_size": 17499183,
+      "is_directory": false,
+      "category": "embedded_framework_binary"
+    },
+    {
+      "path": "Frameworks/MobileVLCKit.framework/",
+      "size": 0,
+      "compressed_size": 0,
+      "is_directory": true,
+      "category": "embedded_framework_file"
+    },
+    {
+      "path": "Frameworks/MobileVLCKit.framework/Info.plist",
+      "size": 745,
+      "compressed_size": 537,
+      "is_directory": false,
+      "category": "embedded_framework_file"
+    },
+    {
+      "path": "Frameworks/MobileVLCKit.framework/MobileVLCKit",
+      "size": 33376488,
+      "compressed_size": 14883900,
+      "is_directory": false,
+      "category": "embedded_framework_binary"
+    },
+    {
+      "path": "Frameworks/NodeMobile.framework/",
+      "size": 0,
+      "compressed_size": 0,
+      "is_directory": true,
+      "category": "embedded_framework_file"
+    },
+    {
+      "path": "Frameworks/NodeMobile.framework/Info.plist",
+      "size": 890,
+      "compressed_size": 637,
+      "is_directory": false,
+      "category": "embedded_framework_file"
+    },
+    {
+      "path": "Frameworks/NodeMobile.framework/NodeMobile",
+      "size": 44624608,
+      "compressed_size": 13944387,
+      "is_directory": false,
+      "category": "embedded_framework_binary"
+    },
+    {
+      "path": "Frameworks/StremioServer.framework/",
+      "size": 0,
+      "compressed_size": 0,
+      "is_directory": true,
+      "category": "embedded_framework_file"
+    },
+    {
+      "path": "Frameworks/StremioServer.framework/Info.plist",
+      "size": 724,
+      "compressed_size": 318,
+      "is_directory": false,
+      "category": "embedded_framework_file"
+    },
+    {
+      "path": "Frameworks/StremioServer.framework/StremioServer",
+      "size": 6020448,
+      "compressed_size": 2905649,
+      "is_directory": false,
+      "category": "embedded_framework_binary"
+    },
+    {
+      "path": "GoogleDataTransport_GoogleDataTransport.bundle/",
+      "size": 0,
+      "compressed_size": 0,
+      "is_directory": true,
+      "category": "app_root_file"
+    },
+    {
+      "path": "GoogleDataTransport_GoogleDataTransport.bundle/Info.plist",
+      "size": 727,
+      "compressed_size": 518,
+      "is_directory": false,
+      "category": "plist"
+    },
+    {
+      "path": "GoogleDataTransport_GoogleDataTransport.bundle/PrivacyInfo.xcprivacy",
+      "size": 1105,
+      "compressed_size": 323,
+      "is_directory": false,
+      "category": "resource_bundle_file"
+    },
+    {
+      "path": "GoogleService-Info.plist",
+      "size": 880,
+      "compressed_size": 429,
+      "is_directory": false,
+      "category": "plist"
+    },
+    {
+      "path": "GoogleUtilities_GoogleUtilities-Environment.bundle/",
+      "size": 0,
+      "compressed_size": 0,
+      "is_directory": true,
+      "category": "app_root_file"
+    },
+    {
+      "path": "GoogleUtilities_GoogleUtilities-Environment.bundle/Info.plist",
+      "size": 735,
+      "compressed_size": 519,
+      "is_directory": false,
+      "category": "plist"
+    },
+    {
+      "path": "GoogleUtilities_GoogleUtilities-Environment.bundle/PrivacyInfo.xcprivacy",
+      "size": 855,
+      "compressed_size": 301,
+      "is_directory": false,
+      "category": "resource_bundle_file"
+    },
+    {
+      "path": "GoogleUtilities_GoogleUtilities-Logger.bundle/",
+      "size": 0,
+      "compressed_size": 0,
+      "is_directory": true,
+      "category": "app_root_file"
+    },
+    {
+      "path": "GoogleUtilities_GoogleUtilities-Logger.bundle/Info.plist",
+      "size": 725,
+      "compressed_size": 516,
+      "is_directory": false,
+      "category": "plist"
+    },
+    {
+      "path": "GoogleUtilities_GoogleUtilities-Logger.bundle/PrivacyInfo.xcprivacy",
+      "size": 478,
+      "compressed_size": 232,
+      "is_directory": false,
+      "category": "resource_bundle_file"
+    },
+    {
+      "path": "GoogleUtilities_GoogleUtilities-NSData.bundle/",
+      "size": 0,
+      "compressed_size": 0,
+      "is_directory": true,
+      "category": "app_root_file"
+    },
+    {
+      "path": "GoogleUtilities_GoogleUtilities-NSData.bundle/Info.plist",
+      "size": 725,
+      "compressed_size": 516,
+      "is_directory": false,
+      "category": "plist"
+    },
+    {
+      "path": "GoogleUtilities_GoogleUtilities-NSData.bundle/PrivacyInfo.xcprivacy",
+      "size": 478,
+      "compressed_size": 232,
+      "is_directory": false,
+      "category": "resource_bundle_file"
+    },
+    {
+      "path": "GoogleUtilities_GoogleUtilities-UserDefaults.bundle/",
+      "size": 0,
+      "compressed_size": 0,
+      "is_directory": true,
+      "category": "app_root_file"
+    },
+    {
+      "path": "GoogleUtilities_GoogleUtilities-UserDefaults.bundle/Info.plist",
+      "size": 737,
+      "compressed_size": 521,
+      "is_directory": false,
+      "category": "plist"
+    },
+    {
+      "path": "GoogleUtilities_GoogleUtilities-UserDefaults.bundle/PrivacyInfo.xcprivacy",
+      "size": 911,
+      "compressed_size": 308,
+      "is_directory": false,
+      "category": "resource_bundle_file"
+    },
+    {
+      "path": "Info.plist",
+      "size": 2254,
+      "compressed_size": 1458,
+      "is_directory": false,
+      "category": "plist"
+    },
+    {
+      "path": "KSPlayer_KSPlayer.bundle/",
+      "size": 0,
+      "compressed_size": 0,
+      "is_directory": true,
+      "category": "app_root_file"
+    },
+    {
+      "path": "KSPlayer_KSPlayer.bundle/Info.plist",
+      "size": 683,
+      "compressed_size": 508,
+      "is_directory": false,
+      "category": "plist"
+    },
+    {
+      "path": "KSPlayer_KSPlayer.bundle/ar.lproj/",
+      "size": 0,
+      "compressed_size": 0,
+      "is_directory": true,
+      "category": "resource_bundle_file"
+    },
+    {
+      "path": "KSPlayer_KSPlayer.bundle/ar.lproj/Localizable.strings",
+      "size": 1885,
+      "compressed_size": 1127,
+      "is_directory": false,
+      "category": "localization"
+    },
+    {
+      "path": "KSPlayer_KSPlayer.bundle/de.lproj/",
+      "size": 0,
+      "compressed_size": 0,
+      "is_directory": true,
+      "category": "resource_bundle_file"
+    },
+    {
+      "path": "KSPlayer_KSPlayer.bundle/de.lproj/Localizable.strings",
+      "size": 1351,
+      "compressed_size": 919,
+      "is_directory": false,
+      "category": "localization"
+    },
+    {
+      "path": "KSPlayer_KSPlayer.bundle/default.metallib",
+      "size": 32003,
+      "compressed_size": 10787,
+      "is_directory": false,
+      "category": "resource_bundle_file"
+    },
+    {
+      "path": "KSPlayer_KSPlayer.bundle/en.lproj/",
+      "size": 0,
+      "compressed_size": 0,
+      "is_directory": true,
+      "category": "resource_bundle_file"
+    },
+    {
+      "path": "KSPlayer_KSPlayer.bundle/en.lproj/Localizable.strings",
+      "size": 121,
+      "compressed_size": 90,
+      "is_directory": false,
+      "category": "localization"
+    },
+    {
+      "path": "KSPlayer_KSPlayer.bundle/es.lproj/",
+      "size": 0,
+      "compressed_size": 0,
+      "is_directory": true,
+      "category": "resource_bundle_file"
+    },
+    {
+      "path": "KSPlayer_KSPlayer.bundle/es.lproj/Localizable.strings",
+      "size": 1413,
+      "compressed_size": 932,
+      "is_directory": false,
+      "category": "localization"
+    },
+    {
+      "path": "KSPlayer_KSPlayer.bundle/fr.lproj/",
+      "size": 0,
+      "compressed_size": 0,
+      "is_directory": true,
+      "category": "resource_bundle_file"
+    },
+    {
+      "path": "KSPlayer_KSPlayer.bundle/fr.lproj/Localizable.strings",
+      "size": 1463,
+      "compressed_size": 935,
+      "is_directory": false,
+      "category": "localization"
+    },
+    {
+      "path": "KSPlayer_KSPlayer.bundle/zh-Hans.lproj/",
+      "size": 0,
+      "compressed_size": 0,
+      "is_directory": true,
+      "category": "resource_bundle_file"
+    },
+    {
+      "path": "KSPlayer_KSPlayer.bundle/zh-Hans.lproj/Localizable.strings",
+      "size": 1036,
+      "compressed_size": 824,
+      "is_directory": false,
+      "category": "localization"
+    },
+    {
+      "path": "LaunchScreen.storyboardc/",
+      "size": 0,
+      "compressed_size": 0,
+      "is_directory": true,
+      "category": "app_root_file"
+    },
+    {
+      "path": "LaunchScreen.storyboardc/01J-lp-oVM-view-Ze5-6b-2t3.nib",
+      "size": 3154,
+      "compressed_size": 1755,
+      "is_directory": false,
+      "category": "other"
+    },
+    {
+      "path": "LaunchScreen.storyboardc/Info.plist",
+      "size": 258,
+      "compressed_size": 149,
+      "is_directory": false,
+      "category": "plist"
+    },
+    {
+      "path": "LaunchScreen.storyboardc/UIViewController-01J-lp-oVM.nib",
+      "size": 924,
+      "compressed_size": 605,
+      "is_directory": false,
+      "category": "other"
+    },
+    {
+      "path": "Login.storyboardc/",
+      "size": 0,
+      "compressed_size": 0,
+      "is_directory": true,
+      "category": "app_root_file"
+    },
+    {
+      "path": "Login.storyboardc/Info.plist",
+      "size": 276,
+      "compressed_size": 160,
+      "is_directory": false,
+      "category": "plist"
+    },
+    {
+      "path": "Login.storyboardc/UINavigationController-ka9-h7-dAH.nib",
+      "size": 1824,
+      "compressed_size": 1085,
+      "is_directory": false,
+      "category": "other"
+    },
+    {
+      "path": "Login.storyboardc/tI4-Gc-GBf-view-qdG-w8-5Uk.nib",
+      "size": 8046,
+      "compressed_size": 3838,
+      "is_directory": false,
+      "category": "other"
+    },
+    {
+      "path": "Metadata.appintents/",
+      "size": 0,
+      "compressed_size": 0,
+      "is_directory": true,
+      "category": "app_root_file"
+    },
+    {
+      "path": "Metadata.appintents/extract.actionsdata",
+      "size": 1453,
+      "compressed_size": 591,
+      "is_directory": false,
+      "category": "other"
+    },
+    {
+      "path": "Metadata.appintents/version.json",
+      "size": 53,
+      "compressed_size": 44,
+      "is_directory": false,
+      "category": "json_data"
+    },
+    {
+      "path": "PkgInfo",
+      "size": 8,
+      "compressed_size": 8,
+      "is_directory": false,
+      "category": "app_root_file"
+    },
+    {
+      "path": "PlugIns/",
+      "size": 0,
+      "compressed_size": 0,
+      "is_directory": true,
+      "category": "app_root_file"
+    },
+    {
+      "path": "PlugIns/StremioDownloadsWidget.appex/",
+      "size": 0,
+      "compressed_size": 0,
+      "is_directory": true,
+      "category": "other"
+    },
+    {
+      "path": "PlugIns/StremioDownloadsWidget.appex/Assets.car",
+      "size": 5474312,
+      "compressed_size": 5383570,
+      "is_directory": false,
+      "category": "image_or_asset"
+    },
+    {
+      "path": "PlugIns/StremioDownloadsWidget.appex/Info.plist",
+      "size": 1119,
+      "compressed_size": 738,
+      "is_directory": false,
+      "category": "plist"
+    },
+    {
+      "path": "PlugIns/StremioDownloadsWidget.appex/Metadata.appintents/",
+      "size": 0,
+      "compressed_size": 0,
+      "is_directory": true,
+      "category": "other"
+    },
+    {
+      "path": "PlugIns/StremioDownloadsWidget.appex/Metadata.appintents/extract.actionsdata",
+      "size": 1477,
+      "compressed_size": 603,
+      "is_directory": false,
+      "category": "other"
+    },
+    {
+      "path": "PlugIns/StremioDownloadsWidget.appex/Metadata.appintents/version.json",
+      "size": 53,
+      "compressed_size": 44,
+      "is_directory": false,
+      "category": "json_data"
+    },
+    {
+      "path": "PlugIns/StremioDownloadsWidget.appex/StremioActivityIcon.png",
+      "size": 8655,
+      "compressed_size": 8490,
+      "is_directory": false,
+      "category": "image_or_asset"
+    },
+    {
+      "path": "PlugIns/StremioDownloadsWidget.appex/StremioDownloadsWidget",
+      "size": 136784,
+      "compressed_size": 32392,
+      "is_directory": false,
+      "category": "other"
+    },
+    {
+      "path": "PlugIns/StremioDownloadsWidget.appex/StremioIcon60x60@2x.png",
+      "size": 12546,
+      "compressed_size": 12466,
+      "is_directory": false,
+      "category": "image_or_asset"
+    },
+    {
+      "path": "PlugIns/StremioDownloadsWidget.appex/StremioIcon76x76@2x~ipad.png",
+      "size": 18395,
+      "compressed_size": 18226,
+      "is_directory": false,
+      "category": "image_or_asset"
+    },
+    {
+      "path": "PlugIns/StremioDownloadsWidget.appex/ar.lproj/",
+      "size": 0,
+      "compressed_size": 0,
+      "is_directory": true,
+      "category": "other"
+    },
+    {
+      "path": "PlugIns/StremioDownloadsWidget.appex/ar.lproj/Localizable.strings",
+      "size": 373,
+      "compressed_size": 220,
+      "is_directory": false,
+      "category": "localization"
+    },
+    {
+      "path": "PlugIns/StremioDownloadsWidget.appex/bg.lproj/",
+      "size": 0,
+      "compressed_size": 0,
+      "is_directory": true,
+      "category": "other"
+    },
+    {
+      "path": "PlugIns/StremioDownloadsWidget.appex/bg.lproj/Localizable.strings",
+      "size": 373,
+      "compressed_size": 220,
+      "is_directory": false,
+      "category": "localization"
+    },
+    {
+      "path": "PlugIns/StremioDownloadsWidget.appex/bn.lproj/",
+      "size": 0,
+      "compressed_size": 0,
+      "is_directory": true,
+      "category": "other"
+    },
+    {
+      "path": "PlugIns/StremioDownloadsWidget.appex/bn.lproj/Localizable.strings",
+      "size": 517,
+      "compressed_size": 263,
+      "is_directory": false,
+      "category": "localization"
+    },
+    {
+      "path": "PlugIns/StremioDownloadsWidget.appex/ca.lproj/",
+      "size": 0,
+      "compressed_size": 0,
+      "is_directory": true,
+      "category": "other"
+    },
+    {
+      "path": "PlugIns/StremioDownloadsWidget.appex/ca.lproj/Localizable.strings",
+      "size": 490,
+      "compressed_size": 281,
+      "is_directory": false,
+      "category": "localization"
+    },
+    {
+      "path": "PlugIns/StremioDownloadsWidget.appex/cs.lproj/",
+      "size": 0,
+      "compressed_size": 0,
+      "is_directory": true,
+      "category": "other"
+    },
+    {
+      "path": "PlugIns/StremioDownloadsWidget.appex/cs.lproj/Localizable.strings",
+      "size": 373,
+      "compressed_size": 220,
+      "is_directory": false,
+      "category": "localization"
+    },
+    {
+      "path": "PlugIns/StremioDownloadsWidget.appex/da.lproj/",
+      "size": 0,
+      "compressed_size": 0,
+      "is_directory": true,
+      "category": "other"
+    },
+    {
+      "path": "PlugIns/StremioDownloadsWidget.appex/da.lproj/Localizable.strings",
+      "size": 373,
+      "compressed_size": 220,
+      "is_directory": false,
+      "category": "localization"
+    },
+    {
+      "path": "PlugIns/StremioDownloadsWidget.appex/de.lproj/",
+      "size": 0,
+      "compressed_size": 0,
+      "is_directory": true,
+      "category": "other"
+    },
+    {
+      "path": "PlugIns/StremioDownloadsWidget.appex/de.lproj/Localizable.strings",
+      "size": 373,
+      "compressed_size": 220,
+      "is_directory": false,
+      "category": "localization"
+    },
+    {
+      "path": "PlugIns/StremioDownloadsWidget.appex/el.lproj/",
+      "size": 0,
+      "compressed_size": 0,
+      "is_directory": true,
+      "category": "other"
+    },
+    {
+      "path": "PlugIns/StremioDownloadsWidget.appex/el.lproj/Localizable.strings",
+      "size": 471,
+      "compressed_size": 273,
+      "is_directory": false,
+      "category": "localization"
+    },
+    {
+      "path": "PlugIns/StremioDownloadsWidget.appex/en.lproj/",
+      "size": 0,
+      "compressed_size": 0,
+      "is_directory": true,
+      "category": "other"
+    },
+    {
+      "path": "PlugIns/StremioDownloadsWidget.appex/en.lproj/Localizable.strings",
+      "size": 373,
+      "compressed_size": 220,
+      "is_directory": false,
+      "category": "localization"
+    },
+    {
+      "path": "PlugIns/StremioDownloadsWidget.appex/eo.lproj/",
+      "size": 0,
+      "compressed_size": 0,
+      "is_directory": true,
+      "category": "other"
+    },
+    {
+      "path": "PlugIns/StremioDownloadsWidget.appex/eo.lproj/Localizable.strings",
+      "size": 373,
+      "compressed_size": 220,
+      "is_directory": false,
+      "category": "localization"
+    },
+    {
+      "path": "PlugIns/StremioDownloadsWidget.appex/es.lproj/",
+      "size": 0,
+      "compressed_size": 0,
+      "is_directory": true,
+      "category": "other"
+    },
+    {
+      "path": "PlugIns/StremioDownloadsWidget.appex/es.lproj/Localizable.strings",
+      "size": 402,
+      "compressed_size": 253,
+      "is_directory": false,
+      "category": "localization"
+    },
+    {
+      "path": "PlugIns/StremioDownloadsWidget.appex/et.lproj/",
+      "size": 0,
+      "compressed_size": 0,
+      "is_directory": true,
+      "category": "other"
+    },
+    {
+      "path": "PlugIns/StremioDownloadsWidget.appex/et.lproj/Localizable.strings",
+      "size": 373,
+      "compressed_size": 220,
+      "is_directory": false,
+      "category": "localization"
+    },
+    {
+      "path": "PlugIns/StremioDownloadsWidget.appex/eu.lproj/",
+      "size": 0,
+      "compressed_size": 0,
+      "is_directory": true,
+      "category": "other"
+    },
+    {
+      "path": "PlugIns/StremioDownloadsWidget.appex/eu.lproj/Localizable.strings",
+      "size": 373,
+      "compressed_size": 220,
+      "is_directory": false,
+      "category": "localization"
+    },
+    {
+      "path": "PlugIns/StremioDownloadsWidget.appex/fa.lproj/",
+      "size": 0,
+      "compressed_size": 0,
+      "is_directory": true,
+      "category": "other"
+    },
+    {
+      "path": "PlugIns/StremioDownloadsWidget.appex/fa.lproj/Localizable.strings",
+      "size": 373,
+      "compressed_size": 220,
+      "is_directory": false,
+      "category": "localization"
+    },
+    {
+      "path": "PlugIns/StremioDownloadsWidget.appex/fi.lproj/",
+      "size": 0,
+      "compressed_size": 0,
+      "is_directory": true,
+      "category": "other"
+    },
+    {
+      "path": "PlugIns/StremioDownloadsWidget.appex/fi.lproj/Localizable.strings",
+      "size": 422,
+      "compressed_size": 253,
+      "is_directory": false,
+      "category": "localization"
+    },
+    {
+      "path": "PlugIns/StremioDownloadsWidget.appex/fr.lproj/",
+      "size": 0,
+      "compressed_size": 0,
+      "is_directory": true,
+      "category": "other"
+    },
+    {
+      "path": "PlugIns/StremioDownloadsWidget.appex/fr.lproj/Localizable.strings",
+      "size": 553,
+      "compressed_size": 270,
+      "is_directory": false,
+      "category": "localization"
+    },
+    {
+      "path": "PlugIns/StremioDownloadsWidget.appex/he.lproj/",
+      "size": 0,
+      "compressed_size": 0,
+      "is_directory": true,
+      "category": "other"
+    },
+    {
+      "path": "PlugIns/StremioDownloadsWidget.appex/he.lproj/Localizable.strings",
+      "size": 373,
+      "compressed_size": 220,
+      "is_directory": false,
+      "category": "localization"
+    },
+    {
+      "path": "PlugIns/StremioDownloadsWidget.appex/hi.lproj/",
+      "size": 0,
+      "compressed_size": 0,
+      "is_directory": true,
+      "category": "other"
+    },
+    {
+      "path": "PlugIns/StremioDownloadsWidget.appex/hi.lproj/Localizable.strings",
+      "size": 373,
+      "compressed_size": 220,
+      "is_directory": false,
+      "category": "localization"
+    },
+    {
+      "path": "PlugIns/StremioDownloadsWidget.appex/hr.lproj/",
+      "size": 0,
+      "compressed_size": 0,
+      "is_directory": true,
+      "category": "other"
+    },
+    {
+      "path": "PlugIns/StremioDownloadsWidget.appex/hr.lproj/Localizable.strings",
+      "size": 373,
+      "compressed_size": 220,
+      "is_directory": false,
+      "category": "localization"
+    },
+    {
+      "path": "PlugIns/StremioDownloadsWidget.appex/hu.lproj/",
+      "size": 0,
+      "compressed_size": 0,
+      "is_directory": true,
+      "category": "other"
+    },
+    {
+      "path": "PlugIns/StremioDownloadsWidget.appex/hu.lproj/Localizable.strings",
+      "size": 373,
+      "compressed_size": 220,
+      "is_directory": false,
+      "category": "localization"
+    },
+    {
+      "path": "PlugIns/StremioDownloadsWidget.appex/id.lproj/",
+      "size": 0,
+      "compressed_size": 0,
+      "is_directory": true,
+      "category": "other"
+    },
+    {
+      "path": "PlugIns/StremioDownloadsWidget.appex/id.lproj/Localizable.strings",
+      "size": 373,
+      "compressed_size": 220,
+      "is_directory": false,
+      "category": "localization"
+    },
+    {
+      "path": "PlugIns/StremioDownloadsWidget.appex/it.lproj/",
+      "size": 0,
+      "compressed_size": 0,
+      "is_directory": true,
+      "category": "other"
+    },
+    {
+      "path": "PlugIns/StremioDownloadsWidget.appex/it.lproj/Localizable.strings",
+      "size": 402,
+      "compressed_size": 234,
+      "is_directory": false,
+      "category": "localization"
+    },
+    {
+      "path": "PlugIns/StremioDownloadsWidget.appex/ja.lproj/",
+      "size": 0,
+      "compressed_size": 0,
+      "is_directory": true,
+      "category": "other"
+    },
+    {
+      "path": "PlugIns/StremioDownloadsWidget.appex/ja.lproj/Localizable.strings",
+      "size": 373,
+      "compressed_size": 220,
+      "is_directory": false,
+      "category": "localization"
+    },
+    {
+      "path": "PlugIns/StremioDownloadsWidget.appex/ko.lproj/",
+      "size": 0,
+      "compressed_size": 0,
+      "is_directory": true,
+      "category": "other"
+    },
+    {
+      "path": "PlugIns/StremioDownloadsWidget.appex/ko.lproj/Localizable.strings",
+      "size": 373,
+      "compressed_size": 220,
+      "is_directory": false,
+      "category": "localization"
+    },
+    {
+      "path": "PlugIns/StremioDownloadsWidget.appex/lt.lproj/",
+      "size": 0,
+      "compressed_size": 0,
+      "is_directory": true,
+      "category": "other"
+    },
+    {
+      "path": "PlugIns/StremioDownloadsWidget.appex/lt.lproj/Localizable.strings",
+      "size": 373,
+      "compressed_size": 220,
+      "is_directory": false,
+      "category": "localization"
+    },
+    {
+      "path": "PlugIns/StremioDownloadsWidget.appex/mk.lproj/",
+      "size": 0,
+      "compressed_size": 0,
+      "is_directory": true,
+      "category": "other"
+    },
+    {
+      "path": "PlugIns/StremioDownloadsWidget.appex/mk.lproj/Localizable.strings",
+      "size": 373,
+      "compressed_size": 220,
+      "is_directory": false,
+      "category": "localization"
+    },
+    {
+      "path": "PlugIns/StremioDownloadsWidget.appex/my.lproj/",
+      "size": 0,
+      "compressed_size": 0,
+      "is_directory": true,
+      "category": "other"
+    },
+    {
+      "path": "PlugIns/StremioDownloadsWidget.appex/my.lproj/Localizable.strings",
+      "size": 373,
+      "compressed_size": 220,
+      "is_directory": false,
+      "category": "localization"
+    },
+    {
+      "path": "PlugIns/StremioDownloadsWidget.appex/nb.lproj/",
+      "size": 0,
+      "compressed_size": 0,
+      "is_directory": true,
+      "category": "other"
+    },
+    {
+      "path": "PlugIns/StremioDownloadsWidget.appex/nb.lproj/Localizable.strings",
+      "size": 373,
+      "compressed_size": 220,
+      "is_directory": false,
+      "category": "localization"
+    },
+    {
+      "path": "PlugIns/StremioDownloadsWidget.appex/ne.lproj/",
+      "size": 0,
+      "compressed_size": 0,
+      "is_directory": true,
+      "category": "other"
+    },
+    {
+      "path": "PlugIns/StremioDownloadsWidget.appex/ne.lproj/Localizable.strings",
+      "size": 373,
+      "compressed_size": 220,
+      "is_directory": false,
+      "category": "localization"
+    },
+    {
+      "path": "PlugIns/StremioDownloadsWidget.appex/nl.lproj/",
+      "size": 0,
+      "compressed_size": 0,
+      "is_directory": true,
+      "category": "other"
+    },
+    {
+      "path": "PlugIns/StremioDownloadsWidget.appex/nl.lproj/Localizable.strings",
+      "size": 377,
+      "compressed_size": 224,
+      "is_directory": false,
+      "category": "localization"
+    },
+    {
+      "path": "PlugIns/StremioDownloadsWidget.appex/nn.lproj/",
+      "size": 0,
+      "compressed_size": 0,
+      "is_directory": true,
+      "category": "other"
+    },
+    {
+      "path": "PlugIns/StremioDownloadsWidget.appex/nn.lproj/Localizable.strings",
+      "size": 373,
+      "compressed_size": 220,
+      "is_directory": false,
+      "category": "localization"
+    },
+    {
+      "path": "PlugIns/StremioDownloadsWidget.appex/pl.lproj/",
+      "size": 0,
+      "compressed_size": 0,
+      "is_directory": true,
+      "category": "other"
+    },
+    {
+      "path": "PlugIns/StremioDownloadsWidget.appex/pl.lproj/Localizable.strings",
+      "size": 373,
+      "compressed_size": 220,
+      "is_directory": false,
+      "category": "localization"
+    },
+    {
+      "path": "PlugIns/StremioDownloadsWidget.appex/pt-BR.lproj/",
+      "size": 0,
+      "compressed_size": 0,
+      "is_directory": true,
+      "category": "other"
+    },
+    {
+      "path": "PlugIns/StremioDownloadsWidget.appex/pt-BR.lproj/Localizable.strings",
+      "size": 373,
+      "compressed_size": 220,
+      "is_directory": false,
+      "category": "localization"
+    },
+    {
+      "path": "PlugIns/StremioDownloadsWidget.appex/pt-PT.lproj/",
+      "size": 0,
+      "compressed_size": 0,
+      "is_directory": true,
+      "category": "other"
+    },
+    {
+      "path": "PlugIns/StremioDownloadsWidget.appex/pt-PT.lproj/Localizable.strings",
+      "size": 493,
+      "compressed_size": 273,
+      "is_directory": false,
+      "category": "localization"
+    },
+    {
+      "path": "PlugIns/StremioDownloadsWidget.appex/ro.lproj/",
+      "size": 0,
+      "compressed_size": 0,
+      "is_directory": true,
+      "category": "other"
+    },
+    {
+      "path": "PlugIns/StremioDownloadsWidget.appex/ro.lproj/Localizable.strings",
+      "size": 492,
+      "compressed_size": 269,
+      "is_directory": false,
+      "category": "localization"
+    },
+    {
+      "path": "PlugIns/StremioDownloadsWidget.appex/ru.lproj/",
+      "size": 0,
+      "compressed_size": 0,
+      "is_directory": true,
+      "category": "other"
+    },
+    {
+      "path": "PlugIns/StremioDownloadsWidget.appex/ru.lproj/Localizable.strings",
+      "size": 373,
+      "compressed_size": 220,
+      "is_directory": false,
+      "category": "localization"
+    },
+    {
+      "path": "PlugIns/StremioDownloadsWidget.appex/sl.lproj/",
+      "size": 0,
+      "compressed_size": 0,
+      "is_directory": true,
+      "category": "other"
+    },
+    {
+      "path": "PlugIns/StremioDownloadsWidget.appex/sl.lproj/Localizable.strings",
+      "size": 373,
+      "compressed_size": 220,
+      "is_directory": false,
+      "category": "localization"
+    },
+    {
+      "path": "PlugIns/StremioDownloadsWidget.appex/sr.lproj/",
+      "size": 0,
+      "compressed_size": 0,
+      "is_directory": true,
+      "category": "other"
+    },
+    {
+      "path": "PlugIns/StremioDownloadsWidget.appex/sr.lproj/Localizable.strings",
+      "size": 373,
+      "compressed_size": 220,
+      "is_directory": false,
+      "category": "localization"
+    },
+    {
+      "path": "PlugIns/StremioDownloadsWidget.appex/sv.lproj/",
+      "size": 0,
+      "compressed_size": 0,
+      "is_directory": true,
+      "category": "other"
+    },
+    {
+      "path": "PlugIns/StremioDownloadsWidget.appex/sv.lproj/Localizable.strings",
+      "size": 373,
+      "compressed_size": 220,
+      "is_directory": false,
+      "category": "localization"
+    },
+    {
+      "path": "PlugIns/StremioDownloadsWidget.appex/ta.lproj/",
+      "size": 0,
+      "compressed_size": 0,
+      "is_directory": true,
+      "category": "other"
+    },
+    {
+      "path": "PlugIns/StremioDownloadsWidget.appex/ta.lproj/Localizable.strings",
+      "size": 373,
+      "compressed_size": 220,
+      "is_directory": false,
+      "category": "localization"
+    },
+    {
+      "path": "PlugIns/StremioDownloadsWidget.appex/te.lproj/",
+      "size": 0,
+      "compressed_size": 0,
+      "is_directory": true,
+      "category": "other"
+    },
+    {
+      "path": "PlugIns/StremioDownloadsWidget.appex/te.lproj/Localizable.strings",
+      "size": 373,
+      "compressed_size": 220,
+      "is_directory": false,
+      "category": "localization"
+    },
+    {
+      "path": "PlugIns/StremioDownloadsWidget.appex/tr.lproj/",
+      "size": 0,
+      "compressed_size": 0,
+      "is_directory": true,
+      "category": "other"
+    },
+    {
+      "path": "PlugIns/StremioDownloadsWidget.appex/tr.lproj/Localizable.strings",
+      "size": 492,
+      "compressed_size": 266,
+      "is_directory": false,
+      "category": "localization"
+    },
+    {
+      "path": "PlugIns/StremioDownloadsWidget.appex/uk.lproj/",
+      "size": 0,
+      "compressed_size": 0,
+      "is_directory": true,
+      "category": "other"
+    },
+    {
+      "path": "PlugIns/StremioDownloadsWidget.appex/uk.lproj/Localizable.strings",
+      "size": 373,
+      "compressed_size": 220,
+      "is_directory": false,
+      "category": "localization"
+    },
+    {
+      "path": "PlugIns/StremioDownloadsWidget.appex/vi.lproj/",
+      "size": 0,
+      "compressed_size": 0,
+      "is_directory": true,
+      "category": "other"
+    },
+    {
+      "path": "PlugIns/StremioDownloadsWidget.appex/vi.lproj/Localizable.strings",
+      "size": 495,
+      "compressed_size": 254,
+      "is_directory": false,
+      "category": "localization"
+    },
+    {
+      "path": "PlugIns/StremioDownloadsWidget.appex/zh-CN.lproj/",
+      "size": 0,
+      "compressed_size": 0,
+      "is_directory": true,
+      "category": "other"
+    },
+    {
+      "path": "PlugIns/StremioDownloadsWidget.appex/zh-CN.lproj/Localizable.strings",
+      "size": 373,
+      "compressed_size": 220,
+      "is_directory": false,
+      "category": "localization"
+    },
+    {
+      "path": "PlugIns/StremioDownloadsWidget.appex/zh-HK.lproj/",
+      "size": 0,
+      "compressed_size": 0,
+      "is_directory": true,
+      "category": "other"
+    },
+    {
+      "path": "PlugIns/StremioDownloadsWidget.appex/zh-HK.lproj/Localizable.strings",
+      "size": 373,
+      "compressed_size": 220,
+      "is_directory": false,
+      "category": "localization"
+    },
+    {
+      "path": "PlugIns/StremioDownloadsWidget.appex/zh-TW.lproj/",
+      "size": 0,
+      "compressed_size": 0,
+      "is_directory": true,
+      "category": "other"
+    },
+    {
+      "path": "PlugIns/StremioDownloadsWidget.appex/zh-TW.lproj/Localizable.strings",
+      "size": 373,
+      "compressed_size": 220,
+      "is_directory": false,
+      "category": "localization"
+    },
+    {
+      "path": "PlusJakartaSans-Bold.ttf",
+      "size": 94444,
+      "compressed_size": 43636,
+      "is_directory": false,
+      "category": "font"
+    },
+    {
+      "path": "PlusJakartaSans-Medium.ttf",
+      "size": 94568,
+      "compressed_size": 43568,
+      "is_directory": false,
+      "category": "font"
+    },
+    {
+      "path": "PlusJakartaSans-Regular.ttf",
+      "size": 94568,
+      "compressed_size": 42379,
+      "is_directory": false,
+      "category": "font"
+    },
+    {
+      "path": "Promises_FBLPromises.bundle/",
+      "size": 0,
+      "compressed_size": 0,
+      "is_directory": true,
+      "category": "app_root_file"
+    },
+    {
+      "path": "Promises_FBLPromises.bundle/Info.plist",
+      "size": 689,
+      "compressed_size": 509,
+      "is_directory": false,
+      "category": "plist"
+    },
+    {
+      "path": "Promises_FBLPromises.bundle/PrivacyInfo.xcprivacy",
+      "size": 373,
+      "compressed_size": 224,
+      "is_directory": false,
+      "category": "resource_bundle_file"
+    },
+    {
+      "path": "Promises_Promises.bundle/",
+      "size": 0,
+      "compressed_size": 0,
+      "is_directory": true,
+      "category": "app_root_file"
+    },
+    {
+      "path": "Promises_Promises.bundle/Info.plist",
+      "size": 683,
+      "compressed_size": 506,
+      "is_directory": false,
+      "category": "plist"
+    },
+    {
+      "path": "Promises_Promises.bundle/PrivacyInfo.xcprivacy",
+      "size": 373,
+      "compressed_size": 224,
+      "is_directory": false,
+      "category": "resource_bundle_file"
+    },
+    {
+      "path": "SDWebImage_SDWebImage.bundle/",
+      "size": 0,
+      "compressed_size": 0,
+      "is_directory": true,
+      "category": "app_root_file"
+    },
+    {
+      "path": "SDWebImage_SDWebImage.bundle/Info.plist",
+      "size": 691,
+      "compressed_size": 512,
+      "is_directory": false,
+      "category": "plist"
+    },
+    {
+      "path": "SDWebImage_SDWebImage.bundle/PrivacyInfo.xcprivacy",
+      "size": 599,
+      "compressed_size": 285,
+      "is_directory": false,
+      "category": "resource_bundle_file"
+    },
+    {
+      "path": "Settings.bundle/",
+      "size": 0,
+      "compressed_size": 0,
+      "is_directory": true,
+      "category": "app_root_file"
+    },
+    {
+      "path": "Settings.bundle/Licenses.plist",
+      "size": 3089,
+      "compressed_size": 439,
+      "is_directory": false,
+      "category": "resource_bundle_file"
+    },
+    {
+      "path": "Settings.bundle/Licenses/",
+      "size": 0,
+      "compressed_size": 0,
+      "is_directory": true,
+      "category": "resource_bundle_file"
+    },
+    {
+      "path": "Settings.bundle/Licenses/Clavier.plist",
+      "size": 1442,
+      "compressed_size": 856,
+      "is_directory": false,
+      "category": "resource_bundle_file"
+    },
+    {
+      "path": "Settings.bundle/Licenses/DifferenceKit.plist",
+      "size": 11717,
+      "compressed_size": 4159,
+      "is_directory": false,
+      "category": "resource_bundle_file"
+    },
+    {
+      "path": "Settings.bundle/Licenses/FirebaseCrashlytics.plist",
+      "size": 11719,
+      "compressed_size": 4160,
+      "is_directory": false,
+      "category": "resource_bundle_file"
+    },
+    {
+      "path": "Settings.bundle/Licenses/FocusTvButton.plist",
+      "size": 1469,
+      "compressed_size": 867,
+      "is_directory": false,
+      "category": "resource_bundle_file"
+    },
+    {
+      "path": "Settings.bundle/Licenses/KSPlayer.plist",
+      "size": 7762,
+      "compressed_size": 2681,
+      "is_directory": false,
+      "category": "resource_bundle_file"
+    },
+    {
+      "path": "Settings.bundle/Licenses/RwLock.plist",
+      "size": 1425,
+      "compressed_size": 839,
+      "is_directory": false,
+      "category": "resource_bundle_file"
+    },
+    {
+      "path": "Settings.bundle/Licenses/SDWebImage.plist",
+      "size": 1448,
+      "compressed_size": 854,
+      "is_directory": false,
+      "category": "resource_bundle_file"
+    },
+    {
+      "path": "Settings.bundle/Licenses/SDWebImageWebPCoder.plist",
+      "size": 1422,
+      "compressed_size": 835,
+      "is_directory": false,
+      "category": "resource_bundle_file"
+    },
+    {
+      "path": "Settings.bundle/Licenses/ShimmerView.plist",
+      "size": 1450,
+      "compressed_size": 850,
+      "is_directory": false,
+      "category": "resource_bundle_file"
+    },
+    {
+      "path": "Settings.bundle/Licenses/SnapKit.plist",
+      "size": 1454,
+      "compressed_size": 850,
+      "is_directory": false,
+      "category": "resource_bundle_file"
+    },
+    {
+      "path": "Settings.bundle/Licenses/Sparkle.plist",
+      "size": 6533,
+      "compressed_size": 2170,
+      "is_directory": false,
+      "category": "resource_bundle_file"
+    },
+    {
+      "path": "Settings.bundle/Licenses/SwiftSubtitles.plist",
+      "size": 1429,
+      "compressed_size": 839,
+      "is_directory": false,
+      "category": "resource_bundle_file"
+    },
+    {
+      "path": "Settings.bundle/Licenses/SwiftyGIF.plist",
+      "size": 1442,
+      "compressed_size": 848,
+      "is_directory": false,
+      "category": "resource_bundle_file"
+    },
+    {
+      "path": "Settings.bundle/Licenses/Toast.plist",
+      "size": 1433,
+      "compressed_size": 842,
+      "is_directory": false,
+      "category": "resource_bundle_file"
+    },
+    {
+      "path": "Settings.bundle/Licenses/VLCKitSPM.plist",
+      "size": 26658,
+      "compressed_size": 9476,
+      "is_directory": false,
+      "category": "resource_bundle_file"
+    },
+    {
+      "path": "Settings.bundle/Root.plist",
+      "size": 1377,
+      "compressed_size": 380,
+      "is_directory": false,
+      "category": "resource_bundle_file"
+    },
+    {
+      "path": "Settings.bundle/en.lproj/",
+      "size": 0,
+      "compressed_size": 0,
+      "is_directory": true,
+      "category": "resource_bundle_file"
+    },
+    {
+      "path": "Settings.bundle/en.lproj/Root.strings",
+      "size": 624,
+      "compressed_size": 274,
+      "is_directory": false,
+      "category": "localization"
+    },
+    {
+      "path": "SnapKit_SnapKit.bundle/",
+      "size": 0,
+      "compressed_size": 0,
+      "is_directory": true,
+      "category": "app_root_file"
+    },
+    {
+      "path": "SnapKit_SnapKit.bundle/Info.plist",
+      "size": 679,
+      "compressed_size": 509,
+      "is_directory": false,
+      "category": "plist"
+    },
+    {
+      "path": "SnapKit_SnapKit.bundle/PrivacyInfo.xcprivacy",
+      "size": 373,
+      "compressed_size": 225,
+      "is_directory": false,
+      "category": "resource_bundle_file"
+    },
+    {
+      "path": "Stremio",
+      "size": 16992648,
+      "compressed_size": 7122247,
+      "is_directory": false,
+      "category": "app_root_file"
+    },
+    {
+      "path": "StremioIcon60x60@2x.png",
+      "size": 12546,
+      "compressed_size": 12466,
+      "is_directory": false,
+      "category": "image_or_asset"
+    },
+    {
+      "path": "StremioIcon76x76@2x~ipad.png",
+      "size": 18395,
+      "compressed_size": 18226,
+      "is_directory": false,
+      "category": "image_or_asset"
+    },
+    {
+      "path": "SwiftProtobuf_SwiftProtobuf.bundle/",
+      "size": 0,
+      "compressed_size": 0,
+      "is_directory": true,
+      "category": "app_root_file"
+    },
+    {
+      "path": "SwiftProtobuf_SwiftProtobuf.bundle/Info.plist",
+      "size": 704,
+      "compressed_size": 514,
+      "is_directory": false,
+      "category": "plist"
+    },
+    {
+      "path": "SwiftProtobuf_SwiftProtobuf.bundle/PrivacyInfo.xcprivacy",
+      "size": 373,
+      "compressed_size": 225,
+      "is_directory": false,
+      "category": "resource_bundle_file"
+    },
+    {
+      "path": "SwiftSubtitles_SwiftSubtitles.bundle/",
+      "size": 0,
+      "compressed_size": 0,
+      "is_directory": true,
+      "category": "app_root_file"
+    },
+    {
+      "path": "SwiftSubtitles_SwiftSubtitles.bundle/Info.plist",
+      "size": 707,
+      "compressed_size": 511,
+      "is_directory": false,
+      "category": "plist"
+    },
+    {
+      "path": "SwiftSubtitles_SwiftSubtitles.bundle/PrivacyInfo.xcprivacy",
+      "size": 373,
+      "compressed_size": 224,
+      "is_directory": false,
+      "category": "resource_bundle_file"
+    },
+    {
+      "path": "TinyCSV_TinyCSV.bundle/",
+      "size": 0,
+      "compressed_size": 0,
+      "is_directory": true,
+      "category": "app_root_file"
+    },
+    {
+      "path": "TinyCSV_TinyCSV.bundle/Info.plist",
+      "size": 679,
+      "compressed_size": 510,
+      "is_directory": false,
+      "category": "plist"
+    },
+    {
+      "path": "TinyCSV_TinyCSV.bundle/PrivacyInfo.xcprivacy",
+      "size": 373,
+      "compressed_size": 224,
+      "is_directory": false,
+      "category": "resource_bundle_file"
+    },
+    {
+      "path": "ar.lproj/",
+      "size": 0,
+      "compressed_size": 0,
+      "is_directory": true,
+      "category": "app_root_file"
+    },
+    {
+      "path": "ar.lproj/Localizable.strings",
+      "size": 18632,
+      "compressed_size": 8764,
+      "is_directory": false,
+      "category": "localization"
+    },
+    {
+      "path": "be.lproj/",
+      "size": 0,
+      "compressed_size": 0,
+      "is_directory": true,
+      "category": "app_root_file"
+    },
+    {
+      "path": "be.lproj/Localizable.strings",
+      "size": 200,
+      "compressed_size": 134,
+      "is_directory": false,
+      "category": "localization"
+    },
+    {
+      "path": "bg.lproj/",
+      "size": 0,
+      "compressed_size": 0,
+      "is_directory": true,
+      "category": "app_root_file"
+    },
+    {
+      "path": "bg.lproj/Localizable.strings",
+      "size": 20790,
+      "compressed_size": 9281,
+      "is_directory": false,
+      "category": "localization"
+    },
+    {
+      "path": "bn.lproj/",
+      "size": 0,
+      "compressed_size": 0,
+      "is_directory": true,
+      "category": "app_root_file"
+    },
+    {
+      "path": "bn.lproj/Localizable.strings",
+      "size": 22264,
+      "compressed_size": 8892,
+      "is_directory": false,
+      "category": "localization"
+    },
+    {
+      "path": "ca.lproj/",
+      "size": 0,
+      "compressed_size": 0,
+      "is_directory": true,
+      "category": "app_root_file"
+    },
+    {
+      "path": "ca.lproj/Localizable.strings",
+      "size": 21438,
+      "compressed_size": 9479,
+      "is_directory": false,
+      "category": "localization"
+    },
+    {
+      "path": "cs.lproj/",
+      "size": 0,
+      "compressed_size": 0,
+      "is_directory": true,
+      "category": "app_root_file"
+    },
+    {
+      "path": "cs.lproj/Localizable.strings",
+      "size": 19469,
+      "compressed_size": 9322,
+      "is_directory": false,
+      "category": "localization"
+    },
+    {
+      "path": "da.lproj/",
+      "size": 0,
+      "compressed_size": 0,
+      "is_directory": true,
+      "category": "app_root_file"
+    },
+    {
+      "path": "da.lproj/Localizable.strings",
+      "size": 17968,
+      "compressed_size": 8967,
+      "is_directory": false,
+      "category": "localization"
+    },
+    {
+      "path": "de.lproj/",
+      "size": 0,
+      "compressed_size": 0,
+      "is_directory": true,
+      "category": "app_root_file"
+    },
+    {
+      "path": "de.lproj/Localizable.strings",
+      "size": 18458,
+      "compressed_size": 9199,
+      "is_directory": false,
+      "category": "localization"
+    },
+    {
+      "path": "el.lproj/",
+      "size": 0,
+      "compressed_size": 0,
+      "is_directory": true,
+      "category": "app_root_file"
+    },
+    {
+      "path": "el.lproj/Localizable.strings",
+      "size": 24158,
+      "compressed_size": 9716,
+      "is_directory": false,
+      "category": "localization"
+    },
+    {
+      "path": "en.lproj/",
+      "size": 0,
+      "compressed_size": 0,
+      "is_directory": true,
+      "category": "app_root_file"
+    },
+    {
+      "path": "en.lproj/Localizable.strings",
+      "size": 15618,
+      "compressed_size": 8144,
+      "is_directory": false,
+      "category": "localization"
+    },
+    {
+      "path": "eo.lproj/",
+      "size": 0,
+      "compressed_size": 0,
+      "is_directory": true,
+      "category": "app_root_file"
+    },
+    {
+      "path": "eo.lproj/Localizable.strings",
+      "size": 16339,
+      "compressed_size": 8621,
+      "is_directory": false,
+      "category": "localization"
+    },
+    {
+      "path": "es.lproj/",
+      "size": 0,
+      "compressed_size": 0,
+      "is_directory": true,
+      "category": "app_root_file"
+    },
+    {
+      "path": "es.lproj/Localizable.strings",
+      "size": 21433,
+      "compressed_size": 9402,
+      "is_directory": false,
+      "category": "localization"
+    },
+    {
+      "path": "et.lproj/",
+      "size": 0,
+      "compressed_size": 0,
+      "is_directory": true,
+      "category": "app_root_file"
+    },
+    {
+      "path": "et.lproj/Localizable.strings",
+      "size": 17487,
+      "compressed_size": 8872,
+      "is_directory": false,
+      "category": "localization"
+    },
+    {
+      "path": "eu.lproj/",
+      "size": 0,
+      "compressed_size": 0,
+      "is_directory": true,
+      "category": "app_root_file"
+    },
+    {
+      "path": "eu.lproj/Localizable.strings",
+      "size": 16031,
+      "compressed_size": 8568,
+      "is_directory": false,
+      "category": "localization"
+    },
+    {
+      "path": "fa.lproj/",
+      "size": 0,
+      "compressed_size": 0,
+      "is_directory": true,
+      "category": "app_root_file"
+    },
+    {
+      "path": "fa.lproj/Localizable.strings",
+      "size": 19680,
+      "compressed_size": 8999,
+      "is_directory": false,
+      "category": "localization"
+    },
+    {
+      "path": "fi.lproj/",
+      "size": 0,
+      "compressed_size": 0,
+      "is_directory": true,
+      "category": "app_root_file"
+    },
+    {
+      "path": "fi.lproj/Localizable.strings",
+      "size": 19653,
+      "compressed_size": 9072,
+      "is_directory": false,
+      "category": "localization"
+    },
+    {
+      "path": "fr.lproj/",
+      "size": 0,
+      "compressed_size": 0,
+      "is_directory": true,
+      "category": "app_root_file"
+    },
+    {
+      "path": "fr.lproj/Localizable.strings",
+      "size": 22298,
+      "compressed_size": 9556,
+      "is_directory": false,
+      "category": "localization"
+    },
+    {
+      "path": "he.lproj/",
+      "size": 0,
+      "compressed_size": 0,
+      "is_directory": true,
+      "category": "app_root_file"
+    },
+    {
+      "path": "he.lproj/Localizable.strings",
+      "size": 17092,
+      "compressed_size": 8619,
+      "is_directory": false,
+      "category": "localization"
+    },
+    {
+      "path": "hi.lproj/",
+      "size": 0,
+      "compressed_size": 0,
+      "is_directory": true,
+      "category": "app_root_file"
+    },
+    {
+      "path": "hi.lproj/Localizable.strings",
+      "size": 17880,
+      "compressed_size": 9003,
+      "is_directory": false,
+      "category": "localization"
+    },
+    {
+      "path": "hr.lproj/",
+      "size": 0,
+      "compressed_size": 0,
+      "is_directory": true,
+      "category": "app_root_file"
+    },
+    {
+      "path": "hr.lproj/Localizable.strings",
+      "size": 18116,
+      "compressed_size": 9076,
+      "is_directory": false,
+      "category": "localization"
+    },
+    {
+      "path": "hu.lproj/",
+      "size": 0,
+      "compressed_size": 0,
+      "is_directory": true,
+      "category": "app_root_file"
+    },
+    {
+      "path": "hu.lproj/Localizable.strings",
+      "size": 19854,
+      "compressed_size": 9377,
+      "is_directory": false,
+      "category": "localization"
+    },
+    {
+      "path": "id.lproj/",
+      "size": 0,
+      "compressed_size": 0,
+      "is_directory": true,
+      "category": "app_root_file"
+    },
+    {
+      "path": "id.lproj/Localizable.strings",
+      "size": 15602,
+      "compressed_size": 8328,
+      "is_directory": false,
+      "category": "localization"
+    },
+    {
+      "path": "interfaceLanguages.json",
+      "size": 4271,
+      "compressed_size": 985,
+      "is_directory": false,
+      "category": "json_data"
+    },
+    {
+      "path": "it.lproj/",
+      "size": 0,
+      "compressed_size": 0,
+      "is_directory": true,
+      "category": "app_root_file"
+    },
+    {
+      "path": "it.lproj/Localizable.strings",
+      "size": 18249,
+      "compressed_size": 8930,
+      "is_directory": false,
+      "category": "localization"
+    },
+    {
+      "path": "ja.lproj/",
+      "size": 0,
+      "compressed_size": 0,
+      "is_directory": true,
+      "category": "app_root_file"
+    },
+    {
+      "path": "ja.lproj/Localizable.strings",
+      "size": 15690,
+      "compressed_size": 8498,
+      "is_directory": false,
+      "category": "localization"
+    },
+    {
+      "path": "ko.lproj/",
+      "size": 0,
+      "compressed_size": 0,
+      "is_directory": true,
+      "category": "app_root_file"
+    },
+    {
+      "path": "ko.lproj/Localizable.strings",
+      "size": 15509,
+      "compressed_size": 8593,
+      "is_directory": false,
+      "category": "localization"
+    },
+    {
+      "path": "lt.lproj/",
+      "size": 0,
+      "compressed_size": 0,
+      "is_directory": true,
+      "category": "app_root_file"
+    },
+    {
+      "path": "lt.lproj/Localizable.strings",
+      "size": 19302,
+      "compressed_size": 9270,
+      "is_directory": false,
+      "category": "localization"
+    },
+    {
+      "path": "menus.json",
+      "size": 2618,
+      "compressed_size": 378,
+      "is_directory": false,
+      "category": "json_data"
+    },
+    {
+      "path": "mk.lproj/",
+      "size": 0,
+      "compressed_size": 0,
+      "is_directory": true,
+      "category": "app_root_file"
+    },
+    {
+      "path": "mk.lproj/Localizable.strings",
+      "size": 19597,
+      "compressed_size": 9189,
+      "is_directory": false,
+      "category": "localization"
+    },
+    {
+      "path": "my.lproj/",
+      "size": 0,
+      "compressed_size": 0,
+      "is_directory": true,
+      "category": "app_root_file"
+    },
+    {
+      "path": "my.lproj/Localizable.strings",
+      "size": 15477,
+      "compressed_size": 8145,
+      "is_directory": false,
+      "category": "localization"
+    },
+    {
+      "path": "nanopb_nanopb.bundle/",
+      "size": 0,
+      "compressed_size": 0,
+      "is_directory": true,
+      "category": "app_root_file"
+    },
+    {
+      "path": "nanopb_nanopb.bundle/Info.plist",
+      "size": 673,
+      "compressed_size": 504,
+      "is_directory": false,
+      "category": "plist"
+    },
+    {
+      "path": "nanopb_nanopb.bundle/PrivacyInfo.xcprivacy",
+      "size": 374,
+      "compressed_size": 224,
+      "is_directory": false,
+      "category": "resource_bundle_file"
+    },
+    {
+      "path": "nb.lproj/",
+      "size": 0,
+      "compressed_size": 0,
+      "is_directory": true,
+      "category": "app_root_file"
+    },
+    {
+      "path": "nb.lproj/Localizable.strings",
+      "size": 15722,
+      "compressed_size": 8303,
+      "is_directory": false,
+      "category": "localization"
+    },
+    {
+      "path": "ne.lproj/",
+      "size": 0,
+      "compressed_size": 0,
+      "is_directory": true,
+      "category": "app_root_file"
+    },
+    {
+      "path": "ne.lproj/Localizable.strings",
+      "size": 15833,
+      "compressed_size": 8296,
+      "is_directory": false,
+      "category": "localization"
+    },
+    {
+      "path": "nl.lproj/",
+      "size": 0,
+      "compressed_size": 0,
+      "is_directory": true,
+      "category": "app_root_file"
+    },
+    {
+      "path": "nl.lproj/Localizable.strings",
+      "size": 16355,
+      "compressed_size": 8566,
+      "is_directory": false,
+      "category": "localization"
+    },
+    {
+      "path": "nn.lproj/",
+      "size": 0,
+      "compressed_size": 0,
+      "is_directory": true,
+      "category": "app_root_file"
+    },
+    {
+      "path": "nn.lproj/Localizable.strings",
+      "size": 15639,
+      "compressed_size": 8274,
+      "is_directory": false,
+      "category": "localization"
+    },
+    {
+      "path": "pa.lproj/",
+      "size": 0,
+      "compressed_size": 0,
+      "is_directory": true,
+      "category": "app_root_file"
+    },
+    {
+      "path": "pa.lproj/Localizable.strings",
+      "size": 163,
+      "compressed_size": 110,
+      "is_directory": false,
+      "category": "localization"
+    },
+    {
+      "path": "pl.lproj/",
+      "size": 0,
+      "compressed_size": 0,
+      "is_directory": true,
+      "category": "app_root_file"
+    },
+    {
+      "path": "pl.lproj/Localizable.strings",
+      "size": 18938,
+      "compressed_size": 9401,
+      "is_directory": false,
+      "category": "localization"
+    },
+    {
+      "path": "pt-BR.lproj/",
+      "size": 0,
+      "compressed_size": 0,
+      "is_directory": true,
+      "category": "app_root_file"
+    },
+    {
+      "path": "pt-BR.lproj/Localizable.strings",
+      "size": 19683,
+      "compressed_size": 9131,
+      "is_directory": false,
+      "category": "localization"
+    },
+    {
+      "path": "pt-PT.lproj/",
+      "size": 0,
+      "compressed_size": 0,
+      "is_directory": true,
+      "category": "app_root_file"
+    },
+    {
+      "path": "pt-PT.lproj/Localizable.strings",
+      "size": 20955,
+      "compressed_size": 9308,
+      "is_directory": false,
+      "category": "localization"
+    },
+    {
+      "path": "ro.lproj/",
+      "size": 0,
+      "compressed_size": 0,
+      "is_directory": true,
+      "category": "app_root_file"
+    },
+    {
+      "path": "ro.lproj/Localizable.strings",
+      "size": 21606,
+      "compressed_size": 9263,
+      "is_directory": false,
+      "category": "localization"
+    },
+    {
+      "path": "ru.lproj/",
+      "size": 0,
+      "compressed_size": 0,
+      "is_directory": true,
+      "category": "app_root_file"
+    },
+    {
+      "path": "ru.lproj/Localizable.strings",
+      "size": 21065,
+      "compressed_size": 9258,
+      "is_directory": false,
+      "category": "localization"
+    },
+    {
+      "path": "server.js",
+      "size": 4793376,
+      "compressed_size": 1275191,
+      "is_directory": false,
+      "category": "javascript"
+    },
+    {
+      "path": "sk.lproj/",
+      "size": 0,
+      "compressed_size": 0,
+      "is_directory": true,
+      "category": "app_root_file"
+    },
+    {
+      "path": "sk.lproj/Localizable.strings",
+      "size": 200,
+      "compressed_size": 142,
+      "is_directory": false,
+      "category": "localization"
+    },
+    {
+      "path": "sl.lproj/",
+      "size": 0,
+      "compressed_size": 0,
+      "is_directory": true,
+      "category": "app_root_file"
+    },
+    {
+      "path": "sl.lproj/Localizable.strings",
+      "size": 15666,
+      "compressed_size": 8290,
+      "is_directory": false,
+      "category": "localization"
+    },
+    {
+      "path": "sr.lproj/",
+      "size": 0,
+      "compressed_size": 0,
+      "is_directory": true,
+      "category": "app_root_file"
+    },
+    {
+      "path": "sr.lproj/Localizable.strings",
+      "size": 19252,
+      "compressed_size": 9149,
+      "is_directory": false,
+      "category": "localization"
+    },
+    {
+      "path": "sv.lproj/",
+      "size": 0,
+      "compressed_size": 0,
+      "is_directory": true,
+      "category": "app_root_file"
+    },
+    {
+      "path": "sv.lproj/Localizable.strings",
+      "size": 18559,
+      "compressed_size": 9073,
+      "is_directory": false,
+      "category": "localization"
+    },
+    {
+      "path": "ta.lproj/",
+      "size": 0,
+      "compressed_size": 0,
+      "is_directory": true,
+      "category": "app_root_file"
+    },
+    {
+      "path": "ta.lproj/Localizable.strings",
+      "size": 20895,
+      "compressed_size": 9195,
+      "is_directory": false,
+      "category": "localization"
+    },
+    {
+      "path": "te.lproj/",
+      "size": 0,
+      "compressed_size": 0,
+      "is_directory": true,
+      "category": "app_root_file"
+    },
+    {
+      "path": "te.lproj/Localizable.strings",
+      "size": 15519,
+      "compressed_size": 8117,
+      "is_directory": false,
+      "category": "localization"
+    },
+    {
+      "path": "tr.lproj/",
+      "size": 0,
+      "compressed_size": 0,
+      "is_directory": true,
+      "category": "app_root_file"
+    },
+    {
+      "path": "tr.lproj/Localizable.strings",
+      "size": 21644,
+      "compressed_size": 9191,
+      "is_directory": false,
+      "category": "localization"
+    },
+    {
+      "path": "trailer-wrapper.js",
+      "size": 7937,
+      "compressed_size": 1803,
+      "is_directory": false,
+      "category": "javascript"
+    },
+    {
+      "path": "uk.lproj/",
+      "size": 0,
+      "compressed_size": 0,
+      "is_directory": true,
+      "category": "app_root_file"
+    },
+    {
+      "path": "uk.lproj/Localizable.strings",
+      "size": 19722,
+      "compressed_size": 9306,
+      "is_directory": false,
+      "category": "localization"
+    },
+    {
+      "path": "ur.lproj/",
+      "size": 0,
+      "compressed_size": 0,
+      "is_directory": true,
+      "category": "app_root_file"
+    },
+    {
+      "path": "ur.lproj/Localizable.strings",
+      "size": 190,
+      "compressed_size": 131,
+      "is_directory": false,
+      "category": "localization"
+    },
+    {
+      "path": "vi.lproj/",
+      "size": 0,
+      "compressed_size": 0,
+      "is_directory": true,
+      "category": "app_root_file"
+    },
+    {
+      "path": "vi.lproj/Localizable.strings",
+      "size": 21392,
+      "compressed_size": 9020,
+      "is_directory": false,
+      "category": "localization"
+    },
+    {
+      "path": "zh-CN.lproj/",
+      "size": 0,
+      "compressed_size": 0,
+      "is_directory": true,
+      "category": "app_root_file"
+    },
+    {
+      "path": "zh-CN.lproj/Localizable.strings",
+      "size": 14243,
+      "compressed_size": 8103,
+      "is_directory": false,
+      "category": "localization"
+    },
+    {
+      "path": "zh-HK.lproj/",
+      "size": 0,
+      "compressed_size": 0,
+      "is_directory": true,
+      "category": "app_root_file"
+    },
+    {
+      "path": "zh-HK.lproj/Localizable.strings",
+      "size": 14243,
+      "compressed_size": 8109,
+      "is_directory": false,
+      "category": "localization"
+    },
+    {
+      "path": "zh-TW.lproj/",
+      "size": 0,
+      "compressed_size": 0,
+      "is_directory": true,
+      "category": "app_root_file"
+    },
+    {
+      "path": "zh-TW.lproj/Localizable.strings",
+      "size": 14263,
+      "compressed_size": 8108,
+      "is_directory": false,
+      "category": "localization"
+    }
+  ]
+}
