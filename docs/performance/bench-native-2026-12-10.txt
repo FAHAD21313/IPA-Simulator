@@ -1,0 +1,11 @@
+bench-native (baseline translator vertical slice)
+host: linux x86_64 (Intel(R) Core(TM) i7-1065G7 CPU @ 1.30GHz)
+guest workload: loop-sum-200 (603 guest instructions/call, x0 result 20100)
+translated code size: 128 bytes
+translation+publish (median of 50): 6.5 us
+native translated: 4000613242 guest instr/s (1000000 calls in 0.151s)
+reference interpreter: 40625458 guest instr/s (2000 run_trace calls, load excluded)
+compiled-rust equivalent: 6834775 calls/s
+native/interpreter speedup on this workload: 98.5x
+verification: PASS (native, interpreter counts and rust equivalent all agree)
+translated code hex: 5341544155488bdf4c8be64c8bea48b8000000000000000048890348b8c80000000000000048894308488b4b08488b034801c8488903488b43084883e80148894308488b43084885c00f85daffffff488b83f000000048898308010000488b03415d415c5bc348b8180000000100000048898308010000488b03415d415c5bc3

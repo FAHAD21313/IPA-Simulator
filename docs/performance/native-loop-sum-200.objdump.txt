@@ -1,0 +1,38 @@
+0000000000000000 <.data>:
+   0:	53                   	push   %rbx
+   1:	41 54                	push   %r12
+   3:	41 55                	push   %r13
+   5:	48 8b df             	mov    %rdi,%rbx
+   8:	4c 8b e6             	mov    %rsi,%r12
+   b:	4c 8b ea             	mov    %rdx,%r13
+   e:	48 b8 00 00 00 00 00 	movabs $0x0,%rax
+  15:	00 00 00 
+  18:	48 89 03             	mov    %rax,(%rbx)
+  1b:	48 b8 c8 00 00 00 00 	movabs $0xc8,%rax
+  22:	00 00 00 
+  25:	48 89 43 08          	mov    %rax,0x8(%rbx)
+  29:	48 8b 4b 08          	mov    0x8(%rbx),%rcx
+  2d:	48 8b 03             	mov    (%rbx),%rax
+  30:	48 01 c8             	add    %rcx,%rax
+  33:	48 89 03             	mov    %rax,(%rbx)
+  36:	48 8b 43 08          	mov    0x8(%rbx),%rax
+  3a:	48 83 e8 01          	sub    $0x1,%rax
+  3e:	48 89 43 08          	mov    %rax,0x8(%rbx)
+  42:	48 8b 43 08          	mov    0x8(%rbx),%rax
+  46:	48 85 c0             	test   %rax,%rax
+  49:	0f 85 da ff ff ff    	jne    0x29
+  4f:	48 8b 83 f0 00 00 00 	mov    0xf0(%rbx),%rax
+  56:	48 89 83 08 01 00 00 	mov    %rax,0x108(%rbx)
+  5d:	48 8b 03             	mov    (%rbx),%rax
+  60:	41 5d                	pop    %r13
+  62:	41 5c                	pop    %r12
+  64:	5b                   	pop    %rbx
+  65:	c3                   	ret
+  66:	48 b8 18 00 00 00 01 	movabs $0x100000018,%rax
+  6d:	00 00 00 
+  70:	48 89 83 08 01 00 00 	mov    %rax,0x108(%rbx)
+  77:	48 8b 03             	mov    (%rbx),%rax
+  7a:	41 5d                	pop    %r13
+  7c:	41 5c                	pop    %r12
+  7e:	5b                   	pop    %rbx
+  7f:	c3                   	ret
