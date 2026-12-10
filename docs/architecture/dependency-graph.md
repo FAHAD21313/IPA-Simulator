@@ -64,3 +64,12 @@ its output are archived under `docs/performance/`).
 4. No global mutable state: `GuestState`/`LoadedImage` ownership stays
    explicit (existing `OnceLock` window/font statics are legacy, tracked
    in the audit §8.4).
+
+## Cycle-2 additions
+
+- `translator::engine` depends on `translator` (lowering), `arm64`,
+  `x86_64::exec_mem::CodeArena`, `loader` (image + import helpers),
+  `cpu` (bench oracle only, via `translator::bench`).
+- `loader::guest_memory` is dependency-free (std only).
+- `cpu::policy` depends only on `error`.
+- Workspace: root virtual manifest, single member `app` (no crate split yet).

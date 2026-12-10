@@ -1,53 +1,57 @@
-# Roadmap — next milestones after this cycle
+# Roadmap — after cycle 2 (dynamic engine foundation)
 
-Entry state: Milestone 0 (containment + reproducible builds) and the
-Milestone 2 vertical slice are done (see `docs/IMPLEMENTATION_REPORT.md`).
-Milestone 1 is *begun* (new code in small modules; `cpu.rs`/`loader.rs`
-split not yet performed). Prioritised next work:
+Entry state: Gates B–E pass at slice scope (see
+`docs/IMPLEMENTATION_REPORT.md`); Gate A is partial (workspace +
+extractions done, `cpu.rs`/`loader.rs` bodies still large); Gate F:
+Linux verified, Windows compile-checked only.
 
-## M1 completion — decomposition (behaviour-preserving)
+## Next: Stremio through the dynamic engine (primary target)
 
-- Split `loader.rs` by responsibility: `guest_memory`, `fixups`,
-  `objc` (fabricated classes + msgSend), `swift` shims, `capture`
-  (CG/CA models), `runloop_dispatch`. Split `cpu.rs`: interpreter core
-  (`step`), trace driver, import dispatch table.
-- Behaviour gate: 42 unit tests + 74 spec cases byte-identical before/after.
-- Then root Cargo workspace (`apps/`, `crates/`) once module boundaries
-  are proven — not before (directive §4: no empty crates).
+- Expand decoder/lowering coverage driven by Stremio trace analysis:
+  FP/SIMD families in NodeMobile/MobileVLCKit initializers (the
+  interpreter's `step()` families are the checklist), pair transfers,
+  pre/post-index forms, extended-register ADD/SUB, more load/store
+  forms (register-offset, literal), CCMP.
+- Expand engine import subset from the interpreter's 141-symbol table
+  by dynamic frequency on Stremio traces (histogram first: which
+  symbols, how many calls, in the first 10M instructions now reachable
+  thanks to the ADR-0004 fix).
+- Run Stremio entry point through `DynEngine` (initializers included)
+  and record: blocks compiled, cache behaviour, dispatcher entries,
+  callouts, first unsupported stop. Iterate until Stremio's own code
+  (not just initializers) executes natively to first frame.
+- Raise/replace the interpreter's 10M instruction cap for deep traces
+  (configurable budget) so Stremio progress is measurable past it.
+- Continue decomposing `cpu.rs` (interpreter core vs trace driver vs
+  import dispatch) and `loader.rs` (objc/swift/capture) behind tests.
 
-## M0 residual — R2 root cause (blocks deep IPA traces)
+## Milestone 3 completion — fast engine
 
-- Watchpoint the saved-x30 stack slots during the Stremio deep trace
-  (plan in `ENGINEERING_AUDIT.md` §11 R2 / SPEC phase-36 note) and fix the
-  writer. Containment (ADR-0003) stays permanently.
+- Register allocation/residency beyond the single-entry cache
+  (liveness-driven, benchmark-gated per ADR-0001 revisit rules).
+- Indirect-branch target cache (BTB) and return chaining; measure
+  dispatcher-entry reductions on call/indirect workloads.
+- Segmented arenas / cross-arena linking; batched publication epochs.
+- Windows-host native run (test + bench + one GUI spec case).
 
-## M3 — fast execution engine (next performance gate)
+## Milestone 4 — end-to-end product path
 
-- Block discovery from loaded images + translation cache keyed by
-  (image identity, guest VA, code version); direct block chaining.
-- Register allocation: start from liveness over the baseline IR-less
-  lowering; measure residency gains on loop/memory workloads before
-  committing to a scheme (directive §10).
-- Lazy NZCV (materialise only at conditional consumers/exits).
-- Callouts from native code to runtime helpers with the ADR-0001 contract
-  extended (arg/result registers, clobber sets).
-- Native execution on Windows (real host run, `ExecMem` Windows path).
+- Engine as the `run` driver (interpreter retained as reference for
+  unsupported blocks with explicit accounting, per directive §6/§11
+  reporting: translated vs fallback vs unsupported counts).
+- Launcher/runner process separation with structured IPC (§15/§20);
+  Linux GUI backend (Wayland-first) behind `crate::window`.
+- Guest threading model design (per-thread GuestState already exists;
+  arena publication must become thread-safe — see ADR-0005 revisit).
 
-## M4 — end-to-end IPA through the translator
+## Milestone 5/6 — adaptive + compatibility/graphics
 
-- Driver: translated blocks for image code with interpreter fallback for
-  unsupported blocks (instrumented, directive §6), callbacks via host
-  frames replaced by native callouts.
-- Small valid graphical IPA (synthetic fixture first, then a hello-world
-  class IPA) running in its own window via the translator; launcher
-  process separation (§20) after the runner path works headless.
-
-## M5/M6 — adaptive + compatibility/graphics expansion
-
-- Optimizing tier + persistent code cache (§12) only with measured wins.
+- Optimizing tier and persistent cache only with measured wins and the
+  §12 trust rules (no unvalidated cached code execution).
 - Runtime-bridge strategy decision (audit Q6) before deeper fabrication.
-- Vulkan-oriented graphics (§19); Linux GUI backend (§15/§20).
+- Vulkan-oriented graphics (§19); media/networking services (§18).
 
-Acceptance for each step: existing tests + spec goldens green (or goldens
-regenerated with a documented reason), bench recorded under
-`docs/performance/`, no silent fallbacks added.
+Acceptance for each step: existing tests + spec goldens green (or
+documented regeneration), bench recorded under `docs/performance/`,
+no silent fallbacks added, no interpreter fallback in paths claimed
+as native.

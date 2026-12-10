@@ -1,246 +1,159 @@
-# Implementation report — directive cycle 1 (Milestones 0 + 2 slice)
+# Implementation report — cycle 2: dynamic binary translation foundation
 
 | | |
 |---|---|
-| Directive | `docs/MASTER_ARCHITECTURE_DIRECTIVE.md` (saved verbatim this cycle) |
-| Baseline audit | `ENGINEERING_AUDIT.md` (repo root; snapshot `docs/ENGINEERING_AUDIT.md`) |
-| Host | Linux x86-64, Intel Core i7-1065G7, rustc/cargo 1.98.1 (pinned) |
-| Outcome | M0 containment + reproducible Linux builds **done**; M1 **begun** (module discipline, no big split yet); M2 **vertical slice done and verified on Linux**; Windows **compile-checked, not executed** |
+| Directive | `docs/MASTER_ARCHITECTURE_DIRECTIVE.md` + cycle-2 directive (dynamic engine + Stremio target) |
+| Baseline (cycle start) | HEAD `cbbe7d8`; 42 unit tests pass; spec replay 70/74; `bench-native` reproduced (native 3.25×10⁹ instr/s that run). LFS-dependent font test skips explicitly when assets unfetched — not counted as validated. |
+| Host | Linux x86-64, Intel i7-1065G7, rustc/cargo 1.98.1 (pinned) |
+| Gates | **A partial · B pass · C pass · D pass · E pass (fixture scope) · F partial** (details §7) |
 
-## 1. What was implemented
+## 1. Baseline preservation (directive §1)
 
-### 1.1 M0 — containment of the runaway dispatch defect (directive §23)
+Recorded before changes: commit `cbbe7d8`, `cargo test` 42/42 (repo) and
+42/42 (audit copy with LFS), spec replay 70/74 (3 GUI cases need a real
+Windows window; 1 pre-existing stale golden `run-stremio-exit-text`),
+`bench-native` reproduced. All preserved at cycle end (§5).
 
-- Zero-progress watchdog in `run_trace` (`app/src/cpu.rs`):
-  `MAX_ZERO_PROGRESS_STUBS = 4096` consecutive import events with no
-  executed guest instruction between them stops the run with
-  `stop_reason: dispatch-loop`, exit 5, collected trace preserved, and a
-  loud `dispatch loop detected at pc … (symbol)` error. New
-  `TraceStop::DispatchLoop` variant. See ADR-0003.
-- **Verified on the real sample:** `run --trace --max-calls 1000000000`
-  previously aborted at 3.36 GiB RSS (audit §9.4); now stops cleanly at
-  248,084 calls / 7,049,988 instructions in 2.36 s / 635 MB RSS, exit 5,
-  loop symbol identified: `__tlv_bootstrap` at pc `0x10222d160`.
-  Instruction count matches the SPEC/audit prediction (~7.05M) — the
-  watchdog fires exactly where execution stops progressing.
-- **Root cause not yet pinned** (which writer plants trampoline addresses
-  into the saved-x30 slots). Containment is in place; the watchpoint
-  investigation is tracked in `docs/roadmap/next-milestones.md`. No
-  instruction skipping or PC fabrication was used to escape the loop.
+## 2. Source review findings acted on (§2 of directive)
 
-### 1.2 M0 — reproducible cross-platform builds (directive §15)
+- Flag capture clobbered the result register before store (ADDS/SUBS with
+  rd≠31 stored garbage; only CMP paths were tested). Fixed with
+  push/pop preservation + regression test in cycle commit `5da1569`.
+- `load_int` bind interception returned trampoline values for stack
+  slots coinciding with GOT VAs — the Stremio x30 root cause (§6).
+- Chained edges initially targeted block prologues (arg-register
+  clobber + stack imbalance) — fixed with post-prologue entry points.
+- A missing fallthrough exit after internal conditional branches let
+  execution fall off block ends — fixed and covered by tests.
+- Temporary slice choices retained deliberately: memory-resident guest
+  registers (cache is single-entry), unchecked legacy-mode addressing
+  (engine mode is bounds-checked), per-site exit stubs (linkage design).
 
-- `window.rs` (Win32/GDI) is now compiled only on Windows; other platforms
-  link `window_stub.rs` with the identical API (`show_window` → false →
-  existing `host-window-failed` path). See ADR-0002.
-- `rust-toolchain.toml` pins channel 1.98.1 (+rustfmt/clippy components).
-- Font unit test detects an unfetched Git-LFS pointer and skips with an
-  explicit message instead of a misleading panic (real bytes still assert).
-- Result: `cargo test` **links and runs natively on Linux** (previously:
-  link failure). Windows target type-checks (see §4).
+## 3. Architecture restructuring (Gate A — partial)
 
-### 1.3 M2 vertical slice — genuine native translation (directive §6–§9)
+- Root virtual workspace (`/Cargo.toml`, member `app`); lockfile at root.
+- Extractions (behaviour-preserving, tests after each):
+  `loader::guest_memory`, `cpu::policy` (trace records + 141-symbol
+  policy table), `translator::state` (GuestState, NZCV, conditions),
+  `translator::tests`, plus new `translator::engine`.
+- `cpu.rs` (4,119 lines: interpreter core + trace driver + dispatch) and
+  `loader.rs` (~3,400 lines) were **not** fully split this cycle; their
+  remaining decomposition is tracked in `docs/roadmap/`. No empty
+  crates were created; dependency direction is documented in
+  `docs/architecture/dependency-graph.md`.
 
-New modules, all owned Rust, no new dependencies:
+## 4. Dynamic engine (Gates B, C, E)
 
-| File | Lines | Contents |
-|---|---:|---|
-| `app/src/arm64/mod.rs` | ~605 | Structured semantic decoder: typed `Decoded` for MovWide, AddSubImm, LogicalImm, ShiftedReg, AddSubExtended (recognised), Csel, Adr/Adrp, all branch forms, BranchReg, LoadStoreUnsigned/Unscaled, Hint; reserved-field validation; loud `Unsupported`/`Reserved` errors; `synth` guest-word builders for tests/bench |
-| `app/src/x86_64/mod.rs` | ~585 | Custom encoder: register/operand models, REX, ModRM/SIB (disp0/8/32), imm forms, `movabs`, ALU/shift/test, `movzx/movsx/movsxd`, `setcc/cmovcc`, stack ops, rel32 label fixups with range checks |
-| `app/src/x86_64/exec_mem.rs` | 212 | `ExecMem`: RW→RX publication (Linux `mmap/mprotect`; Windows `VirtualAlloc/VirtualProtect/FlushInstructionCache`), strict W^X, drop reclamation |
-| `app/src/translator.rs` | ~930 | `GuestState` contract (ADR-0001), block lowering (incl. NZCV capture with ARM-subtract carry inversion, conditional evaluation, CSEL, guest-memory addressing), `TranslatedBlock::execute` |
-| `app/src/translator/bench.rs` | ~215 | `bench-native` harness (see §3) |
+- **Discovery** (`engine::discover`): ≤64-instruction blocks from guest
+  memory, exec-range validated, terminators for direct/cond/call/ret/
+  indirect/SVC/unsupported/import boundaries.
+- **Cache**: `HashMap<guest_pc, block>` over one 8 MiB `CodeArena`
+  (W^X epochs; 64 KiB always-RW linkage tail). No disk cache yet.
+- **Chaining** (ADR-0005): `jmp [rip+slot]` edges to post-prologue
+  entries; unresolved edges land on per-site exit stubs; slots relink
+  in RW linkage memory without touching RX code.
+- **Lazy NZCV** (ADR-0001 evolution): captures only at consumers,
+  clobberers, taken edges, exits; dead flags dropped. **Register
+  cache**: single-entry residency with conservative invalidation.
+- **Bounds-checked ld/st** in engine mode (native unsigned check,
+  `EXIT_MEMORY_FAULT` with exact PC); MADD/MSUB/SMADDL/UMADDL added.
+- **Dispatcher**: imports (supported subset: malloc/calloc/realloc/
+  free/memcpy/memset/strlen/write/_exit — loud `UnsupportedImport`
+  otherwise, no zero-fallback), SVC stops, faults, budgets; stats for
+  blocks/hits/misses/dispatcher entries/callouts/fallbacks (0).
+- **Gate E fixture**: Rust-built synthetic IPA (Mach-O + `__stubs` +
+  legacy binds + ZIP via the existing `zip` crate in tests) executes
+  package→load→native blocks→`_malloc` import→store/load/cmp→
+  multi-block chained loop→`_exit(7)`, with zero interpreter fallback;
+  warm rerun proves cache reuse (0 new compilations).
 
-Lowering highlights (all covered by tests, §2):
-
-- Internal calling convention: arg registers → callee-saved
-  `rbx/r12/r13` (state/mem_base/mem_va) preserved across blocks;
-  `rax/rcx/rdx/r8–r11` scratch. SysV and Win64 prologue variants.
-- Flags via `pushfq/pop` capture → packed NZCV; subtract carry inverted
-  (ARM C = NOT borrow; verified: CMP 5,6 → NZCV `0b1000`, CMP 5,5 →
-  `0b0110`).
-- Branches resolve only inside the block (or to its end); outside targets
-  and indirect BR/BLR are loud translation errors, never stubs.
-- FP/SIMD transfers and pre/post-index forms decode and are rejected
-  loudly by the slice translator (later milestones).
-
-### 1.4 Documentation (directive §24)
-
-- Master directive saved verbatim: `docs/MASTER_ARCHITECTURE_DIRECTIVE.md`.
-- Audit snapshot: `docs/ENGINEERING_AUDIT.md` (root copy retained).
-- `docs/architecture/{overview,dependency-graph,translation,platform}.md`,
-  `docs/decisions/ADR-0001…0003`, `docs/performance/baseline-2026-12-10.md`
-  (+ raw bench output and objdump listing), `docs/roadmap/next-milestones.md`,
-  root `README.md`, directory skeletons for the remaining directive §24 tree.
-
-Not done this cycle (explicit): `cpu.rs`/`loader.rs` decomposition (M1)
-beyond landing new code in small modules; Cargo workspace conversion;
-launcher/GUI process separation; Linux GUI backend; dependency removal
-(`plist/serde/zip` retained per directive §2 sequencing).
-
-## 2. Tests (directive §21)
-
-New tests (22): encoder byte-exact (8), decoder (4), native execution
-(10: hello-shape MOVZ/ADD/RET, 16-iteration CBNZ loop, guest load/store,
-LDRSB sign-extension, CMP+B.cond taken/not-taken with exact NZCV,
-CSEL EQ, MOVK/MOVN/SP-aware ADD, loud errors for outside-block branch and
-indirect BR). Total suite: **42 tests**.
-
-| Command | Result |
-|---|---|
-| `cargo test` (repo, Linux; LFS not fetched) | **42 passed** (font test skips with explicit LFS message) |
-| `cargo test` (audit copy with real LFS assets) | **42 passed** incl. real font parse/rasterize asserts |
-| `cargo clippy --all-targets` | 7 bin warnings — **identical pre-existing set** to audit baseline (`isa.rs` test helpers, `loader.rs`, `macho.rs`, `font.rs` style lints); zero warnings from new code |
-| `cargo fmt --check` | clean |
-| `cargo check --target x86_64-pc-windows-gnu` | **passes** (compile-only; see §4) |
-
-Existing interpreter/loader behaviour is untouched except the watchdog
-and window cfg: the 20 pre-existing unit tests pass unchanged.
-
-## 3. Benchmark harness and results (directive §22)
-
-`ipa-simulator bench-native` — Rust-only harness, no external framework.
-Workload `loop-sum-200` (603 guest instructions/call), output equality
-asserted on every native call against the interpreter's instruction count
-and the expected result; interpreter timed inside `run_trace` (load
-excluded, no trace formatting); compiled-Rust equivalent loop protected
-from LLVM closed-forming via `black_box`.
-
-Final recorded run (full text: `docs/performance/bench-native-2026-12-10.txt`):
+## 5. Verification (exact commands, from repo root unless noted)
 
 ```
-translated code size: 128 bytes
-translation+publish (median of 50): 6.5 us
-native translated: 4000613242 guest instr/s (1000000 calls in 0.151s)
-reference interpreter: 40625458 guest instr/s (2000 run_trace calls, load excluded)
-compiled-rust equivalent: 6834775 calls/s
-native/interpreter speedup on this workload: 98.5x
-verification: PASS
+cargo test -p ipa-simulator                                   # 51 passed
+cargo fmt --check                                             # clean
+cargo clippy -p ipa-simulator --all-targets                   # 7 pre-existing warnings, 0 new
+cargo build --release -p ipa-simulator
+./target/release/ipa-simulator bench-native                   # §6 matrix, all outputs asserted
+cargo check -p ipa-simulator --target x86_64-pc-windows-gnu   # passes (compile only)
+# spec replay (audit copy with LFS assets, 74 cases): 70/74, identical to baseline
 ```
 
-Repeated runs: native 3.1–4.0×10⁹ instr/s, interpreter 3.8–5.0×10⁷
-instr/s (register-only loop; cf. ≈5×10⁶ instr/s marginal on the
-import-dense Stremio trace in the audit — different workload, both
-recorded), Rust equivalent 5.7–6.8×10⁶ calls/s, translation median
-6.5–7.8 µs. Honest reading in `docs/performance/baseline-2026-12-10.md`:
-the baseline lowering is within ~10–25% of the compiled-Rust loop on
-this toy loop and ~two orders of magnitude faster than interpreting.
-**No near-native claim is made for real workloads** — none were run
-through the translator yet.
+Spec replay failures are unchanged and explained: 3 GUI cases require a
+real Windows window (Linux stub → `host-window-failed`), 1 stale golden
+(`run-stremio-exit-text`, pre-existing). Interpreter deep trace on
+Stremio now reaches the 10M instruction limit (336,175 calls) instead of
+the dispatch loop (§6) — a strict improvement, no golden covered that
+depth.
 
-## 4. Generated code, disassembly, verification
+## 6. Stremio x30 root cause — resolved (directive §12)
 
-`loop-sum-200` translates to **128 bytes** (hex and full listing in
-`docs/performance/baseline-2026-12-10.md` / `native-loop-sum-200.objdump.txt`).
-Independent cross-check with GNU objdump (development-only tool, not a
-product dependency) confirms: prologue register pinning, movabs immediates,
-loop body at `0x29` with `jne` back-edge, RET via x30 (offset 240) → pc
-(offset 264), callee-saved restore, fallthrough exit. Native results are
-asserted in tests for every block shape listed in §2.
+**Cause:** NOT guest corruption and NOT an import implementation. The
+guest stack, descending from a `stack_top` placed only 1 MiB above the
+image end, reached VAs that are function bind (GOT) slots
+(`0x100f25030`/`0x100f25048`, both `__tlv_bootstrap`). `load_int`
+intercepted those loads and returned trampoline addresses instead of
+the stack contents the prologue had just stored (watchpoint proof:
+only prologue writes hit the slots, with correct values; epilogue
+`LDP x30` then loaded the trampoline). Fix: materialise function bind
+slots into guest memory at load and read them from memory (ADR-0004);
+regression test included. Residual risk: data/class-bind interception
+and stack-into-image collisions remain until the sparse-VM stack
+mapping lands — documented in ADR-0004.
 
-## 5. Compatibility preservation report
+## 7. Acceptance gates
 
-Re-run after all changes (audit copy with LFS assets, release binary):
-
-- Spec-case replay: **70/74 byte-identical** — exactly the audit baseline.
-  Same 4 failures, same causes: 3 GUI cases need a real Windows window
-  (stub returns `host-window-failed`, exit 5 — by design on Linux), and
-  `run-stremio-exit-text` whose golden predates initializer-first execution
-  (documented in SPEC; still stale, not regenerated this cycle).
-- Stremio spot checks unchanged: `run` first import `_malloc` @1,052
-  instructions; `--trace` 100 calls @7,750 instructions; deep trace now
-  stops via watchdog at 248,084 calls / 7,049,988 instructions (§1.1).
-- No golden was regenerated and no test was weakened (the font LFS skip
-  only triggers on pointer bytes; with real assets all asserts run).
-
-## 6. Windows / Linux verification status
-
-| | Linux x86-64 | Windows x86-64 |
+| Gate | Verdict | Evidence |
 |---|---|---|
-| Build | ✅ native `cargo build --release` | ⚠️ `cargo check --target x86_64-pc-windows-gnu` only |
-| Tests | ✅ 42/42 native | ❌ not run (no Windows host, no mingw linker) |
-| bench-native | ✅ executed | ❌ not run |
-| ExecMem Windows path (`VirtualAlloc`…) | — | ⚠️ compile-checked; **execution unverified** |
-| Win32 window path | stub (loud failure) | ⚠️ compile-checked; unverified at runtime |
+| A Architecture | **Partial** | Workspace + 5 extractions + engine modules; `cpu.rs`/`loader.rs` cores still large (roadmap) |
+| B Dynamic translation | **Pass** | Discovery/cache/multi-block execution in tests + bench + fixture |
+| C Chaining performance | **Pass** | Dispatcher 7 vs 202 entries (identical loop), warm/cold timings §8 |
+| D Correctness | **Pass** | 51 unit tests, spec replay unchanged 70/74, fault/unsupported paths tested |
+| E IPA integration | **Pass (fixture scope)** | Synthetic IPA end-to-end native, 0 fallback. Stremio through the *engine* not yet done |
+| F Portability | **Partial** | Linux executed; Windows compile-checked only (no host this cycle) |
 
-First Windows-host task (roadmap): run `cargo test`, `bench-native`, and
-one GUI spec case natively; record results under `docs/performance/`.
+## 8. Performance (summary; full data in `docs/performance/`)
 
-## 7. Known limitations
+- Legacy slice bench: native 3.3–4.2×10⁹ instr/s, interpreter
+  3.8–5.1×10⁷ instr/s (register-only loop), Rust equivalent
+  5.7–7.5×10⁶ calls/s, translation median 5.4–8.2 µs.
+- Engine matrix: multiblock cold ~60 µs / warm ~0.6 µs with chaining
+  (dispatcher 7) vs 202 unchained; sequential/random memory cold
+  ~20–26 µs; indirect ~46 µs cold with 25 dispatcher entries (no BTB
+  yet); call/return 206 entries (returns exit to dispatcher by design).
+- Synthetic workloads only — no Stremio-through-engine numbers exist
+  yet and none are inferred.
 
-- Translator slice scope: no block discovery/cache/chaining, no register
-  allocation (memory-resident guest regs), no lazy flags, no FP/SIMD
-  lowering, no indirect branches, no callouts from native code, unchecked
-  guest addressing under caller invariant (ADR-0001). The interpreter is
-  still the IPA driver; `bench-native` and tests are the only native
-  execution paths in the product today.
-- Decoder slice covers the families in `arm64/mod.rs` doc comment;
-  everything else is a loud unsupported error (by design).
-- Linux has no GUI backend (`window_stub`): GUI traces fail loudly.
-- `cpu.rs` (4,119 lines) and `loader.rs` (3,646) remain oversized;
-  decomposition is M1 work (roadmap), begun only in the sense that all
-  new code landed in ≤~600-line modules (translator.rs 932 lines incl.
-  tests is the largest new file — one cohesive lowering + contract +
-  tests; split when the block cache lands).
-- Third-party crates (`plist`, `serde`, `serde_json`, `zip`) unchanged
-  (directive §2: replacement must not precede the engine).
-- Golden `run-stremio-exit-text` still stale (pre-existing).
+## 9. Generated code
 
-## 8. Unresolved defects
+Legacy-slice bytes and the full annotated listing are in
+`docs/performance/baseline-2026-12-10.md` (+ objdump text file);
+`bench-native` reprints the hex every run (128 bytes, unchanged this
+cycle — the slice lowering's output for loop-sum-200 is byte-identical,
+lazy-flag/register-cache paths do not fire on that workload's shape).
+Engine blocks are arena-relative and vary by layout; their disassembly
+is reproducible via `IPA_SIM_ENGINE_DEBUG=1` compile logs.
 
-1. **R2 root cause** (saved-x30 writer) — contained, not diagnosed.
-   Next: stack-slot watchpoint per SPEC plan (`docs/roadmap/`).
-2. Windows native execution of generated code — unverified (§6).
-3. Stale spec golden `run-stremio-exit-text` — regenerate + re-approve
-   (pre-existing, untouched this cycle).
-4. `IMPORTS.md` implemented-symbol count stale (24 vs 141) — pre-existing.
+## 10. Remaining limitations / unresolved
 
-## 9. Repository structure (after this cycle)
+- Stremio through `DynEngine`: not yet run (decoder/import coverage is
+  the blocker; interpreter remains the Stremio driver).
+- Full `cpu.rs`/`loader.rs` decomposition; workspace crate split.
+- Register allocation beyond 1-entry cache; BTB/return chaining;
+  persistent cache (by design deferred).
+- Windows execution unverified; Linux GUI is a loud-failing stub.
+- Arena is single-threaded-epoch; 8 MiB arena is a loud hard limit.
+- Data/class bind interception + stack-placement collision residual
+  (ADR-0004 revisit conditions).
+- Stale golden `run-stremio-exit-text`; `IMPORTS.md` count stale.
 
-```
-IPA-Simulator/
-├── ENGINEERING_AUDIT.md            (audit; snapshot in docs/)
-├── README.md
-├── rust-toolchain.toml             (pin 1.98.1)
-├── docs/
-│   ├── MASTER_ARCHITECTURE_DIRECTIVE.md
-│   ├── ENGINEERING_AUDIT.md
-│   ├── IMPLEMENTATION_REPORT.md    (this file)
-│   ├── architecture/  decisions/  performance/  roadmap/
-│   └── specifications/  compatibility/   (skeletons)
-├── app/
-│   ├── Cargo.toml / Cargo.lock
-│   ├── src/                        (+ arm64/, x86_64/, translator/, window_stub.rs)
-│   └── spec/                       (unchanged; 74 cases)
-└── samples/                        (unchanged; LFS)
-```
+## 11. Next milestone
 
-Target directive §4 layout (`apps/`, `crates/`) is intentionally **not**
-created yet: boundaries are being proven inside the single crate first
-(directive §4: no empty crates / no fragmentation without stable seams).
+Stremio-through-engine coverage expansion (roadmap): histogram-driven
+decoder/import expansion from the now-reachable deep traces, raise the
+10M cap for measurement runs, then first-frame goal. In parallel:
+Windows-host verification run.
 
-## 10. Next prioritised milestone
-
-**Milestone 1 completion + Milestone 3 entry**, in that order:
-(1) behaviour-preserving split of `loader.rs`/`cpu.rs` behind the green
-suite; (2) R2 root-cause watchpoint fix; (3) block discovery + translation
-cache + direct chaining on top of the ADR-0001 contract, with the
-interpreter kept as oracle; (4) first Windows-host native run.
-Detail: `docs/roadmap/next-milestones.md`.
-
-## 11. Exact commands used for verification
-
-```
-cd app
-cargo test
-cargo fmt --check
-cargo clippy --all-targets
-cargo build --release
-./target/release/ipa-simulator bench-native
-cargo check --target x86_64-pc-windows-gnu
-# spec replay + Stremio checks: see docs/performance/ and §5
-# disassembly: objdump -D -b binary -m i386:x86-64 <generated bytes>
-```
-
-Changes were committed locally in logical stages (docs → window cfg →
-watchdog → native slice → docs/report). Nothing was pushed.
+Commits this cycle are local only (not pushed), in logical stages:
+workspace/decomposition → translator fixes → LowerCtx → engine →
+root-cause fix → docs.

@@ -96,3 +96,32 @@ No block discovery from loaded images, no translation cache, no chaining,
 no register allocation, no lazy flags, no SIMD/FP lowering, no callouts to
 runtime helpers from native code, no persistent cache. Each is a named
 later milestone (directive §25), not an omission by accident.
+
+## Cycle-2 dynamic engine (implemented)
+
+- **Discovery** (`engine::discover`): bounded (64 instrs), exec-range
+  validated fetches from guest memory; stops at control transfers,
+  SVC/undecodable words, and import targets.
+- **Cache**: `HashMap<guest_pc, block>` in `GuestProcessCtx`-owning
+  `DynEngine`; blocks live in one 8 MiB `CodeArena` (W^X epochs).
+  No persistent cache yet (in-memory lifetime/invalidation first).
+- **Chaining** (ADR-0005): boundary edges jump through RW linkage slots
+  in the arena tail to post-prologue entry points; unresolved edges go
+  to per-site exit stubs that return to the dispatcher with precise PC.
+  Returns/indirect branches exit to the dispatcher (no BTB yet).
+- **Dispatcher**: resolves imports (supported subset with loud
+  `UnsupportedImport` otherwise — no zero fallback, no interpreter
+  fallback), SVC stops, compile misses, and faults; stats record
+  blocks/hits/misses/dispatcher entries/callouts.
+- **Lazy NZCV**: flag captures materialise only at consumers, before
+  clobbering ops, on taken edges, and at exits; dead flag writes are
+  dropped. Flag capture preserves the result register (`push/pop rax`).
+- **Register cache**: single-entry residency (guest reg ↔ host reg) with
+  conservative invalidation (merge labels, condition evaluation,
+  host-reg reuse). Full allocation/residency is Milestone 3 work.
+- **Bounds-checked ld/st** in engine mode: native unsigned range check
+  per access, `EXIT_MEMORY_FAULT` with exact guest PC on violation.
+- **Contract evolution**: engine blocks take a 4th arg `mem_len` and
+  return an exit code in rax (EXIT_NEXT/RETURN/INDIRECT/FAULT) with
+  `state.pc` precise at every exit; legacy `translate_block` keeps the
+  cycle-1 contract (returns x0) for the bench slice.

@@ -74,3 +74,16 @@ reproduced after them (`docs/IMPLEMENTATION_REPORT.md` §5): unit tests
 real Windows window; 1 golden is stale by the project's own record),
 Stremio `run` first import `_malloc` @1,052 instructions, trace counts
 unchanged. This cycle adds 22 tests (42 total) and changes no golden.
+
+## Cycle-2 update (2026-12-11)
+
+- Root virtual workspace (`/Cargo.toml`, single member `app`); lockfile at root.
+- Extracted modules: `loader::guest_memory`, `cpu::policy`, `translator::state`,
+  `translator::tests`, `translator::engine` (+ `engine/tests.rs`).
+- New engine stack: `translator::engine::DynEngine` (discovery, cache,
+  chaining via `CodeArena` linkage slots, dispatcher, import callouts),
+  driven by `GuestProcessCtx` (one `LoadedImage`) + per-run `GuestState`.
+- `cpu.rs` interpreter core and `loader.rs` runtime/capture bodies remain
+  large by design this cycle; their further split is roadmap M1 work.
+  The interpreter remains the IPA driver for `run`; the engine is used by
+  `bench-native` and the Gate-E fixture test until M4 integration.

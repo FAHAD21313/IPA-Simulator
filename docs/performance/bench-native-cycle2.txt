@@ -1,0 +1,18 @@
+bench-native (baseline translator vertical slice)
+host: linux x86_64 (Intel(R) Core(TM) i7-1065G7 CPU @ 1.30GHz)
+guest workload: loop-sum-200 (603 guest instructions/call, x0 result 20100)
+translated code size: 128 bytes
+translation+publish (median of 50): 8.2 us
+native translated: 4196038881 guest instr/s (1000000 calls in 0.144s)
+reference interpreter: 50909735 guest instr/s (2000 run_trace calls, load excluded)
+compiled-rust equivalent: 7526852 calls/s
+native/interpreter speedup on this workload: 82.4x
+verification: PASS (native, interpreter counts and rust equivalent all agree)
+dynamic engine matrix (median of 5 fresh engines; outputs asserted):
+engine[multiblock-loop chaining=true]: cold median 58.1us warm median 0.6us (blocks=5 hits=2 misses=5 dispatcher=7 entries=7 callouts=0)
+engine[multiblock-loop chaining=false]: cold median 61.7us warm median 3.1us (blocks=5 hits=197 misses=5 dispatcher=202 entries=202 callouts=0)
+engine[sequential-memory chaining=true]: cold median 19.8us warm median 0.3us (blocks=2 hits=1 misses=2 dispatcher=3 entries=3 callouts=0)
+engine[random-memory chaining=true]: cold median 26.0us warm median 0.4us (blocks=2 hits=1 misses=2 dispatcher=3 entries=3 callouts=0)
+engine[indirect-branch chaining=true]: cold median 45.8us warm median 0.7us (blocks=4 hits=21 misses=4 dispatcher=25 entries=25 callouts=0)
+engine[call-return-loop chaining=true]: cold median 58.4us warm median 3.2us (blocks=5 hits=201 misses=5 dispatcher=206 entries=206 callouts=0)
+translated code hex: 5341544155488bdf4c8be64c8bea48b8000000000000000048890348b8c80000000000000048894308488b4b08488b034801c8488903488b43084883e80148894308488b43084885c00f85daffffff488b83f000000048898308010000488b03415d415c5bc348b8180000000100000048898308010000488b03415d415c5bc3
