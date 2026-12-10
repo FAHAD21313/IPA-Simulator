@@ -161,6 +161,41 @@ fn movk_movn_and_sp_aware_add() {
 }
 
 #[test]
+fn adds_with_destination_preserves_result_and_flags() {
+    // Regression: flag capture must not clobber the result register.
+    let words = [
+        synth::movz(true, 5, 0, 0),
+        synth::add_sub_imm(true, false, true, 3, false, 0, 0), // adds x0,x0,#3
+        synth::ret(),
+    ];
+    let mut st = GuestState::default();
+    let mut mem = fresh_mem();
+    run(&words, &mut st, &mut mem);
+    assert_eq!(st.x[0], 8);
+    assert_eq!(st.nzcv, 0);
+}
+
+#[test]
+fn multiply_add_sub_and_long_forms() {
+    let words = [
+        synth::movz(true, 6, 0, 0),
+        synth::movz(true, 7, 0, 1),
+        synth::movz(true, 100, 0, 2),
+        synth::multiply(0xD8, true, false, 1, 2, 0, 3), // madd x3,x0,x1,x2 = 142
+        synth::multiply(0xD8, true, true, 1, 2, 0, 4),  // msub x4,x0,x1,x2 = 58
+        synth::movn(true, 4, 0, 5),                     // x5 = -5 (low word)
+        synth::multiply(0xD9, true, false, 5, 31, 0, 6), // smaddl x6,x0,x5,xzr = -30
+        synth::ret(),
+    ];
+    let mut st = GuestState::default();
+    let mut mem = fresh_mem();
+    run(&words, &mut st, &mut mem);
+    assert_eq!(st.x[3], 142);
+    assert_eq!(st.x[4], 58);
+    assert_eq!(st.x[6], (-30i64) as u64);
+}
+
+#[test]
 fn branch_outside_block_is_loud_error() {
     let words = [synth::cbnz(true, 100, 0), synth::ret()];
     let instrs: Vec<GuestInstr> = words

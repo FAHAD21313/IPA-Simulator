@@ -428,6 +428,11 @@ impl CodeBuffer {
         self.emit_rm(&[0x0F, opcode], dst.idx(), src, OpSize::Q);
     }
 
+    /// `imul dst, src` (two-operand Low multiply).
+    pub fn imul_reg(&mut self, dst: Reg, src: Reg, size: OpSize) {
+        self.emit_rm(&[0x0F, 0xAF], dst.idx(), Operand::Reg(src), size);
+    }
+
     /// `movsxd dst64, src32` (sign-extend 32-bit source to 64-bit dst).
     pub fn movsxd(&mut self, dst: Reg, src: Operand) {
         self.emit_rm(&[0x63], dst.idx(), src, OpSize::Q);

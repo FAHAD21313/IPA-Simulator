@@ -62,6 +62,10 @@ pub(super) fn store_guest(buf: &mut CodeBuffer, src: Reg, greg: u8, sp_aware: bo
 /// (ARM C=1 means no borrow; x86 CF=1 means borrow), so SUB/CMP captures
 /// must flip the extracted C bit.
 pub(super) fn emit_capture_flags(buf: &mut CodeBuffer, invert_carry: bool) {
+    // Preserve rax: callers keep the producing instruction's result in rax
+    // across the capture (the store happens afterwards). push/pop do not
+    // modify RFLAGS, so capturing after `push rax` is exact.
+    buf.push_reg(Reg::Rax);
     buf.pushfq();
     buf.pop_reg(Reg::R8); // r8 = RFLAGS
     // V (bit0) = OF (bit11)
@@ -95,6 +99,7 @@ pub(super) fn emit_capture_flags(buf: &mut CodeBuffer, invert_carry: bool) {
         Reg::Rcx,
         OpSize::D,
     );
+    buf.pop_reg(Reg::Rax); // restore producer result (see prologue note)
 }
 
 /// Compute guest condition `cond` into rax (0 or 1) from state.nzcv.

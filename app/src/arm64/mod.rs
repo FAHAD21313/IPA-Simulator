@@ -41,6 +41,16 @@ pub enum CselKind {
 /// Load/store operation derived from (size, opc), mirroring the reference
 /// interpreter's `scalar_io` semantics (`cpu.rs`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum MulKind {
+    /// MADD / MSUB (32- or 64-bit).
+    Madd { sub: bool },
+    /// SMADDL / SMSUBL (64-bit, sign-extended 32-bit operands).
+    Smaddl { sub: bool },
+    /// UMADDL / UMSUBL (64-bit, zero-extended 32-bit operands).
+    Umaddl { sub: bool },
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum LdStKind {
     Store,
     LoadZeroExtend,
@@ -100,6 +110,14 @@ pub enum Decoded {
         kind: CselKind,
         rm: u8,
         cond: u32,
+        rn: u8,
+        rd: u8,
+    },
+    Multiply {
+        sf: bool,
+        kind: MulKind,
+        rm: u8,
+        ra: u8,
         rn: u8,
         rd: u8,
     },
@@ -339,6 +357,38 @@ pub fn decode(word: u32) -> Result<Decoded, DecodeError> {
         });
     }
 
+    // Multiply-add family: sf 00 11011 xxx Rm o0 Ra Rn Rd
+    // (bits 28:21 = 0xD8 MADD, 0xD9 SMADDL, 0xDD UMADDL; 0xDA/0xDE are
+    // SMULH/UMULH, left unsupported in this slice).
+    if matches!((word >> 21) & 0xFF, 0xD8 | 0xD9 | 0xDD) {
+        if word >> 29 & 0x3 != 0 {
+            return Err(DecodeError::Reserved {
+                word,
+                why: "multiply bits30:29 must be zero",
+            });
+        }
+        let grp = (word >> 21) & 0xFF;
+        if grp != 0xD8 && !sf {
+            return Err(DecodeError::Reserved {
+                word,
+                why: "long multiply requires sf=1",
+            });
+        }
+        let sub = word >> 15 & 1 == 1;
+        return Ok(Decoded::Multiply {
+            sf,
+            kind: match grp {
+                0xD8 => MulKind::Madd { sub },
+                0xD9 => MulKind::Smaddl { sub },
+                _ => MulKind::Umaddl { sub },
+            },
+            rm: ((word >> 16) & 0x1F) as u8,
+            ra: ((word >> 10) & 0x1F) as u8,
+            rn,
+            rd,
+        });
+    }
+
     // Conditional select: sf op 0 11010100 Rm cond 0 op2 Rn Rd
     if (word >> 21) & 0xFF == 0xD4 && word >> 29 & 1 == 0 {
         if word >> 11 & 1 == 1 {
@@ -532,6 +582,16 @@ pub(crate) mod synth {
     }
     pub fn b_cond(cond: u32, imm_words: i32) -> u32 {
         0x5400_0000 | (((imm_words as u32) & 0x7FFFF) << 5) | (cond & 0xF)
+    }
+    /// grp: 0xD8 madd, 0xD9 smaddl, 0xDD umaddl. o0: sub flag.
+    pub fn multiply(grp: u32, sf: bool, sub: bool, rm: u32, ra: u32, rn: u32, rd: u32) -> u32 {
+        (u32::from(sf) << 31)
+            | ((grp & 0xFF) << 21)
+            | ((rm & 0x1F) << 16)
+            | (u32::from(sub) << 15)
+            | ((ra & 0x1F) << 10)
+            | ((rn & 0x1F) << 5)
+            | (rd & 0x1F)
     }
     pub fn csel(sf: bool, op: u32, op2: u32, rm: u32, cond: u32, rn: u32, rd: u32) -> u32 {
         (u32::from(sf) << 31)

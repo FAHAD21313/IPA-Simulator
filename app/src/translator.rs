@@ -373,6 +373,51 @@ fn translate_instr(
         Decoded::AddSubExtended { .. } => {
             Err(unsupported("ADD/SUB extended register (later lowering)"))
         }
+        Decoded::Multiply {
+            sf,
+            kind,
+            rm,
+            ra,
+            rn,
+            rd,
+        } => {
+            use crate::arm64::MulKind;
+            let (sub, wide) = match kind {
+                MulKind::Madd { sub } => (sub, false),
+                MulKind::Smaddl { sub } => (sub, true),
+                MulKind::Umaddl { sub } => (sub, true),
+            };
+            // Accumulator into rdx first (mov doesn't clobber rax/result).
+            load_guest(buf, Reg::Rdx, ra, false);
+            load_guest(buf, Reg::Rax, rn, false);
+            if wide {
+                match kind {
+                    MulKind::Smaddl { .. } => {
+                        buf.movsxd(Reg::Rax, Operand::Reg(Reg::Rax));
+                    }
+                    _ => buf.mov_reg(Reg::Rax, Operand::Reg(Reg::Rax), OpSize::D),
+                }
+            }
+            load_guest(buf, Reg::Rcx, rm, false);
+            if wide {
+                match kind {
+                    MulKind::Smaddl { .. } => {
+                        buf.movsxd(Reg::Rcx, Operand::Reg(Reg::Rcx));
+                    }
+                    _ => buf.mov_reg(Reg::Rcx, Operand::Reg(Reg::Rcx), OpSize::D),
+                }
+            }
+            let w = if wide { OpSize::Q } else { size(sf) };
+            buf.imul_reg(Reg::Rax, Reg::Rcx, w);
+            if sub {
+                buf.alu_reg(AluOp::Sub, Operand::Reg(Reg::Rdx), Reg::Rax, w);
+                buf.mov_reg(Reg::Rax, Operand::Reg(Reg::Rdx), OpSize::Q);
+            } else {
+                buf.alu_reg(AluOp::Add, Operand::Reg(Reg::Rax), Reg::Rdx, w);
+            }
+            store_guest(buf, Reg::Rax, rd, false);
+            Ok(())
+        }
         Decoded::Csel {
             sf,
             kind,
