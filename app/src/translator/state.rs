@@ -1,0 +1,171 @@
+//! Guest architectural state and flag/condition helpers shared by all
+//! lowering paths (extracted from translator.rs).
+
+use crate::x86_64::{AluOp, Cc, CodeBuffer, Mem, OpSize, Operand, Reg, ShiftOp};
+
+/// Guest architectural state shared with translated code. `#[repr(C)]`
+/// layout is part of the contract; offsets are referenced by x86 `[rbx+disp]`.
+#[repr(C)]
+#[derive(Debug, Clone, Default)]
+pub struct GuestState {
+    pub x: [u64; 31],
+    pub sp: u64,
+    /// NZCV packed as N=8 Z=4 C=2 V=1 (all other bits zero).
+    pub nzcv: u32,
+    pub pc: u64,
+}
+
+pub(super) const SP_DISP: i32 = std::mem::offset_of!(GuestState, sp) as i32;
+pub(super) const NZCV_DISP: i32 = std::mem::offset_of!(GuestState, nzcv) as i32;
+pub(super) const PC_DISP: i32 = std::mem::offset_of!(GuestState, pc) as i32;
+
+pub(super) fn x_disp(reg: u8) -> i32 {
+    (u32::from(reg) * 8) as i32
+}
+
+pub(super) const STATE: Reg = Reg::Rbx;
+pub(super) const MEM_BASE: Reg = Reg::R12;
+pub(super) const MEM_VA: Reg = Reg::R13;
+pub(super) fn size(sf: bool) -> OpSize {
+    if sf { OpSize::Q } else { OpSize::D }
+}
+
+/// Load guest register `greg` into host `dst`. `sp_aware`: x31 reads SP
+/// (otherwise ZR).
+pub(super) fn load_guest(buf: &mut CodeBuffer, dst: Reg, greg: u8, sp_aware: bool) {
+    if greg == 31 {
+        if sp_aware {
+            buf.mov_from(dst, Operand::Mem(Mem::new(STATE, SP_DISP)), OpSize::Q);
+        } else {
+            buf.alu_reg(AluOp::Xor, Operand::Reg(dst), dst, OpSize::Q);
+        }
+    } else {
+        buf.mov_from(dst, Operand::Mem(Mem::new(STATE, x_disp(greg))), OpSize::Q);
+    }
+}
+
+/// Store host `src` (full 64-bit value) to guest register `greg`.
+/// `sp_aware`: x31 writes SP (otherwise writes to ZR are discarded).
+pub(super) fn store_guest(buf: &mut CodeBuffer, src: Reg, greg: u8, sp_aware: bool) {
+    if greg == 31 {
+        if sp_aware {
+            buf.mov_to(Operand::Mem(Mem::new(STATE, SP_DISP)), src, OpSize::Q);
+        }
+    } else {
+        buf.mov_to(Operand::Mem(Mem::new(STATE, x_disp(greg))), src, OpSize::Q);
+    }
+}
+
+/// After a host ALU/test op: capture RFLAGS into guest NZCV (N=8 Z=4 C=2 V=1).
+/// Host logic ops clear CF/OF architecturally, matching A64 logical-flag rules.
+/// `invert_carry`: ARM subtract carry is the NOT of the x86 CF borrow bit
+/// (ARM C=1 means no borrow; x86 CF=1 means borrow), so SUB/CMP captures
+/// must flip the extracted C bit.
+pub(super) fn emit_capture_flags(buf: &mut CodeBuffer, invert_carry: bool) {
+    buf.pushfq();
+    buf.pop_reg(Reg::R8); // r8 = RFLAGS
+    // V (bit0) = OF (bit11)
+    buf.mov_reg(Reg::Rax, Operand::Reg(Reg::R8), OpSize::D);
+    buf.shift_imm(ShiftOp::Shr, Reg::Rax, 11, OpSize::D);
+    buf.alu_imm(AluOp::And, Reg::Rax, 1, OpSize::D);
+    // C (bit1) = CF (bit0) << 1
+    buf.mov_reg(Reg::Rdx, Operand::Reg(Reg::R8), OpSize::D);
+    buf.alu_imm(AluOp::And, Reg::Rdx, 1, OpSize::D);
+    buf.shift_imm(ShiftOp::Shl, Reg::Rdx, 1, OpSize::D);
+    if invert_carry {
+        buf.alu_imm(AluOp::Xor, Reg::Rdx, 2, OpSize::D);
+    }
+    // Z (bit2) = ZF (bit6) << 2
+    buf.mov_reg(Reg::R9, Operand::Reg(Reg::R8), OpSize::D);
+    buf.shift_imm(ShiftOp::Shr, Reg::R9, 6, OpSize::D);
+    buf.alu_imm(AluOp::And, Reg::R9, 1, OpSize::D);
+    buf.shift_imm(ShiftOp::Shl, Reg::R9, 2, OpSize::D);
+    // N (bit3) = SF (bit7) << 3
+    buf.mov_reg(Reg::R10, Operand::Reg(Reg::R8), OpSize::D);
+    buf.shift_imm(ShiftOp::Shr, Reg::R10, 7, OpSize::D);
+    buf.alu_imm(AluOp::And, Reg::R10, 1, OpSize::D);
+    buf.shift_imm(ShiftOp::Shl, Reg::R10, 3, OpSize::D);
+    // nzcv = V | C | Z | N
+    buf.mov_reg(Reg::Rcx, Operand::Reg(Reg::Rax), OpSize::D);
+    buf.alu_reg(AluOp::Or, Operand::Reg(Reg::Rcx), Reg::Rdx, OpSize::D);
+    buf.alu_reg(AluOp::Or, Operand::Reg(Reg::Rcx), Reg::R9, OpSize::D);
+    buf.alu_reg(AluOp::Or, Operand::Reg(Reg::Rcx), Reg::R10, OpSize::D);
+    buf.mov_to(
+        Operand::Mem(Mem::new(STATE, NZCV_DISP)),
+        Reg::Rcx,
+        OpSize::D,
+    );
+}
+
+/// Compute guest condition `cond` into rax (0 or 1) from state.nzcv.
+/// Mirrors `isa::condition_holds` (cond >= 14 is unconditional true).
+pub(super) fn emit_cond_true(buf: &mut CodeBuffer, cond: u32) {
+    match cond {
+        14 | 15 => {
+            buf.mov_imm(Reg::Rax, 1, OpSize::D);
+        }
+        0 => emit_flag_bit_setcc(buf, 4, Cc::Ne), // Z set
+        1 => emit_flag_bit_setcc(buf, 4, Cc::E),  // Z clear
+        2 => emit_flag_bit_setcc(buf, 2, Cc::Ne), // C set
+        3 => emit_flag_bit_setcc(buf, 2, Cc::E),  // C clear
+        4 => emit_flag_bit_setcc(buf, 8, Cc::Ne), // N set
+        5 => emit_flag_bit_setcc(buf, 8, Cc::E),  // N clear
+        6 => emit_flag_bit_setcc(buf, 1, Cc::Ne), // V set
+        7 => emit_flag_bit_setcc(buf, 1, Cc::E),  // V clear
+        8 | 9 => {
+            // C && !Z (HI), optionally inverted (LS)
+            emit_nzcv_bit_to(buf, Reg::Rax, 1); // C
+            emit_nzcv_bit_to(buf, Reg::Rdx, 2); // Z
+            buf.alu_imm(AluOp::Xor, Reg::Rdx, 1, OpSize::D); // !Z
+            buf.alu_reg(AluOp::And, Operand::Reg(Reg::Rax), Reg::Rdx, OpSize::D);
+            if cond == 9 {
+                buf.alu_imm(AluOp::Xor, Reg::Rax, 1, OpSize::D);
+            }
+        }
+        10 | 11 => {
+            // N == V (GE) / N != V (LT)
+            emit_nzcv_bit_to(buf, Reg::Rax, 3); // N
+            emit_nzcv_bit_to(buf, Reg::Rdx, 0); // V
+            buf.alu_reg(AluOp::Cmp, Operand::Reg(Reg::Rax), Reg::Rdx, OpSize::D);
+            buf.setcc(if cond == 10 { Cc::E } else { Cc::Ne }, Reg::Rax);
+            buf.alu_imm(AluOp::And, Reg::Rax, 1, OpSize::B);
+        }
+        12 | 13 => {
+            // GT = !Z && N==V ; LE = Z || N!=V  == !(GT)
+            emit_nzcv_bit_to(buf, Reg::Rax, 2); // Z
+            emit_nzcv_bit_to(buf, Reg::Rdx, 3); // N
+            emit_nzcv_bit_to(buf, Reg::R8, 0); // V
+            buf.alu_reg(AluOp::Xor, Operand::Reg(Reg::Rdx), Reg::R8, OpSize::D); // N^V
+            buf.alu_reg(AluOp::Or, Operand::Reg(Reg::Rax), Reg::Rdx, OpSize::D); // Z | (N^V) = LE
+            if cond == 12 {
+                buf.alu_imm(AluOp::Xor, Reg::Rax, 1, OpSize::D);
+            }
+        }
+        _ => unreachable!("cond is 4 bits"),
+    }
+}
+
+pub(super) fn emit_flag_bit_setcc(buf: &mut CodeBuffer, mask: i64, cc: Cc) {
+    buf.alu_reg(AluOp::Xor, Operand::Reg(Reg::Rax), Reg::Rax, OpSize::D);
+    buf.mov_from(
+        Reg::Rcx,
+        Operand::Mem(Mem::new(STATE, NZCV_DISP)),
+        OpSize::D,
+    );
+    buf.test_imm(Reg::Rcx, mask, OpSize::D);
+    buf.setcc(cc, Reg::Rax);
+}
+
+/// dst = (nzcv >> bit) & 1, loaded fresh from state.
+pub(super) fn emit_nzcv_bit_to(buf: &mut CodeBuffer, dst: Reg, bit: u8) {
+    buf.mov_from(
+        Reg::Rcx,
+        Operand::Mem(Mem::new(STATE, NZCV_DISP)),
+        OpSize::D,
+    );
+    buf.mov_reg(dst, Operand::Reg(Reg::Rcx), OpSize::D);
+    if bit > 0 {
+        buf.shift_imm(ShiftOp::Shr, dst, bit, OpSize::D);
+    }
+    buf.alu_imm(AluOp::And, dst, 1, OpSize::D);
+}
