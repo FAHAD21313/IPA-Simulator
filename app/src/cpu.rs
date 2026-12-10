@@ -2567,7 +2567,13 @@ impl Interpreter {
             let imm12 = u64::from((word >> 10) & 0xFFF) << (shift * 12);
             let rn = (word >> 5) & 0x1F;
             let rd = word & 0x1F;
-            let a = self.reg_sp(rn);
+            // Rn=31 means SP only for the non-flag-setting forms;
+            // ADDS/SUBS (CMP/CMN) read ZR there.
+            let a = if setflags {
+                self.reg_zr(rn)
+            } else {
+                self.reg_sp(rn)
+            };
             let result = if sub {
                 a.wrapping_sub(imm12)
             } else {
@@ -2689,7 +2695,11 @@ impl Interpreter {
             } else {
                 u64::from((ext as u32) << imm3)
             };
-            let a = self.reg_sp(rn);
+            let a = if setflags {
+                self.reg_zr(rn)
+            } else {
+                self.reg_sp(rn)
+            };
             let result = if sub {
                 a.wrapping_sub(operand)
             } else {

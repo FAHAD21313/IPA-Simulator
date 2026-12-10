@@ -164,6 +164,26 @@ pub enum Decoded {
         /// Access size in bytes (FP 128-bit forms use 16 with size_log2=0).
         access: u32,
     },
+    /// Load/store exclusive (LDXR/STXR/LDAXR/STLXR/LDAXP/STLXP,
+    /// LDAR/STLR forms share the encoding class) and single-register
+    /// CAS. Single-threaded guest model (interpreter parity):
+    /// exclusive stores always succeed (status 0), CAS is a real
+    /// compare-and-swap. CASP (pair CAS) decodes with `cas_pair` and
+    /// is rejected at lowering, mirroring the interpreter.
+    Exclusive {
+        /// Bytes transferred per register (1/2/4/8).
+        access: u32,
+        load: bool,
+        pair: bool,
+        cas: bool,
+        cas_pair: bool,
+        /// Status register (exclusive store) / expected-value
+        /// register (CAS).
+        rs: u8,
+        rn: u8,
+        rt: u8,
+        rt2: u8,
+    },
     LoadPair {
         fp: bool,
         load: bool,
@@ -1118,6 +1138,45 @@ pub fn decode(word: u32) -> Result<Decoded, DecodeError> {
             rn,
             rt: rd,
             rt2: ((word >> 10) & 0x1F) as u8,
+        });
+    }
+
+    // Load/store exclusive & CAS: size 001000 o2 L o1 Rs o0 Rt2 Rn Rt
+    if word >> 24 & 0x3F == 0x08 {
+        let size_log2 = word >> 30;
+        let o2 = word >> 23 & 1 == 1;
+        let load = word >> 22 & 1 == 1;
+        let o1 = word >> 21 & 1 == 1;
+        let rs = ((word >> 16) & 0x1F) as u8;
+        let rt2 = ((word >> 10) & 0x1F) as u8;
+        let cas_pair = o2 && o1 && rt2 != 31;
+        let cas = o2 && o1 && rs != 31 && rt2 == 31;
+        let pair = !o2 && o1;
+        let access = if pair {
+            // Interpreter parity for pair access sizes.
+            match size_log2 {
+                0 => 4,
+                2 => 8,
+                _ => {
+                    return Err(DecodeError::Reserved {
+                        word,
+                        why: "load/store exclusive pair size encoding",
+                    });
+                }
+            }
+        } else {
+            1 << size_log2
+        };
+        return Ok(Decoded::Exclusive {
+            access,
+            load,
+            pair,
+            cas,
+            cas_pair,
+            rs,
+            rn,
+            rt: rd,
+            rt2,
         });
     }
 

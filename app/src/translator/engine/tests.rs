@@ -131,17 +131,32 @@ fn engine_sequential_memory_sum() {
 #[test]
 fn stack_floor_enforced_in_both_backends() {
     use crate::cpu::{CpuBackend, Interpreter};
-    // add sp, x0, x0 with x0=0 -> sp=0 (below floor), then cbz to a
-    // boundary block so the engine loop-top check fires.
-    let words = vec![
-        synth::movz(true, 0, 0, 0),
-        synth::add_shifted(true, false, false, 0, 0, 31), // add sp,x0,x0
-        synth::cbz(true, 2, 0),
-        synth::movz(true, 1, 0, 0),
-        synth::ret(),
-        synth::movz(true, 2, 0, 0),
-        synth::ret(),
-    ];
+    // Drive SP below the floor with repeated `sub sp, sp, #0xFFF000`
+    // (ADD/SUB immediate is the form where Rd/Rn=31 mean SP; the
+    // shifted-register form reads/writes ZR there instead — see
+    // shifted_addsub_rn31_is_zr_not_sp). 20 * ~16 MiB exceeds the
+    // 256 MiB stack reserve. An indirect branch then exits to the
+    // dispatcher, whose loop-top floor check must fire before the
+    // target block executes (chained edges bypass that check).
+    // synth_macho layout: entry = BASE+128.
+    let mut words: Vec<u32> = vec![synth::movz(true, 0, 0, 0)];
+    for _ in 0..20 {
+        words.push(synth::add_sub_imm(true, true, false, 0xFFF, true, 31, 31));
+    }
+    let target_idx = words.len() + 3; // after adrp/add/br
+    words.push(synth::adrp(4, 0));
+    words.push(synth::add_sub_imm(
+        true,
+        false,
+        false,
+        (128 + target_idx * 4) as u32,
+        false,
+        4,
+        4,
+    ));
+    words.push(0xD61F_0080); // br x4
+    words.push(synth::movz(true, 1, 0, 1));
+    words.push(synth::ret());
     // Interpreter: must fault (memory fault) rather than continue.
     {
         let (image, entry) = image_from_words(&words);

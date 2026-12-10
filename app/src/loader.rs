@@ -1240,7 +1240,6 @@ pub fn load_images(
     // real memory, so they stay correct even if the descending guest
     // stack ever overlaps image VAs (the Stremio x30 corruption, where
     // load-time interception returned trampolines for stack slots).
-    // Data/class binds keep lazy allocation via `bind_load_value`.
     {
         let slots: Vec<(u64, u64)> = image
             .binds
@@ -1252,6 +1251,35 @@ pub fn load_images(
                 && let Some(dst) = image.memory.data.get_mut(off as usize..off as usize + 8)
             {
                 dst.copy_from_slice(&tramp.to_le_bytes());
+            }
+        }
+    }
+    // Materialize data/class bind slots the same way. Chained bind
+    // slots otherwise retain raw fixup bits in memory, which native
+    // (engine-mode) loads read directly — the interpreter instead
+    // intercepts such loads via `bind_load_value`. The first
+    // divergence this caused in Stremio was the `std::cerr` bind:
+    // the interpreter lazily allocated its 64-byte object on first
+    // slot load, the engine read fixup garbage as the stream
+    // pointer and never allocated, shifting every later heap
+    // allocation by 0x40 and corrupting iostream state until
+    // NodeMobile init tore down into the CheckedUvLoopClose assert.
+    // Materializing at load makes both backends read identical
+    // memory; `bind_load_value`'s caches keep lazy interpreter
+    // loads returning the same VAs.
+    {
+        let slots: Vec<u64> = image
+            .binds
+            .iter()
+            .filter(|(_, b)| is_data_symbol(&b.symbol))
+            .map(|(slot, _)| *slot)
+            .collect();
+        for slot in slots {
+            if let Some(v) = image.bind_load_value(slot)
+                && let Some(off) = slot.checked_sub(base)
+                && let Some(dst) = image.memory.data.get_mut(off as usize..off as usize + 8)
+            {
+                dst.copy_from_slice(&v.to_le_bytes());
             }
         }
     }

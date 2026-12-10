@@ -598,6 +598,65 @@ fn simd_fcvtl_half_to_single() {
 }
 
 #[test]
+fn shifted_addsub_rn31_is_zr_not_sp() {
+    // neg w0, w19 == SUB W0, ZR, W19 (shifted-register form, S=0).
+    // X31 is ZR in the shifted form; SP exists only in immediate and
+    // extended encodings. Regression: the engine loaded SP here,
+    // making _uv_mutex_init return SP&0xFFFFFFFF != 0 and tripping
+    // NodeMobile's CHECK_EQ(uv_mutex_init) assert during init.
+    let neg = synth::add_shifted(false, true, false, 19, 31, 0);
+    assert_eq!(neg, 0x4B13_03E0);
+    let words = [neg, synth::ret()];
+    let mut st = GuestState::default();
+    st.sp = 0x11bc_ffb0; // poisoned SP: result must not depend on it
+    st.x[19] = 5;
+    let mut mem = fresh_mem();
+    run(&words, &mut st, &mut mem);
+    assert_eq!(st.x[0], 0xFFFF_FFFB); // -5 as u32
+}
+
+#[test]
+fn addsub_imm_flagsetting_rn31_is_zr() {
+    // subs x0, xzr, #1: Rn=31 is ZR for flag-setting immediate forms
+    // (SP only when S=0). Poison SP so a wrong SP read is visible.
+    let words = [
+        synth::add_sub_imm(true, true, true, 1, false, 31, 0),
+        synth::ret(),
+    ];
+    let mut st = GuestState::default();
+    st.sp = 0x1122_3344;
+    let mut mem = fresh_mem();
+    run(&words, &mut st, &mut mem);
+    assert_eq!(st.x[0], u64::MAX);
+}
+
+#[test]
+fn exclusive_ldxr_stxr_refcount_loop() {
+    // ldxr x9,[x8]; add x9,x9,#1; stxr w10,x9,[x8]; cbnz w10,retry; ret
+    // (the exact refcount-increment shape from NodeMobile init).
+    let ldxr = 0xC85F_7D09u32; // ldxr x9, [x8]
+    let stxr = 0xC80A_7D09u32; // stxr w10, x9, [x8]
+    let words = [
+        ldxr,
+        synth::add_sub_imm(true, false, false, 1, false, 9, 9),
+        stxr,
+        synth::cbnz(false, -2, 10),
+        synth::ret(),
+    ];
+    let mut st = GuestState::default();
+    st.x[8] = MEM_VA + 0x40;
+    let mut mem = fresh_mem();
+    mem[0x40..0x48].copy_from_slice(&41u64.to_le_bytes());
+    run(&words, &mut st, &mut mem);
+    assert_eq!(st.x[9], 42);
+    assert_eq!(
+        st.x[10], 0,
+        "stxr must report success in the single-threaded model"
+    );
+    assert_eq!(u64::from_le_bytes(mem[0x40..0x48].try_into().unwrap()), 42);
+}
+
+#[test]
 fn simd_modimm_does_not_stale_register_cache() {
     // mov x9, addr; movi v0,0 (clobbers rax temp); ldr x0,[x9] must
     // reload x9 from guest state, not forward a stale rax value.

@@ -552,7 +552,9 @@ fn translate_instr(
             rn,
             rd,
         } => {
-            load_guest_c(buf, &mut ctx.cache, Reg::Rax, rn, true);
+            // Immediate form: Rn=31 is SP when not flag-setting,
+            // ZR for ADDS/SUBS (CMP/CMN).
+            load_guest_c(buf, &mut ctx.cache, Reg::Rax, rn, !set_flags);
             let op = if sub { AluOp::Sub } else { AluOp::Add };
             if imm <= i32::MAX as u64 {
                 buf.alu_imm(op, Reg::Rax, imm as i64, size(sf));
@@ -640,7 +642,14 @@ fn translate_instr(
                 ShiftKind::AddSub { sub, set_flags } => (
                     if sub { AluOp::Sub } else { AluOp::Add },
                     set_flags,
-                    !set_flags,
+                    // Shifted-register ADD/SUB has no SP operand: X31
+                    // is ZR for Rn and Rd in both flag-setting and
+                    // non-flag-setting forms (SP exists only in the
+                    // immediate and extended-register encodings).
+                    // Treating Rn=31 as SP here made `neg w0, w19`
+                    // (SUB W0, ZR, W19) compute SP-W19 in _uv_mutex_init,
+                    // failing NodeMobile's CHECK_EQ(uv_mutex_init) gate.
+                    false,
                     sub,
                 ),
                 ShiftKind::Logical { opc } => (
@@ -1903,6 +1912,88 @@ fn translate_instr(
             buf.alu_reg(AluOp::Add, Operand::Reg(Reg::Rax), Reg::Rcx, OpSize::Q);
             ctx.cache.invalidate_host(Reg::Rax);
             lower_ldst_access(buf, ctx, pc, idx, kind, access, rt, fp)
+        }
+        Decoded::Exclusive {
+            access,
+            load,
+            pair,
+            cas,
+            cas_pair,
+            rs,
+            rn,
+            rt,
+            rt2,
+        } => {
+            if cas_pair {
+                return Err(unsupported("CASP pair CAS in slice"));
+            }
+            // Single-threaded guest model (interpreter parity):
+            // exclusive stores always succeed (status register = 0);
+            // CAS performs a real compare-and-swap. Ordering bits
+            // (acquire/release) are no-ops.
+            ctx.cache.invalidate();
+            load_guest_c(buf, &mut ctx.cache, Reg::Rax, rn, true);
+            let footprint = if pair { access * 2 } else { access };
+            emit_bounds_check(buf, ctx, pc, idx, footprint as u64);
+            buf.alu_reg(AluOp::Sub, Operand::Reg(Reg::Rax), MEM_VA, OpSize::Q);
+            buf.alu_reg(AluOp::Add, Operand::Reg(Reg::Rax), MEM_BASE, OpSize::Q);
+            ctx.cache.invalidate_host(Reg::Rax);
+            let addr = Operand::Mem(Mem::new(Reg::Rax, 0));
+            let addr2 = Operand::Mem(Mem::new(Reg::Rax, access as i32));
+            let size = match access {
+                1 => OpSize::B,
+                2 => OpSize::W,
+                4 => OpSize::D,
+                _ => OpSize::Q,
+            };
+            let load_to = |buf: &mut CodeBuffer, dst: Reg, op: Operand| match access {
+                1 => buf.movzx(dst, op, OpSize::B),
+                2 => buf.movzx(dst, op, OpSize::W),
+                _ => buf.mov_from(dst, op, size),
+            };
+            if cas {
+                load_to(buf, Reg::Rcx, addr);
+                load_guest_c(buf, &mut ctx.cache, Reg::Rdx, rs, false);
+                if access < 8 {
+                    let mask = (1u64 << (access * 8)) - 1;
+                    buf.alu_imm(AluOp::And, Reg::Rdx, mask as i64, OpSize::Q);
+                }
+                buf.alu_reg(AluOp::Cmp, Operand::Reg(Reg::Rcx), Reg::Rdx, OpSize::Q);
+                let done_label = ctx.fresh_label();
+                buf.jcc_label(Cc::Ne, done_label);
+                load_guest_c(buf, &mut ctx.cache, Reg::Rdx, rt, false);
+                buf.mov_to(addr, Reg::Rdx, size);
+                buf.mark_label(done_label);
+                store_guest(buf, Reg::Rcx, rt, false);
+                if rt != 31 {
+                    ctx.cache.note_store(rt, false, Reg::Rcx);
+                }
+            } else if load {
+                load_to(buf, Reg::Rcx, addr);
+                if pair {
+                    load_to(buf, Reg::Rdx, addr2);
+                }
+                store_guest(buf, Reg::Rcx, rt, false);
+                if rt != 31 {
+                    ctx.cache.note_store(rt, false, Reg::Rcx);
+                }
+                if pair {
+                    store_guest(buf, Reg::Rdx, rt2, false);
+                    if rt2 != 31 {
+                        ctx.cache.note_store(rt2, false, Reg::Rdx);
+                    }
+                }
+            } else {
+                load_guest_c(buf, &mut ctx.cache, Reg::Rcx, rt, false);
+                buf.mov_to(addr, Reg::Rcx, size);
+                if pair {
+                    load_guest_c(buf, &mut ctx.cache, Reg::Rdx, rt2, false);
+                    buf.mov_to(addr2, Reg::Rdx, size);
+                }
+                buf.alu_reg(AluOp::Xor, Operand::Reg(Reg::Rcx), Reg::Rcx, OpSize::Q);
+                store_guest(buf, Reg::Rcx, rs, false);
+            }
+            Ok(())
         }
         Decoded::LoadStoreUnsigned {
             kind,
