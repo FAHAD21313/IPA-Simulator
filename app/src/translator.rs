@@ -1823,7 +1823,7 @@ fn translate_instr(
                     buf.cqo(w);
                     buf.idiv_reg(Reg::Rcx, w);
                 }
-                0b001000 | 0b001001 | 0b001010 | 0b001011 => {
+                0b001000..=0b001011 => {
                     // Variable shifts: count = rm & (width-1) in CL.
                     let shift_mask: i64 = if sf { 63 } else { 31 };
                     buf.alu_imm(AluOp::And, Reg::Rcx, shift_mask, OpSize::Q);
@@ -1892,7 +1892,6 @@ fn translate_instr(
                     buf.movsxd(Reg::Rcx, Operand::Reg(Reg::Rcx));
                 } // SXTW
                 0b111 => {} // SXTX
-                0b000 => unreachable!(),
                 _ => {
                     return Err(unsupported("load/store register-offset extend option"));
                 }
@@ -3347,6 +3346,7 @@ fn emit_half_to_f32(buf: &mut CodeBuffer, ctx: &mut LowerCtx) {
     let _ = done_label;
 }
 
+#[allow(clippy::too_many_arguments)]
 fn lower_simd_misc(
     buf: &mut CodeBuffer,
     ctx: &mut LowerCtx,

@@ -143,12 +143,15 @@ fn run_native(
     entry: u64,
     max_instructions: Option<u64>,
 ) -> AppResult<(String, Option<AppError>, Option<i32>)> {
-    use translator::engine::{DynEngine, EngineOutcome};
+    use translator::engine::{DynEngine, EngineConfig, EngineOutcome};
     let mut engine = DynEngine::new(image).map_err(|e| AppError::execution(e.to_string()))?;
     if let Some(n) = max_instructions {
         // Enforced by the generated block-entry gate (chained loops
         // included), not merely counted at dispatcher entries.
-        engine.config.max_instructions = n;
+        engine.config = EngineConfig {
+            max_instructions: n,
+            ..EngineConfig::default()
+        };
     }
     let mut state = translator::GuestState::default();
     state.sp = engine.ctx().image.memory.stack_top();

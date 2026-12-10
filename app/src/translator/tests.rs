@@ -279,17 +279,10 @@ fn extr_and_ccmp_and_extended_add() {
         synth::movz(true, 0x9ABC, 0, 1),
         synth::movk(true, 0xDEF0, 1, 1), // x1 = 0xDEF0_9ABC
         // extr x2, x0, x1, #16: low = x0>>16 | x1<<48
-        (1u32 << 31) | (0b100111 << 23) | (1 << 22) | (16 << 10) | (1 << 16) | (0 << 5) | 2,
+        (1u32 << 31) | (0b100111 << 23) | (1 << 22) | (16 << 10) | (1 << 16) | 2,
         synth::movz(true, 0xFF, 0, 3),
         // add x4, x3, w3, uxtb #2  (extended: 0xFF << 2 = 0x3FC) -> x4=0x3FC
-        (1u32 << 31)
-            | (0b01011 << 24)
-            | (1 << 21)
-            | (3 << 16)
-            | (0b000 << 13)
-            | (2 << 10)
-            | (3 << 5)
-            | 4,
+        (1u32 << 31) | (0b01011 << 24) | (1 << 21) | (3 << 16) | (2 << 10) | (3 << 5) | 4,
         // cmp x0,#0x1234 (subs imm rd31) then ccmp x0,x1,eq,#0b0101(nzcv imm)
         synth::add_sub_imm(true, true, true, 0x1234, false, 0, 31),
         synth::ccmp_reg(true, false, 1, 0, 0, 0b0101),
@@ -496,9 +489,9 @@ fn simd_dup_and_ins_and_umov() {
     // dup v1.4s, v0.s[1] : DUP element imm5 for esize32 index1 = 0b01010? index=1,tz=2 (32-bit): imm5 = index<<3 | 0b100 = 0b01100=12? enc: imm5 bits: [4:2]=index? tz=TrailingZeros(imm5): esize 32 -> tz=2 (8<<2=32), imm5 = (index << (tz+1)) | (1<<tz) = (1<<3)|0b100=12.
     // dup (general) from x1: imm4=1, esize32 index0: imm5=0b00100=4.
     // umov w2, v0.b[3]: imm5: esize8 tz0 index3: imm5=(3<<1)|1=7, imm4=7.
-    let dup_elem = (0u32) | (1 << 30) | (0b01110 << 24) | (12 << 16) | (1 << 10) | (0 << 5) | 1;
+    let dup_elem = (1 << 30) | (0b01110 << 24) | (12 << 16) | (1 << 10) | 1;
     let dup_gen = (1 << 30) | (0b01110 << 24) | (4 << 16) | (1 << 11) | (1 << 10) | (1 << 5) | 3;
-    let umov = (1 << 30) | (0b01110 << 24) | (7 << 16) | (7 << 11) | (1 << 10) | (0 << 5) | 2;
+    let umov = (1 << 30) | (0b01110 << 24) | (7 << 16) | (7 << 11) | (1 << 10) | 2;
     let words = [dup_elem, dup_gen, umov, synth::ret()];
     let mut st = GuestState::default();
     st.v[0] = 0x11223344_55667788_99AABBCC_DDEEFF00u128;
@@ -523,7 +516,6 @@ fn simd_three_same_add_and_max() {
         | (1 << 16)
         | (0b10000 << 11)
         | (1 << 10)
-        | (0 << 5)
         | 2;
     let smax = (1u32 << 30)
         | (0b01110 << 24)
@@ -532,7 +524,6 @@ fn simd_three_same_add_and_max() {
         | (1 << 16)
         | (0b01100 << 11)
         | (1 << 10)
-        | (0 << 5)
         | 3;
     let words = [add, smax, synth::ret()];
     let mut st = GuestState::default();
@@ -553,14 +544,8 @@ fn simd_three_same_add_and_max() {
 #[test]
 fn simd_fp_three_same_and_modimm() {
     // fadd v2.4s,v0.4s,v1.4s : opcode 11010 u0 variant0 size=2 (S): size bits23-22=2 (10: ftype S bit0=0, variant bit1=1?) variant=(size>>1)&1: size=2 -> variant1 = FSUB! Use size=0 for FADD S (variant0): encoding size=0.
-    let fadd = (1u32 << 30)
-        | (0b01110 << 24)
-        | (0 << 22)
-        | (1 << 21)
-        | (1 << 16)
-        | (0b11010 << 11)
-        | (1 << 10)
-        | 2;
+    let fadd =
+        (1u32 << 30) | (0b01110 << 24) | (1 << 21) | (1 << 16) | (0b11010 << 11) | (1 << 10) | 2;
     // movi v3.4s, 0x11 : cmode=1110 byte replicate imm8=0x11: 0 Q 0 01111 00000 abc 1110 0 defgh rd: op bit29=0, imm8=0x11: abc=0, defgh=0x11=10001
     let movi = (1u32 << 30) | (0b01111 << 24) | (0b1110 << 12) | (0x11 << 5) | 3;
     let words = [fadd, movi, synth::ret()];
@@ -589,7 +574,6 @@ fn simd_fcvtl_half_to_single() {
         | (1 << 21)
         | (0b010111 << 12)
         | (0b10 << 10)
-        | (0 << 5)
         | 1;
     let words = [fcvtl, synth::ret()];
     let mut st = GuestState::default();
@@ -617,7 +601,7 @@ fn simd_fcvtl_half_to_single() {
 fn simd_modimm_does_not_stale_register_cache() {
     // mov x9, addr; movi v0,0 (clobbers rax temp); ldr x0,[x9] must
     // reload x9 from guest state, not forward a stale rax value.
-    let movi = (1u32 << 30) | (0b01111 << 24) | (0b1110 << 12) | (0 << 5) | 0;
+    let movi = (1u32 << 30) | (0b01111 << 24) | (0b1110 << 12);
     let words2 = [
         synth::adrp(9, 0),
         synth::add_sub_imm(true, false, false, 0x40, false, 9, 9),

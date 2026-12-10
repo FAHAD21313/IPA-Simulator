@@ -676,7 +676,7 @@ impl DynEngine {
             "_fflush" => 0, // formatted output is written through immediately
             "_puts" => {
                 let s = img.cstring_bytes(a);
-                eprint!("{}\n", String::from_utf8_lossy(&s));
+                eprintln!("{}", String::from_utf8_lossy(&s));
                 0
             }
             "_fputs" => {
@@ -819,7 +819,7 @@ impl DynEngine {
             "_write" => img.host_write(a, b, c),
             "___toupper" | "_toupper" => {
                 let c = a as u32;
-                if (b'a'..=b'z').contains(&(c as u8)) && c < 128 {
+                if c < 128 && (c as u8).is_ascii_lowercase() {
                     (c - 32) as u64
                 } else {
                     a
@@ -827,7 +827,7 @@ impl DynEngine {
             }
             "___tolower" | "_tolower" => {
                 let c = a as u32;
-                if (b'A'..=b'Z').contains(&(c as u8)) && c < 128 {
+                if c < 128 && (c as u8).is_ascii_uppercase() {
                     (c + 32) as u64
                 } else {
                     a
