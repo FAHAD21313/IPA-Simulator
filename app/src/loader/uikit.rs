@@ -1,0 +1,204 @@
+//! UIKit modelling subsystem of the loader.
+//!
+//! Extracted from loader.rs in the Cycle-16 architectural
+//! refactoring (behaviour-preserving move; see
+//! docs/decisions/ADR-0007-module-decomposition.md).
+//!
+//! Owns the modelled UIKit surface backed by loader state:
+//! UIScreen/UIDevice/trait-collection objects, the key-window
+//! bookkeeping behind the modelled UIApplicationMain lifecycle,
+//! UIColor asset-colour resolution (Assets.car components), and
+//! UIFont construction. Scene/app lifecycle state machines stay
+//! in the backends (cpu::ui_launch, engine ui_launch); this
+//! module is the shared guest-side object model they query.
+
+use super::*;
+
+impl LoadedImage {
+    /// Cached UIScreen singleton object.
+    pub fn uiscreen(&mut self) -> u64 {
+        if let Some(s) = self.uiscreen_singleton {
+            return s;
+        }
+        let Some(cls) = self.external_class("UIScreen") else {
+            return 0;
+        };
+        let obj = self.alloc_object(cls).unwrap_or(0);
+        self.uiscreen_singleton = Some(obj);
+        obj
+    }
+
+    /// Cached UIDevice singleton object.
+    pub fn uidevice(&mut self) -> u64 {
+        if let Some(s) = self.uidevice_singleton {
+            return s;
+        }
+        let Some(cls) = self.external_class("UIDevice") else {
+            return 0;
+        };
+        let obj = self.alloc_object(cls).unwrap_or(0);
+        self.uidevice_singleton = Some(obj);
+        obj
+    }
+
+    /// Cached UITraitCollection singleton (main-screen traits).
+    pub fn trait_collection(&mut self) -> u64 {
+        if let Some(s) = self.trait_singleton {
+            return s;
+        }
+        let Some(cls) = self.external_class("UITraitCollection") else {
+            return 0;
+        };
+        let obj = self.alloc_object(cls).unwrap_or(0);
+        self.trait_singleton = Some(obj);
+        obj
+    }
+
+    /// Record the UIApplication + delegate pair at launch so
+    /// modelled `delegate`/`windows`/`keyWindow` queries answer.
+    pub fn note_uiapplication(&mut self, app: u64, delegate: u64) {
+        self.uiapplication_singleton = Some(app);
+        self.app_delegate = Some(delegate);
+    }
+
+    /// Key window object, if the guest made one key.
+    #[allow(dead_code)] // used by tests; lifecycle reads via key_window_root
+    pub fn key_window(&self) -> Option<u64> {
+        self.key_window
+    }
+
+    /// Delegate class recorded for a UISceneConfiguration object
+    /// (via `setDelegateClass:` or modelled init), if any.
+    pub fn config_delegate_class_of(&self, config: u64) -> u64 {
+        self.config_delegate_class
+            .get(&config)
+            .copied()
+            .unwrap_or(0)
+    }
+
+    /// Root view controller of the key window, if set.
+    pub fn key_window_root(&self) -> Option<u64> {
+        self.key_window
+            .and_then(|w| self.window_root.get(&w).copied())
+    }
+
+    /// Best-effort Assets.car color extraction: find the rendition
+    /// record for `name` (48-byte records: name[20], u16 fields,
+    /// data offset u32 at +32), then interpret the data at
+    /// candidate CAR bases as (colorSpace i32, RGBA doubles) and
+    /// validate ranges. Returns None when nothing validates.
+    fn car_color_components(&self, name: &str) -> Option<[f64; 4]> {
+        let car = &self.assets_car;
+        if car.len() < 36 {
+            return None;
+        }
+        let needle = name.as_bytes();
+        let mut search = 0usize;
+        while let Some(pos) = car[search..]
+            .windows(needle.len())
+            .position(|w| w == needle)
+            .map(|p| search + p)
+        {
+            search = pos + 1;
+            if pos + 36 > car.len() {
+                continue;
+            }
+            // Record layout: name field padded to 20 bytes, then
+            // six u16 fields, then the data offset u32 at +32.
+            if car[pos..].iter().take(needle.len() + 1).next_back() != Some(&0) {
+                continue;
+            }
+            let data_off =
+                u32::from_le_bytes([car[pos + 32], car[pos + 33], car[pos + 34], car[pos + 35]])
+                    as usize;
+            for base in [512usize, 0, 4096] {
+                let off = base + data_off;
+                if off + 36 > car.len() {
+                    continue;
+                }
+                let cs = i32::from_le_bytes([car[off], car[off + 1], car[off + 2], car[off + 3]]);
+                if !(0..=32).contains(&cs) {
+                    continue;
+                }
+                let mut vals = [0.0f64; 4];
+                let mut ok = true;
+                for (i, v) in vals.iter_mut().enumerate() {
+                    let b = &car[off + 4 + i * 8..off + 12 + i * 8];
+                    *v = f64::from_le_bytes(b.try_into().unwrap_or([0; 8]));
+                    if !(0.0..=1.0).contains(v) {
+                        ok = false;
+                    }
+                }
+                if ok && vals[3] > 0.0 {
+                    return Some(vals);
+                }
+            }
+        }
+        None
+    }
+
+    /// `UIColor.colorNamed:...`: modelled UIColor object with
+    /// components resolved from Assets.car when possible; the
+    /// fallback for unresolvable names is a documented
+    /// system-service approximation (primary label colors in the
+    /// app's dark style), not guest-logic fabrication. Exact
+    /// catalog extraction for every rendition is backlog.
+    pub fn uicolor_named(&mut self, name: &str) -> u64 {
+        let comps = self.car_color_components(name).unwrap_or_else(|| {
+            let lower = name.to_ascii_lowercase();
+            if lower.contains("background") {
+                [0.07, 0.07, 0.09, 1.0]
+            } else if lower.contains("primary")
+                || lower.contains("label")
+                || lower.contains("text")
+                || lower.contains("font")
+            {
+                [1.0, 1.0, 1.0, 1.0]
+            } else {
+                [0.0, 0.0, 0.0, 1.0]
+            }
+        });
+        let Some(isa) = self.external_class("UIColor") else {
+            return 0;
+        };
+        let Some(object) = self.alloc(48, 8) else {
+            return 0;
+        };
+        self.memory.write_u64(object, isa).ok();
+        self.memory.write_u64(object + 8, 1u64 << 32).ok();
+        for (i, v) in comps.iter().enumerate() {
+            self.memory
+                .write_u64(object + 16 + (i as u64) * 8, v.to_bits())
+                .ok();
+        }
+        object
+    }
+
+    /// Components stored on a modelled UIColor object.
+    pub fn uicolor_components(&self, object: u64) -> [f64; 4] {
+        let mut out = [0.0; 4];
+        for (i, v) in out.iter_mut().enumerate() {
+            *v = f64::from_bits(
+                self.memory
+                    .read_u64(object + 16 + (i as u64) * 8)
+                    .unwrap_or(0),
+            );
+        }
+        out
+    }
+
+    pub(super) fn make_uifont(
+        &mut self,
+        class_va: u64,
+        kind: crate::font::FontKind,
+        size: f64,
+    ) -> u64 {
+        match self.alloc_object(class_va) {
+            Some(object) => {
+                self.uifonts.insert(object, (kind, size));
+                object
+            }
+            None => 0,
+        }
+    }
+}
