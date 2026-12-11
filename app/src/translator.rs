@@ -284,11 +284,19 @@ pub(super) fn lower_block_inner(
     }
     // Branch-target indices: register cache is invalid at merge points.
     let mut target_idxs: HashSet<usize> = HashSet::new();
-    for (pc, _, d) in instrs {
+    // Backward-target indices (target at or before the branching
+    // instruction): internal loop headers. Engine mode emits a
+    // budget gate at these labels so in-block loops still reach
+    // the dispatcher (budget/quantum) instead of spinning host-side.
+    let mut backward_idxs: HashSet<usize> = HashSet::new();
+    for (i, (pc, _, d)) in instrs.iter().enumerate() {
         if let Some(t) = branch_target_of(*pc, *d)
             && let Some(&ti) = pc_to_label.get(&t)
         {
             target_idxs.insert(ti as usize);
+            if ti as usize <= i {
+                backward_idxs.insert(ti as usize);
+            }
         }
     }
     let mut ctx = LowerCtx {
@@ -329,6 +337,12 @@ pub(super) fn lower_block_inner(
     // may use the whole XMM file as scratch.
     emit_xmm_saves(&mut buf);
     let entry_disp = buf.len();
+    // Label 0 (first instruction) binds at the block entry itself,
+    // i.e. BEFORE the budget gate below. An internal jump to the
+    // first instruction (self-loop / loop header at block start)
+    // must re-run the gate; marking label 0 after the gate let
+    // such loops bypass it and spin in host code forever.
+    buf.mark_label(0);
     if mode == LowerMode::Engine {
         // Budget gate at the post-prologue entry: chained edges and
         // dispatcher entries both land here, so looping through
@@ -354,7 +368,37 @@ pub(super) fn lower_block_inner(
         buf.mark_label(body_label);
     }
     for (idx, (pc, word, d)) in instrs.iter().enumerate() {
-        buf.mark_label(idx as u32);
+        if idx == 0 {
+            // Label 0 already bound at the block entry (see above);
+            // fallthrough from the prologue/gate runs this first
+            // instruction directly.
+        } else if mode == LowerMode::Engine && backward_idxs.contains(&idx) {
+            // Mid-block loop header: fallthrough jumps OVER the
+            // gate; backward/internal jumps land on it and are
+            // charged before re-executing the loop body. Exit
+            // resumes at the header PC (write-through state).
+            let skip_label = ctx.fresh_label();
+            buf.jmp_label(skip_label);
+            buf.mark_label(idx as u32);
+            let ok_label = ctx.fresh_label();
+            buf.mov_from(
+                Reg::Rax,
+                Operand::Mem(Mem::new(STATE, BUDGET_DISP)),
+                OpSize::Q,
+            );
+            buf.alu_imm(AluOp::Sub, Reg::Rax, instrs.len() as i64, OpSize::Q);
+            buf.mov_to(
+                Operand::Mem(Mem::new(STATE, BUDGET_DISP)),
+                Reg::Rax,
+                OpSize::Q,
+            );
+            buf.jcc_label(Cc::Ns, ok_label);
+            ctx.emit_exit_imm(&mut buf, EXIT_BUDGET, *pc);
+            buf.mark_label(ok_label);
+            buf.mark_label(skip_label);
+        } else {
+            buf.mark_label(idx as u32);
+        }
         if target_idxs.contains(&idx) {
             ctx.cache.invalidate();
         }
@@ -1557,29 +1601,18 @@ fn translate_instr(
                 }
                 v
             } else {
-                let imm8v: u128 = if op == 1 {
-                    u128::from((!imm8) & 0xFF)
-                } else {
-                    u128::from(imm8)
-                };
-                if cmode == 0b1110 {
-                    let mut v: u128 = 0;
-                    for i in 0..16 {
-                        v |= imm8v << (i * 8);
-                    }
-                    v
-                } else {
-                    let lane_bits: u32 = if cmode >> 3 == 0 { 32 } else { 64 };
-                    let shift = ((cmode & 7) >> 1) * 8;
-                    let lane_val = imm8v << shift;
-                    let mut v: u128 = 0;
-                    let mut s = 0;
-                    while s < 128 {
-                        v |= lane_val << s;
-                        s += lane_bits;
-                    }
-                    v
+                // AdvSIMDExpandImm(op, cmode, imm8): spec-exact
+                // expansion incl. cmode=1110/op=1 per-bit 64-bit
+                // form and post-expansion MVNI inversion.
+                let (lane_bits, lane_val) = crate::isa::expand_simd_imm(op, cmode, imm8);
+                let lane_val = u128::from(lane_val);
+                let mut v: u128 = 0;
+                let mut s = 0;
+                while s < 128 {
+                    v |= lane_val << s;
+                    s += lane_bits;
                 }
+                v
             };
             let value = if q {
                 value

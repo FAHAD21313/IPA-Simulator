@@ -1196,6 +1196,171 @@ fn clock_gettime_accepts_darwin_monotonic_ids() {
 }
 
 #[test]
+fn thread_tls_and_errno_isolation() {
+    // Per-thread TLS blocks and errno cells: spawned thread
+    // must not observe main thread's TLS contents or errno.
+    let (mut image, _entry) = image_from_words(&[synth::ret()]);
+    let desc = image.host_malloc(32);
+    let main_block = image.tlv_bootstrap(desc).expect("main tls block");
+    image
+        .memory
+        .write_u64(main_block, 0xAAAA)
+        .expect("write main tls");
+    let main_errno = image.errno_ptr();
+    image.memory.write_u64(main_errno, 22).expect("set errno");
+    let out = image.host_malloc(8);
+    assert_eq!(image.pthread_create(out, 0, 0x1000, 0), 0);
+    let handle = image.memory.read_u64(out).expect("handle");
+    assert_ne!(handle, 0);
+    image.set_current_thread(handle);
+    let spawn_block = image.tlv_block_for(desc).expect("spawn tls block");
+    assert_ne!(spawn_block, main_block);
+    assert_eq!(image.memory.read_u64(spawn_block).expect("spawn tls"), 0);
+    let spawn_errno = image.errno_ptr();
+    assert_ne!(spawn_errno, main_errno);
+    assert_eq!(image.memory.read_u64(spawn_errno).expect("spawn errno"), 0);
+    image
+        .memory
+        .write_u64(spawn_block, 0xBBBB)
+        .expect("write spawn tls");
+    image.set_current_thread(0);
+    assert_eq!(
+        image.memory.read_u64(main_block).expect("main tls again"),
+        0xAAAA
+    );
+    assert_eq!(
+        image.memory.read_u64(main_errno).expect("main errno again"),
+        22
+    );
+}
+
+#[test]
+fn thread_mutex_block_and_wake() {
+    // Contended mutex_lock blocks (pending_block set); unlock
+    // transfers ownership to the waiter and queues resume 0.
+    let (mut image, _entry) = image_from_words(&[synth::ret()]);
+    let mutex = image.host_malloc(64);
+    assert_eq!(image.mutex_init(mutex, 0), 0);
+    assert_eq!(
+        image.mutex_lock(mutex),
+        crate::loader::BlockOutcome::Done(0)
+    );
+    let out = image.host_malloc(8);
+    assert_eq!(image.pthread_create(out, 0, 0x1000, 0), 0);
+    let handle = image.memory.read_u64(out).expect("handle");
+    image.set_current_thread(handle);
+    assert_eq!(
+        image.mutex_lock(mutex),
+        crate::loader::BlockOutcome::Blocked
+    );
+    assert_eq!(
+        image.take_pending_block(),
+        Some(crate::loader::BlockKey::Mutex(mutex))
+    );
+    assert!(image.thread_is_blocked(handle));
+    image.set_current_thread(0);
+    assert_eq!(image.mutex_unlock(mutex), 0);
+    assert!(!image.thread_is_blocked(handle));
+    assert_eq!(image.take_resume_code(handle), Some(0));
+    // Ownership transferred: spawned thread can now unlock.
+    image.set_current_thread(handle);
+    assert_eq!(image.mutex_unlock(mutex), 0);
+}
+
+#[test]
+fn thread_join_and_semaphore_handoff() {
+    let (mut image, _entry) = image_from_words(&[synth::ret()]);
+    // Join blocks until the target exits, then writes exit code.
+    let out = image.host_malloc(8);
+    assert_eq!(image.pthread_create(out, 0, 0x1000, 0), 0);
+    let handle = image.memory.read_u64(out).expect("handle");
+    let retval = image.host_malloc(8);
+    assert_eq!(
+        image.pthread_join(handle, retval),
+        crate::loader::BlockOutcome::Blocked
+    );
+    assert_eq!(
+        image.take_pending_block(),
+        Some(crate::loader::BlockKey::Join(handle))
+    );
+    image.set_current_thread(handle);
+    image.thread_exit_current(0x1234);
+    image.take_pending_exit();
+    assert!(!image.thread_is_blocked(0));
+    assert_eq!(image.take_resume_code(0), Some(0));
+    assert_eq!(image.memory.read_u64(retval).expect("retval"), 0x1234);
+    image.set_current_thread(0);
+    // Dispatch semaphore: wait blocks at count 0, signal hands off.
+    let sem = image.dispatch_semaphore_create(0);
+    assert_ne!(sem, 0);
+    assert_eq!(
+        image.dispatch_semaphore_wait2(sem, u64::MAX),
+        crate::loader::BlockOutcome::Blocked
+    );
+    assert_eq!(
+        image.take_pending_block(),
+        Some(crate::loader::BlockKey::DispatchSemaphore(sem))
+    );
+    assert_eq!(image.dispatch_semaphore_signal(sem), 1);
+    assert_eq!(image.take_resume_code(0), Some(0));
+    // Count unchanged by handoff: next wait still blocks.
+    assert_eq!(
+        image.dispatch_semaphore_wait2(sem, 0),
+        crate::loader::BlockOutcome::Done(1)
+    );
+}
+
+#[test]
+fn engine_self_branch_respects_budget() {
+    // Diagnostic: single-insn self-branch block must exit via
+    // the budget gate (EXIT_BUDGET), not loop host-side forever.
+    let words = [synth::branch(false, 0)];
+    let (image, entry) = image_from_words(&words);
+    let mut engine = DynEngine::new(image).expect("engine");
+    engine.config.max_instructions = 1000;
+    let mut st = GuestState::default();
+    let outcome = engine.run(entry, &mut st);
+    assert!(
+        matches!(outcome, EngineOutcome::BudgetExceeded),
+        "{outcome}"
+    );
+}
+
+#[test]
+fn engine_runs_spawned_thread_under_quantum() {
+    // Main thread spins forever; scheduling quantum must run
+    // the spawned thread, which stores a marker and returns.
+    // Layout: [0]=b . (main spin), [1..]=start routine.
+    let words = [
+        synth::branch(false, 0),
+        synth::movz(true, 0x77, 0, 2),
+        synth::ldst_unsigned(3, 0, 0, 0, 2), // str x2,[x0]
+        synth::ret(),
+    ];
+    let (mut image, entry) = image_from_words(&words);
+    let counter = image.host_malloc(8);
+    let out = image.host_malloc(8);
+    assert_eq!(image.pthread_create(out, 0, entry + 4, counter), 0);
+    let mut engine = DynEngine::new(image).expect("engine");
+    engine.config.max_instructions = 2_000_000;
+    let mut st = GuestState::default();
+    let outcome = engine.run(entry, &mut st);
+    assert!(
+        matches!(outcome, EngineOutcome::BudgetExceeded),
+        "{outcome}"
+    );
+    assert_eq!(
+        engine
+            .ctx()
+            .image
+            .memory
+            .read_u64(counter)
+            .expect("counter"),
+        0x77
+    );
+}
+
+#[test]
 fn string_append_and_grow() {
     let (mut image, _entry) = image_from_words(&[synth::ret()]);
     let src = image.host_malloc(16);

@@ -77,6 +77,51 @@ pub fn decode_bit_masks(n: bool, immr: u32, imms: u32, datasize: u32) -> Option<
     )
 }
 
+/// `AdvSIMDExpandImm(op, cmode, imm8)`: returns
+/// (element_bits, lane_value) for MOVI/MVNI modified immediates
+/// (cmode != 0b1111, which is FMOV). Per ARM ARM:
+/// - cmode=1110, op=1 (64-bit form): each imm8 bit expands to a
+///   full byte (bit b -> 0xFF at byte b).
+/// - cmode=1110, op=0 (8-bit form): lane_bits=8, value=imm8.
+/// - cmode=0xx0: 32-bit shifted: imm8 << (8*(cmode>>1)).
+/// - cmode=10x0: 16-bit shifted: imm8 << (8*((cmode>>1)&1)).
+/// - cmode=110x: 32-bit shifting ones: (1 << (8+8*(cmode&1))) - 1.
+/// - op=1 (MVNI) inverts the expanded lane value within its
+///   element width (except the cmode=1110/op=1 64-bit form,
+///   whose expansion already encodes the immediate).
+pub fn expand_simd_imm(op: u32, cmode: u32, imm8: u32) -> (u32, u64) {
+    if cmode == 0b1110 && op == 1 {
+        let mut v: u64 = 0;
+        for b in 0..8u32 {
+            if (imm8 >> b) & 1 == 1 {
+                v |= 0xFFu64 << (b * 8);
+            }
+        }
+        return (64, v);
+    }
+    let (lane_bits, raw): (u32, u64) = match cmode {
+        0b1110 => (8, u64::from(imm8 & 0xFF)),
+        _ if cmode == 0b1000 || cmode == 0b1010 => {
+            (16, u64::from(imm8 & 0xFF) << (((cmode >> 1) & 1) * 8))
+        }
+        0b1100 | 0b1101 => {
+            let n = 8 + (cmode & 1) * 8;
+            (32, (1u64 << n) - 1)
+        }
+        _ => (32, u64::from(imm8 & 0xFF) << (((cmode >> 1) & 7) * 8)),
+    };
+    if op == 1 {
+        let mask = if lane_bits >= 64 {
+            u64::MAX
+        } else {
+            (1u64 << lane_bits) - 1
+        };
+        (lane_bits, !raw & mask)
+    } else {
+        (lane_bits, raw)
+    }
+}
+
 /// Shifted register operand: `shift_type` 0=LSL, 1=LSR, 2=ASR, 3=ROR,
 /// with the shift amount masked to the register width.
 pub fn shifted_operand(value: u64, shift_type: u32, amount: u32, sf: bool) -> u64 {

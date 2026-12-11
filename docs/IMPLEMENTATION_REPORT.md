@@ -1137,3 +1137,76 @@ CFRunLoop/DispatchQueue.main/safeAreaInsets documentation).
   `unsafe`, zero `todo!`/`unimplemented!`, TEMP traps
   stripped, `fallback_count 0`.
 
+## Cycle 14 - cooperative guest threading runtime (both backends); ADVVSIMDExpandImm + budget-gate loop fixes
+
+- General guest threading runtime implemented in the loader
+  (single source of truth shared by both backends):
+  thread registry with handles, start routine/arg, detached
+  flag, exit value; per-thread stacks carved below the 64MiB
+  main reserve; per-thread TLS blocks keyed by
+  (descriptor, handle); per-thread errno cells; mutex /
+  condvar / join / dispatch-semaphore blocking state machines
+  with ownership/token transfer on wake and deterministic
+  rotation (main, then creation order).
+- Engine scheduler: per-thread `ThreadCtx` snapshots of
+  `GuestState` + callback stack + UI-launch state; quantum
+  enforced through the existing per-block budget gate
+  (`EXIT_BUDGET`, `THREAD_SLICE_INSTRS=100000`), blocking
+  modelled calls suspend via `pending_block`, thread exit via
+  a sentinel at address 0 with a `ThreadExit` completion.
+- Interpreter scheduler mirrors the engine: per-thread
+  `InterpCtx` snapshots (regs/vec/sp/pc/flags/host frames),
+  quantum by executed-instruction delta in `run_trace`,
+  blocking switches, `ThreadExit` frame completion,
+  `TraceStop::Deadlock` for no-runnable-thread. Policy table
+  grows 280 -> 286 implemented symbols (mutex/cond/join/
+  self/equal/detach/exit wired to loader outcomes).
+- New modelled imports in both backends: full
+  `_pthread_mutex_*` / `_pthread_cond_*` (incl. timedwait),
+  `_pthread_join`, `_pthread_detach`, `_pthread_self`,
+  `_pthread_equal`, `_pthread_exit`, `_pthread_threadid_np`,
+  `_pthread_setname_np`/`_pthread_getname_np`,
+  `_dispatch_semaphore_*`, `_posix_memalign`,
+  `__tlv_atexit` registration of TLS destructors (invocation
+  at thread exit is the documented pending mechanism).
+- Fix (found via hashbrown probe spin in std Thread-clone):
+  AdvSIMDExpandImm was wrong in BOTH backends for
+  cmode=1110/op=1 - that encoding is the per-bit-replicated
+  64-bit MVNI form (each imm8 bit expands to a 0xFF byte),
+  not an 8-bit lane; and MVNI inversion applies AFTER
+  expansion within the element width. `movi v2.2d,#-1`
+  (word 0x6f07e7e2) produced V2=0 instead of all-ones, so the
+  hashbrown control-byte probe never saw an EMPTY group.
+  Shared spec-exact `crate::isa::expand_simd_imm` now serves
+  translator and interpreter.
+- Fix (found via engine quantum integration test): the
+  engine budget gate was bypassed by in-block loops. Label 0
+  was marked after the gate, so a self-branch (or any loop
+  header at block start) jumped straight to the first
+  instruction and spun in host code forever, never reaching
+  `EXIT_BUDGET` - latent since the gate was introduced.
+  Label 0 now binds at the block entry (before the gate),
+  and mid-block backward targets get their own gate that
+  fallthrough jumps over (exit resumes at the header PC).
+  Regression: `engine_self_branch_respects_budget`.
+- Endpoint: both backends now actually run spawned threads.
+  Native: 56,827 callouts, `fallback_count 0`, ends at the
+  guest Rust panic `Cannot start a runtime from within a
+  runtime` (tokio-1.52.1 multi_thread scheduler) raised on
+  the main thread during core init ->
+  `__Unwind_RaiseException` unsupported at pc 0x100b9399c
+  (loud failure, as designed). Interpreter parity:
+  56,831 calls / 1,176,285 instructions to the same panic
+  (memory fault at 0x100b74c68 when the unmodelled unwind is
+  attempted). The nested-`block_on` divergence (some modelled
+  primitive returning Ready synchronously where real async
+  IO would pend) is the next investigation; first genuine
+  guest frame still pending.
+- Tests: 113/113 pass (7 new: loader TLS/errno isolation,
+  mutex block/wakeup, join+semaphore handoff, engine and
+  interpreter spawned-thread-under-quantum integration,
+  engine self-branch budget).
+- Gates: fmt/clippy (`-D warnings`) clean, every `unsafe`
+  carries `// SAFETY:`, zero `todo!`/`unimplemented!`, TEMP
+  traps stripped, `fallback_count 0`.
+

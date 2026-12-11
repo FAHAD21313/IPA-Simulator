@@ -67,7 +67,7 @@ pub const BRIDGE_FROM_OBJECTIVE_C: &str =
 
 pub const BRIDGE_TO_OBJECTIVE_C: &str = "_$sSS10FoundationE19_bridgeToObjectiveCSo8NSStringCyF";
 
-const IMPLEMENTED_SYMBOLS: [&str; 276] = [
+const IMPLEMENTED_SYMBOLS: [&str; 286] = [
     "_objc_opt_self",
     "_objc_allocWithZone",
     "_objc_alloc",
@@ -238,6 +238,10 @@ const IMPLEMENTED_SYMBOLS: [&str; 276] = [
     "_pthread_attr_setinheritsched",
     "_pthread_attr_getdetachstate",
     "_pthread_create",
+    "__tlv_atexit",
+    "_pthread_threadid_np",
+    "_pthread_setname_np",
+    "_pthread_getname_np",
     "_$s10Foundation4DataV36_unconditionallyBridgeFromObjectiveCyACSo6NSDataCSgFZ",
     "_$sScM6sharedScMvgZ",
     "_$sScA15unownedExecutorScevgTj",
@@ -295,6 +299,12 @@ const IMPLEMENTED_SYMBOLS: [&str; 276] = [
     "_pthread_cond_signal",
     "_pthread_cond_broadcast",
     "_pthread_cond_wait",
+    "_pthread_cond_timedwait",
+    "_pthread_join",
+    "_pthread_self",
+    "_pthread_equal",
+    "_pthread_detach",
+    "_pthread_exit",
     "_memchr",
     "_strchr",
     "_strrchr",
@@ -371,6 +381,7 @@ pub enum TraceStop {
     InstructionLimit,
     HostWindowFailed,
     DispatchLoop,
+    Deadlock,
 }
 
 impl TraceStop {
@@ -384,6 +395,7 @@ impl TraceStop {
             TraceStop::InstructionLimit => "instruction-limit",
             TraceStop::HostWindowFailed => "host-window-failed",
             TraceStop::DispatchLoop => "dispatch-loop",
+            TraceStop::Deadlock => "deadlock",
         }
     }
 }

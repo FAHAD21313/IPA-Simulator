@@ -772,6 +772,19 @@ fn simd_permute_zip_uzp_trn_variants() {
 }
 
 #[test]
+fn simd_cmeq_byte_lanes() {
+    // cmeq v1.8b, v1.8b, v2.8b (word 0x2E228C21): equal bytes -> 0xFF lanes.
+    let cmeq = 0x2E22_8C21u32;
+    let words = [cmeq, synth::ret()];
+    let mut st = GuestState::default();
+    st.v[1] = 0xFFFF_FFFF_FFFF_FFFFu128;
+    st.v[2] = 0xFFFF_FFFF_FFFF_FFFFu128;
+    let mut mem = fresh_mem();
+    run(&words, &mut st, &mut mem);
+    assert_eq!(st.v[1] as u64, 0xFFFF_FFFF_FFFF_FFFF);
+}
+
+#[test]
 fn simd_fp_three_same_and_modimm() {
     // fadd v2.4s,v0.4s,v1.4s : opcode 11010 u0 variant0 size=2 (S): size bits23-22=2 (10: ftype S bit0=0, variant bit1=1?) variant=(size>>1)&1: size=2 -> variant1 = FSUB! Use size=0 for FADD S (variant0): encoding size=0.
     let fadd =

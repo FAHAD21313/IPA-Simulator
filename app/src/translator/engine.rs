@@ -59,6 +59,15 @@ const UI_PRESERVE_X0: u64 = u64::MAX - 1;
 /// verbatim on sentinel return (real objc_msgSend dispatch).
 const GUEST_IMP_PRESERVE_X0: u64 = u64::MAX - 2;
 
+/// Spawned-thread start-routine exit marker: sentinel return
+/// completes the thread (x0 = exit value).
+const THREAD_EXIT_MARKER: u64 = u64::MAX - 3;
+
+/// Deterministic scheduling quantum in guest instructions:
+/// chained blocks respect it via the per-block budget gate
+/// (EXIT_BUDGET returns to the dispatcher at slice expiry).
+const THREAD_SLICE_INSTRS: i64 = 100_000;
+
 /// UIApplicationMain launch stages (legacy delegate path plus the
 /// scene path when the bundle declares scene configurations).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -88,6 +97,13 @@ struct UiLaunch {
     caller_lr: u64,
     idle_turns: u32,
     appeared: bool,
+}
+
+/// Saved execution context of a suspended guest thread.
+struct ThreadCtx {
+    state: GuestState,
+    callbacks: Vec<(u64, u64)>,
+    ui_launch: Option<UiLaunch>,
 }
 
 /// Shared guest-process context: one loaded image plus its memory facts.
@@ -331,6 +347,14 @@ pub struct DynEngine {
     /// pthread_once control addresses already fired (host-side mirror
     /// of the guest __state byte, in case it lives in protected memory).
     once_done: HashSet<u64>,
+    /// Suspended guest-thread contexts by handle (0 = main).
+    thread_ctxs: std::collections::BTreeMap<u64, ThreadCtx>,
+    /// Currently loaded guest thread handle (0 = main).
+    current_handle: u64,
+    /// Remaining global instruction budget across all threads.
+    global_budget_left: i64,
+    /// Current slice allowance charged against budget_remaining.
+    slice_allowance: i64,
     pub config: EngineConfig,
     pub stats: EngineStats,
 }
@@ -374,6 +398,10 @@ impl DynEngine {
             ui_launch: None,
             callback_stack: Vec::new(),
             once_done: HashSet::new(),
+            thread_ctxs: std::collections::BTreeMap::new(),
+            current_handle: 0,
+            global_budget_left: 0,
+            slice_allowance: 0,
             config: EngineConfig::default(),
             stats: EngineStats::default(),
         })
@@ -393,6 +421,76 @@ impl DynEngine {
         } else {
             self.ctx.image.trampoline_info(pc)
         }
+    }
+
+    /// Save the live CPU/callback context into the current
+    /// thread's slot (swap semantics with load below).
+    fn save_ctx(&mut self, state: &GuestState) {
+        let ctx = ThreadCtx {
+            state: state.clone(),
+            callbacks: std::mem::take(&mut self.callback_stack),
+            ui_launch: self.ui_launch.take(),
+        };
+        self.thread_ctxs.insert(self.current_handle, ctx);
+    }
+
+    /// Load a thread context into the live state; fresh
+    /// threads start at their start routine with an exit
+    /// sentinel frame. Returns the pc to dispatch next.
+    fn load_ctx(&mut self, handle: u64, state: &mut GuestState) -> u64 {
+        self.current_handle = handle;
+        self.ctx.image.set_current_thread(handle);
+        if let Some(ctx) = self.thread_ctxs.remove(&handle) {
+            *state = ctx.state;
+            self.callback_stack = ctx.callbacks;
+            self.ui_launch = ctx.ui_launch;
+        } else {
+            // Fresh spawned thread (handle 0 never reaches here).
+            let info = self.ctx.image.thread_info(handle);
+            *state = GuestState::default();
+            state.sp = info.as_ref().map(|t| t.stack_top).unwrap_or(0);
+            state.pc = info.as_ref().map(|t| t.start_routine).unwrap_or(0);
+            state.x[0] = info.map(|t| t.arg).unwrap_or(0);
+            state.x[30] = GUEST_CALLBACK_SENTINEL;
+            self.callback_stack = vec![(0, THREAD_EXIT_MARKER)];
+            self.ui_launch = None;
+        }
+        if let Some(code) = self.ctx.image.take_resume_code(handle) {
+            state.x[0] = code;
+        }
+        self.slice_allowance = self.global_budget_left.min(THREAD_SLICE_INSTRS);
+        state.budget_remaining = self.slice_allowance;
+        state.pc
+    }
+
+    /// Switch to the next runnable thread after the current
+    /// one (saving the current context first unless it exited).
+    /// Err on deadlock (nothing runnable, no timed waiter to
+    /// expire).
+    fn switch_to_next(
+        &mut self,
+        state: &mut GuestState,
+        save_current: bool,
+    ) -> Result<u64, EngineOutcome> {
+        let cur = self.current_handle;
+        if save_current {
+            self.save_ctx(state);
+        }
+        let next = self.ctx.image.thread_next_runnable(cur);
+        if let Some(next) = next {
+            // Only-current-runnable also goes through load_ctx
+            // so callbacks/ui_launch saved above are restored.
+            return Ok(self.load_ctx(next, state));
+        }
+        // Nothing runnable: expire one timed waiter if any.
+        if self.ctx.image.expire_timed_waiter()
+            && let Some(next) = self.ctx.image.thread_next_runnable(cur)
+        {
+            return Ok(self.load_ctx(next, state));
+        }
+        Err(EngineOutcome::InternalError(format!(
+            "guest deadlock: no runnable thread (current {cur:#x} blocked/exited)"
+        )))
     }
 
     /// Jump to a guest lifecycle IMP through the sentinel callback
@@ -950,18 +1048,21 @@ impl DynEngine {
             // single-threaded engine.
             "_pthread_getspecific" => 0,
             "_pthread_attr_init" => img.pthread_attr_init(a),
-            "_pthread_attr_destroy"
-            | "_pthread_attr_setdetachstate"
-            | "_pthread_attr_setstacksize"
+            "_pthread_attr_destroy" => 0,
+            "_pthread_attr_setdetachstate" => img.pthread_attr_setdetachstate(a, b),
+            "_pthread_attr_setstacksize"
             | "_pthread_attr_setguardsize"
             | "_pthread_attr_setinheritsched" => 0,
             "_pthread_attr_getdetachstate" => {
                 if b != 0 {
-                    img.memory.write_u64(b, 0).ok();
+                    img.memory
+                        .write_u64(b, img.pthread_attr_getdetachstate_value(a))
+                        .ok();
                 }
                 0
             }
-            "_pthread_create" => img.pthread_create(a, c, state.x[3]),
+            "_pthread_create" => img.pthread_create(a, b, c, state.x[3]),
+            "__tlv_atexit" => img.tlv_atexit(a, b, c),
             "_pthread_once" => {
                 // Darwin pthread_once_t: { long __sig; volatile uchar
                 // __state; ... } zero-initialized. Run the init routine
@@ -1662,7 +1763,8 @@ impl DynEngine {
             // contend, so lock/unlock are no-ops over zero-initialised
             // storage (interpreter parity). cond_wait returns as a
             // spurious wakeup, which POSIX permits.
-            "_pthread_mutex_init" | "_pthread_cond_init" => {
+            "_pthread_mutex_init" => img.mutex_init(a, b),
+            "_pthread_cond_init" => {
                 img.mem_set(a, 0, 64);
                 0
             }
@@ -1686,16 +1788,39 @@ impl DynEngine {
             | "_pthread_rwlock_destroy"
             | "_pthread_rwlockattr_destroy"
             | "_pthread_rwlockattr_setkind_np" => 0,
-            "_pthread_mutex_lock"
-            | "_pthread_mutex_unlock"
-            | "_pthread_mutex_trylock"
-            | "_pthread_mutex_destroy"
-            | "_pthread_mutexattr_settype"
-            | "_pthread_mutexattr_destroy"
-            | "_pthread_cond_destroy"
-            | "_pthread_cond_signal"
-            | "_pthread_cond_broadcast"
-            | "_pthread_cond_wait" => 0,
+            "_pthread_mutex_lock" => match img.mutex_lock(a) {
+                crate::loader::BlockOutcome::Done(c) => c,
+                crate::loader::BlockOutcome::Blocked => 0,
+            },
+            "_pthread_mutex_unlock" => img.mutex_unlock(a),
+            "_pthread_mutex_trylock" => img.mutex_trylock(a),
+            "_pthread_mutex_destroy" => img.mutex_destroy(a),
+            "_pthread_mutexattr_settype" => img.mutexattr_settype(a, b as u32),
+            "_pthread_mutexattr_destroy" | "_pthread_cond_destroy" => 0,
+            "_pthread_cond_signal" => img.cond_signal(a),
+            "_pthread_cond_broadcast" => img.cond_broadcast(a),
+            "_pthread_cond_wait" => match img.cond_wait(a, b) {
+                crate::loader::BlockOutcome::Done(c) => c,
+                crate::loader::BlockOutcome::Blocked => 0,
+            },
+            "_pthread_cond_timedwait" => match img.cond_timedwait(a, b) {
+                crate::loader::BlockOutcome::Done(c) => c,
+                crate::loader::BlockOutcome::Blocked => 0,
+            },
+            "_pthread_join" => match img.pthread_join(a, b) {
+                crate::loader::BlockOutcome::Done(c) => c,
+                crate::loader::BlockOutcome::Blocked => 0,
+            },
+            "_pthread_exit" => {
+                img.thread_exit_current(a);
+                a
+            }
+            "_pthread_self" => img.pthread_self(),
+            "_pthread_equal" => u64::from(a == b),
+            "_pthread_detach" => img.pthread_detach(a),
+            "_pthread_threadid_np" => img.pthread_threadid_np(a),
+            "_pthread_setname_np" => img.pthread_setname_np(a, b),
+            "_pthread_getname_np" => img.pthread_getname_np(a, b, c),
             "_printf" | "_fprintf" => {
                 // Darwin variadic: args are stack slots from sp.
                 let fmt_va = if symbol == "_printf" { a } else { b };
@@ -1814,7 +1939,10 @@ impl DynEngine {
             "_semaphore_destroy" => img.semaphore_destroy(a),
             "_dispatch_semaphore_create" => img.dispatch_semaphore_create(a as i64),
             "_dispatch_semaphore_signal" => img.dispatch_semaphore_signal(a),
-            "_dispatch_semaphore_wait" => img.dispatch_semaphore_wait(a),
+            "_dispatch_semaphore_wait" => match img.dispatch_semaphore_wait2(a, b) {
+                crate::loader::BlockOutcome::Done(c) => c,
+                crate::loader::BlockOutcome::Blocked => 0,
+            },
             "_clock_gettime" => img.write_timespec(a, b),
             "_time" => {
                 let secs = img.wall_clock().0 as u64;
@@ -2015,7 +2143,11 @@ impl DynEngine {
     /// `state` carries architectural registers in/out across block exits
     /// (materialised at every dispatcher boundary by construction).
     pub fn run(&mut self, entry: u64, state: &mut GuestState) -> EngineOutcome {
-        state.budget_remaining = self.config.max_instructions.min(i64::MAX as u64) as i64;
+        self.current_handle = 0;
+        self.ctx.image.set_current_thread(0);
+        self.global_budget_left = self.config.max_instructions.min(i64::MAX as u64) as i64;
+        self.slice_allowance = self.global_budget_left.min(THREAD_SLICE_INSTRS);
+        state.budget_remaining = self.slice_allowance;
         let debug = std::env::var_os("IPA_SIM_ENGINE_DEBUG").is_some();
         if state.sp == 0 {
             state.sp = self.ctx.image.memory.stack_top();
@@ -2025,6 +2157,22 @@ impl DynEngine {
         loop {
             if pc == GUEST_CALLBACK_SENTINEL {
                 match self.callback_stack.pop() {
+                    Some((_ret_pc, ret_val)) if ret_val == THREAD_EXIT_MARKER => {
+                        // Spawned-thread start routine returned:
+                        // x0 is its exit value.
+                        let code = state.x[0];
+                        self.ctx.image.thread_exit_current(code);
+                        self.ctx.image.take_pending_exit();
+                        let exited = self.current_handle;
+                        self.thread_ctxs.remove(&exited);
+                        match self.switch_to_next(state, false) {
+                            Ok(pc2) => {
+                                pc = pc2;
+                                continue;
+                            }
+                            Err(o) => return o,
+                        }
+                    }
                     Some((0, _)) => return EngineOutcome::MainReturned,
                     Some((ret_pc, ret_val)) => {
                         if ret_val == UI_PRESERVE_X0 {
@@ -2085,6 +2233,33 @@ impl DynEngine {
                         if pc == 0 {
                             return EngineOutcome::MainReturned;
                         }
+                        // pthread_exit from the current thread:
+                        // switch away (main-thread exit ends the run).
+                        if let Some(code) = self.ctx.image.take_pending_exit() {
+                            if self.current_handle == 0 {
+                                return EngineOutcome::GuestExit((code & 0xFF) as i32);
+                            }
+                            let exited = self.current_handle;
+                            self.thread_ctxs.remove(&exited);
+                            match self.switch_to_next(state, false) {
+                                Ok(pc2) => {
+                                    pc = pc2;
+                                    continue;
+                                }
+                                Err(o) => return o,
+                            }
+                        }
+                        // Blocking modelled call: suspend current
+                        // thread and schedule the next runnable.
+                        if self.ctx.image.take_pending_block().is_some() {
+                            match self.switch_to_next(state, true) {
+                                Ok(pc2) => {
+                                    pc = pc2;
+                                    continue;
+                                }
+                                Err(o) => return o,
+                            }
+                        }
                         continue;
                     }
                     ImportAction::Exit(code) => EngineOutcome::GuestExit(code),
@@ -2134,7 +2309,19 @@ impl DynEngine {
                     }
                 }
                 EXIT_BUDGET => {
-                    return EngineOutcome::BudgetExceeded;
+                    // Slice quantum expired (or global budget):
+                    // charge usage, then round-robin switch.
+                    let used = self.slice_allowance - state.budget_remaining;
+                    self.global_budget_left -= used;
+                    if self.global_budget_left <= 0 {
+                        return EngineOutcome::BudgetExceeded;
+                    }
+                    match self.switch_to_next(state, true) {
+                        Ok(pc2) => {
+                            pc = pc2;
+                        }
+                        Err(o) => return o,
+                    }
                 }
                 EXIT_MEMORY_FAULT => {
                     return EngineOutcome::MemoryFault { pc: state.pc };

@@ -39,6 +39,7 @@ pub trait CpuBackend {
 
 /// Saved caller state for a host-initiated guest call (`UIApplicationMain`
 /// delegate launch); the guest IMP returns to the sentinel address 0.
+#[derive(Clone)]
 struct HostCallFrame {
     saved_x: [u64; 31],
     saved_sp: u64,
@@ -82,6 +83,9 @@ enum FrameCompletion {
     InitDone,
     UiStage(UiLaunchState),
     PreserveX0,
+    /// Spawned-thread start routine returned (or pthread_exit):
+    /// mark the thread exited and switch away.
+    ThreadExit,
 }
 
 enum UiAdvanceResult {
@@ -125,6 +129,25 @@ pub struct Interpreter {
     histogram: Option<std::collections::HashMap<&'static str, u64>>,
     /// Configurable execution budget (default INSTRUCTION_LIMIT).
     instruction_limit: u64,
+    /// Suspended guest-thread contexts by handle (0 = main).
+    thread_ctxs: std::collections::BTreeMap<u64, InterpCtx>,
+    /// Currently loaded guest thread handle (0 = main).
+    current_handle: u64,
+}
+
+/// Saved execution context of a suspended guest thread
+/// (interpreter mirror of the engine's ThreadCtx).
+#[derive(Clone)]
+struct InterpCtx {
+    x: [u64; 31],
+    vec_regs: [u128; 32],
+    sp: u64,
+    pc: u64,
+    n: bool,
+    z: bool,
+    c: bool,
+    v: bool,
+    host_frames: Vec<HostCallFrame>,
 }
 
 fn sign_extend(value: u64, bits: u32) -> i64 {
@@ -223,6 +246,8 @@ impl Interpreter {
                 .is_some()
                 .then(std::collections::HashMap::new),
             instruction_limit: INSTRUCTION_LIMIT,
+            thread_ctxs: std::collections::BTreeMap::new(),
+            current_handle: 0,
         }
     }
 
@@ -632,6 +657,88 @@ impl Interpreter {
             }
         }
         self.ui_finish_interp(launch)
+    }
+
+    /// Save the live CPU context into the current thread's slot.
+    fn save_ctx(&mut self) {
+        let ctx = InterpCtx {
+            x: self.x,
+            vec_regs: self.vec_regs,
+            sp: self.sp,
+            pc: self.pc,
+            n: self.n,
+            z: self.z,
+            c: self.c,
+            v: self.v,
+            host_frames: std::mem::take(&mut self.host_frames),
+        };
+        self.thread_ctxs.insert(self.current_handle, ctx);
+    }
+
+    /// Load a thread context (fresh spawned threads start at
+    /// their start routine with a ThreadExit sentinel frame).
+    fn load_ctx(&mut self, handle: u64) {
+        self.current_handle = handle;
+        self.image.set_current_thread(handle);
+        if let Some(ctx) = self.thread_ctxs.remove(&handle) {
+            self.x = ctx.x;
+            self.vec_regs = ctx.vec_regs;
+            self.sp = ctx.sp;
+            self.pc = ctx.pc;
+            self.n = ctx.n;
+            self.z = ctx.z;
+            self.c = ctx.c;
+            self.v = ctx.v;
+            self.host_frames = ctx.host_frames;
+        } else {
+            let info = self.image.thread_info(handle);
+            self.x = [0; 31];
+            self.vec_regs = [0; 32];
+            self.n = false;
+            self.z = false;
+            self.c = false;
+            self.v = false;
+            self.sp = info.as_ref().map(|t| t.stack_top).unwrap_or(0);
+            self.pc = info.as_ref().map(|t| t.start_routine).unwrap_or(0);
+            self.x[0] = info.map(|t| t.arg).unwrap_or(0);
+            self.x[30] = 0;
+            self.host_frames = vec![HostCallFrame {
+                saved_x: [0; 31],
+                saved_sp: 0,
+                saved_n: false,
+                saved_z: false,
+                saved_c: false,
+                saved_v: false,
+                saved_pc: 0,
+                sentinel: 0,
+                completion: FrameCompletion::ThreadExit,
+            }];
+        }
+        if let Some(code) = self.image.take_resume_code(handle) {
+            self.x[0] = code;
+        }
+    }
+
+    /// Switch to the next runnable thread (deterministic
+    /// rotation). Expires one timed waiter on deadlock path.
+    fn switch_to_next(&mut self, save_current: bool) -> Result<u64, AppError> {
+        let cur = self.current_handle;
+        if save_current {
+            self.save_ctx();
+        }
+        if let Some(next) = self.image.thread_next_runnable(cur) {
+            self.load_ctx(next);
+            return Ok(self.pc);
+        }
+        if self.image.expire_timed_waiter()
+            && let Some(next) = self.image.thread_next_runnable(cur)
+        {
+            self.load_ctx(next);
+            return Ok(self.pc);
+        }
+        Err(AppError::execution(format!(
+            "guest deadlock: no runnable thread (current {cur:#x} blocked/exited)"
+        )))
     }
 
     fn snapshot(&self) -> ([u64; 8], u64, u64) {
@@ -1294,22 +1401,13 @@ impl Interpreter {
                 return Ok(());
             }
             let imm8_raw = (((word >> 16) & 0x7) << 5) | ((word >> 5) & 0x1F);
-            let imm8: u128 = if op == 1 {
-                u128::from((!imm8_raw) & 0xFF)
-            } else {
-                u128::from(imm8_raw)
-            };
             let rd = word & 0x1F;
-            let value: u128 = if cmode == 0b1110 {
-                let mut v: u128 = 0;
-                for i in 0..16 {
-                    v |= imm8 << (i * 8);
-                }
-                v
-            } else {
-                let lane_bits: u32 = if cmode >> 3 == 0 { 32 } else { 64 };
-                let shift = ((cmode & 7) >> 1) * 8;
-                let lane_val = imm8 << shift;
+            // AdvSIMDExpandImm(op, cmode, imm8): spec-exact
+            // expansion incl. cmode=1110/op=1 per-bit 64-bit form
+            // and post-expansion MVNI inversion.
+            let value: u128 = {
+                let (lane_bits, lane_val) = crate::isa::expand_simd_imm(op, cmode, imm8_raw);
+                let lane_val = u128::from(lane_val);
                 let mut v: u128 = 0;
                 let mut s = 0;
                 while s < 128 {
@@ -3380,6 +3478,8 @@ impl CpuBackend for Interpreter {
     fn run_trace(&mut self, max_calls: usize) -> TraceOutcome {
         let mut events: Vec<FirstExternal> = Vec::new();
         let mut stub_calls: usize = 0;
+        // Deterministic scheduling quantum (guest instructions).
+        let mut slice_start: u64 = self.executed;
         // Zero-progress watchdog state (see MAX_ZERO_PROGRESS_STUBS): how
         // many consecutive stub events arrived with no guest instruction
         // executed since the previous stub event.
@@ -3451,6 +3551,27 @@ impl CpuBackend for Interpreter {
                                 }
                             }
                         }
+                        FrameCompletion::ThreadExit => {
+                            // Spawned-thread start returned (or
+                            // pthread_exit): x0/result is the exit
+                            // value. Mark exited, drop its context,
+                            // switch to the next runnable thread.
+                            self.image.thread_exit_current(result);
+                            self.image.take_pending_exit();
+                            let exited = self.current_handle;
+                            self.thread_ctxs.remove(&exited);
+                            match self.switch_to_next(false) {
+                                Ok(_pc) => {}
+                                Err(e) => {
+                                    return outcome(
+                                        events,
+                                        TraceStop::Deadlock,
+                                        self.executed,
+                                        Some(e),
+                                    );
+                                }
+                            }
+                        }
                         FrameCompletion::DispatchOnceToken(token) => {
                             if self.image.memory.write_u64(token, u64::MAX).is_err() {
                                 let err = self.fault(frame.saved_pc, token);
@@ -3465,6 +3586,18 @@ impl CpuBackend for Interpreter {
                     }
                 }
                 continue;
+            }
+            // Scheduling quantum: round-robin switch at slice
+            // expiry (only when another thread is runnable).
+            if self.executed.saturating_sub(slice_start) >= 100_000 && self.host_frames.is_empty() {
+                match self.switch_to_next(true) {
+                    Ok(_) => {
+                        slice_start = self.executed;
+                    }
+                    Err(e) => {
+                        return outcome(events, TraceStop::Deadlock, self.executed, Some(e));
+                    }
+                }
             }
             if self.host_frames.is_empty() && !self.init_queue.is_empty() {
                 let va = self.init_queue.pop_front().expect("checked non-empty");
@@ -3656,6 +3789,25 @@ impl CpuBackend for Interpreter {
                                     jumped = true;
                                 }
                             }
+                        } else if action_symbol == "_pthread_exit" {
+                            // Terminate the current guest thread:
+                            // jump to the sentinel with a ThreadExit
+                            // frame; x0 (the exit value) is preserved
+                            // as the completion result.
+                            self.host_frames.push(HostCallFrame {
+                                saved_x: self.x,
+                                saved_sp: self.sp,
+                                saved_n: self.n,
+                                saved_z: self.z,
+                                saved_c: self.c,
+                                saved_v: self.v,
+                                saved_pc: lr,
+                                sentinel: 0,
+                                completion: FrameCompletion::ThreadExit,
+                            });
+                            self.x[30] = 0;
+                            self.pc = 0;
+                            jumped = true;
                         } else if matches!(
                             action_symbol.as_str(),
                             "_objc_msgSend" | "_objc_msgSendSuper" | "_objc_msgSendSuper2"
@@ -4762,8 +4914,21 @@ impl CpuBackend for Interpreter {
                                     }
                                     Some(0)
                                 }
-                                "_pthread_create" => {
-                                    Some(self.image.pthread_create(regs[0], regs[2], regs[3]))
+                                "_pthread_create" => Some(
+                                    self.image
+                                        .pthread_create(regs[0], regs[1], regs[2], regs[3]),
+                                ),
+                                "__tlv_atexit" => {
+                                    Some(self.image.tlv_atexit(regs[0], regs[1], regs[2]))
+                                }
+                                "_pthread_threadid_np" => {
+                                    Some(self.image.pthread_threadid_np(regs[0]))
+                                }
+                                "_pthread_setname_np" => {
+                                    Some(self.image.pthread_setname_np(regs[0], regs[1]))
+                                }
+                                "_pthread_getname_np" => {
+                                    Some(self.image.pthread_getname_np(regs[0], regs[1], regs[2]))
                                 }
                                 "_semaphore_create" => {
                                     Some(self.image.semaphore_create(regs[1], regs[3]))
@@ -4781,7 +4946,10 @@ impl CpuBackend for Interpreter {
                                     Some(self.image.dispatch_semaphore_signal(regs[0]))
                                 }
                                 "_dispatch_semaphore_wait" => {
-                                    Some(self.image.dispatch_semaphore_wait(regs[0]))
+                                    match self.image.dispatch_semaphore_wait2(regs[0], regs[1]) {
+                                        crate::loader::BlockOutcome::Done(code) => Some(code),
+                                        crate::loader::BlockOutcome::Blocked => Some(0),
+                                    }
                                 }
                                 "_clock_gettime" => {
                                     Some(self.image.write_timespec(regs[0], regs[1]))
@@ -4975,7 +5143,10 @@ impl CpuBackend for Interpreter {
                                         .ok();
                                     Some(0)
                                 }
-                                "_pthread_mutex_init" | "_pthread_cond_init" => {
+                                "_pthread_mutex_init" => {
+                                    Some(self.image.mutex_init(regs[0], regs[1]))
+                                }
+                                "_pthread_cond_init" => {
                                     self.image.mem_set(regs[0], 0, 64);
                                     Some(0)
                                 }
@@ -4999,16 +5170,42 @@ impl CpuBackend for Interpreter {
                                 | "_pthread_rwlock_destroy"
                                 | "_pthread_rwlockattr_destroy"
                                 | "_pthread_rwlockattr_setkind_np" => Some(0),
-                                "_pthread_mutex_lock"
-                                | "_pthread_mutex_unlock"
-                                | "_pthread_mutex_trylock"
-                                | "_pthread_mutex_destroy"
-                                | "_pthread_mutexattr_settype"
-                                | "_pthread_mutexattr_destroy"
-                                | "_pthread_cond_destroy"
-                                | "_pthread_cond_signal"
-                                | "_pthread_cond_broadcast"
-                                | "_pthread_cond_wait" => Some(0),
+                                "_pthread_mutex_lock" => match self.image.mutex_lock(regs[0]) {
+                                    crate::loader::BlockOutcome::Done(c) => Some(c),
+                                    crate::loader::BlockOutcome::Blocked => Some(0),
+                                },
+                                "_pthread_mutex_unlock" => Some(self.image.mutex_unlock(regs[0])),
+                                "_pthread_mutex_trylock" => Some(self.image.mutex_trylock(regs[0])),
+                                "_pthread_mutex_destroy" => Some(self.image.mutex_destroy(regs[0])),
+                                "_pthread_mutexattr_settype" => {
+                                    Some(self.image.mutexattr_settype(regs[0], regs[1] as u32))
+                                }
+                                "_pthread_mutexattr_destroy" | "_pthread_cond_destroy" => Some(0),
+                                "_pthread_cond_signal" => Some(self.image.cond_signal(regs[0])),
+                                "_pthread_cond_broadcast" => {
+                                    Some(self.image.cond_broadcast(regs[0]))
+                                }
+                                "_pthread_cond_wait" => {
+                                    match self.image.cond_wait(regs[0], regs[1]) {
+                                        crate::loader::BlockOutcome::Done(c) => Some(c),
+                                        crate::loader::BlockOutcome::Blocked => Some(0),
+                                    }
+                                }
+                                "_pthread_cond_timedwait" => {
+                                    match self.image.cond_timedwait(regs[0], regs[1]) {
+                                        crate::loader::BlockOutcome::Done(c) => Some(c),
+                                        crate::loader::BlockOutcome::Blocked => Some(0),
+                                    }
+                                }
+                                "_pthread_join" => {
+                                    match self.image.pthread_join(regs[0], regs[1]) {
+                                        crate::loader::BlockOutcome::Done(c) => Some(c),
+                                        crate::loader::BlockOutcome::Blocked => Some(0),
+                                    }
+                                }
+                                "_pthread_self" => Some(self.image.pthread_self()),
+                                "_pthread_equal" => Some(u64::from(regs[0] == regs[1])),
+                                "_pthread_detach" => Some(self.image.pthread_detach(regs[0])),
                                 s if crate::loader::is_iostream_ctor_dtor(s) => {
                                     if s.contains("6sentryC1") {
                                         self.image.memory.write_bytes(regs[0] + 8, &[1]).ok();
@@ -5063,6 +5260,17 @@ impl CpuBackend for Interpreter {
                 }
                 if !jumped {
                     self.pc = lr;
+                }
+                // Blocking modelled call: suspend current thread.
+                if self.image.take_pending_block().is_some() {
+                    match self.switch_to_next(true) {
+                        Ok(_) => {
+                            slice_start = self.executed;
+                        }
+                        Err(e) => {
+                            return outcome(events, TraceStop::Deadlock, self.executed, Some(e));
+                        }
+                    }
                 }
                 continue;
             }
@@ -5207,6 +5415,36 @@ mod tests {
         ];
         let (interp, _sp0) = run_words(&words);
         assert!(interp.z, "ands xzr must set Z");
+    }
+
+    #[test]
+    fn spawned_thread_runs_under_quantum() {
+        // Main thread spins forever; the scheduling quantum
+        // must switch to the spawned thread, which stores a
+        // marker and returns via ThreadExit. Interpreter twin
+        // of the engine integration test.
+        use crate::arm64::synth;
+        use crate::macho::MachO;
+        let words = [
+            synth::branch(false, 0),
+            synth::movz(true, 0x77, 0, 2),
+            synth::ldst_unsigned(3, 0, 0, 0, 2), // str x2,[x0]
+            synth::ret(),
+        ];
+        let macho = MachO::parse(crate::translator::bench::synth_macho(&words), "synth")
+            .expect("synth macho");
+        let entry = macho.entry_point();
+        let mut image = crate::loader::load_images(&macho, "synth", &[]).expect("load synth");
+        let counter = image.host_malloc(8);
+        let out = image.host_malloc(8);
+        assert_eq!(image.pthread_create(out, 0, entry + 4, counter), 0);
+        let mut interp = Interpreter::new(image, entry, None);
+        interp.instruction_limit = 2_000_000;
+        let _ = interp.run_trace(1000);
+        assert_eq!(
+            interp.image.memory.read_u64(counter).expect("counter"),
+            0x77
+        );
     }
 
     #[test]

@@ -233,6 +233,31 @@ not simulated capabilities.
 - Rust reference `type-layout.html` / `MaybeUninit`
   documentation for the clone-struct padding analysis.
 
+## Cycle 14 references
+
+- ARM A-profile A64 ISA (DDI0487), AdvSIMD modified-immediate
+  pseudocode `AdvSIMDExpandImm(op, cmode, imm8)`: cmode=1110
+  op=1 is the 64-bit per-bit-expanded form (imm8 bit b ->
+  0xFF at byte b); op=1 (MVNI) inverts the expanded lane
+  value within its element width. Implemented once in
+  `crate::isa::expand_simd_imm`, shared by translator and
+  interpreter.
+- libpthread / dyld semantics for the cooperative thread
+  runtime: pthread mutex ownership + timed waits,
+  condvar signal/broadcast wake-one/wake-all handoff,
+  `pthread_join` exit-value delivery, TLS block keying by
+  (descriptor, thread) per dyld `threadLocalHelpers.s`,
+  per-thread `errno` storage. Scheduling is deterministic
+  cooperative rotation on a single host thread (quantum
+  100k guest instructions via the translator budget gate /
+  interpreter executed-delta), so `Decoded::Barrier`
+  (DMB/DSB/ISB) remains a sound nop: guest threads never
+  execute simultaneously.
+- Tokio 1.52.1 `runtime/scheduler/multi_thread` (guest
+  panic path "Cannot start a runtime from within a
+  runtime"): `Runtime::block_on` context check - the
+  divergence under investigation next cycle.
+
 ## Earlier cycles (still load-bearing)
 
 - Swift 6.0.3 `Metadata.h`/`ProtocolConformance.cpp` (witness

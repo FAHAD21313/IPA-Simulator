@@ -769,6 +769,56 @@ pub fn parse_nominal_name(symbol: &str) -> Option<String> {
     Some(name)
 }
 
+/// Synchronization object a guest thread can be blocked on.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum BlockKey {
+    Mutex(u64),
+    Cond(u64),
+    DispatchSemaphore(u64),
+    Join(u64),
+}
+
+/// Outcome of a modelled blocking primitive call.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum BlockOutcome {
+    /// Completed immediately with this modelled return code.
+    Done(u64),
+    /// Caller (backend) must suspend the current guest thread;
+    /// `pending_block` + thread registry already updated.
+    Blocked,
+}
+
+/// Per-guest-thread modelled state (shared process memory and
+/// code are global; CPU snapshots live in the backends).
+#[derive(Debug, Clone)]
+pub struct GuestThreadInfo {
+    pub start_routine: u64,
+    pub arg: u64,
+    pub stack_top: u64,
+    pub exited: bool,
+    pub exit_code: u64,
+    pub blocked_on: Option<BlockKey>,
+    /// Mutex to reacquire when a cond_wait wakeup fires.
+    pub relock_mutex: Option<u64>,
+    /// True when blocked via a timed wait (cond timedwait).
+    pub timed: bool,
+    pub joinable: bool,
+    /// `pthread_join` retval_out slot while blocked on Join.
+    pub join_retval_out: Option<u64>,
+    /// Modelled mach thread id (pthread_threadid_np).
+    pub thread_id: u64,
+}
+
+#[derive(Debug, Clone, Copy)]
+struct MutexState {
+    owner: Option<u64>,
+    depth: u32,
+    kind: u32,
+}
+
+/// Handle of the modelled main guest thread.
+pub const MAIN_THREAD: u64 = 0;
+
 #[derive(Debug)]
 pub struct LoadedImage {
     pub memory: GuestMemory,
@@ -843,11 +893,46 @@ pub struct LoadedImage {
     /// Raw Assets.car bytes of the bundle (set by the host after
     /// loading; used for named-color resolution).
     pub assets_car: Vec<u8>,
-    /// Darwin `__error()` cell: address of the modelled errno
-    /// word (lazily allocated, zero-initialised).
-    errno_cell: u64,
+    /// Darwin `__error()` cells by guest thread handle
+    /// (0 = main thread; lazily allocated, zero-initialised).
+    errno_cells: BTreeMap<u64, u64>,
     user_defaults_singleton: Option<u64>,
-    tlv_storage: BTreeMap<u64, u64>,
+    /// TLS blocks keyed by (descriptor VA, guest thread handle).
+    tlv_storage: BTreeMap<(u64, u64), u64>,
+    /// Guest thread registry by handle (0 = main thread, which
+    /// has no GuestThreadInfo entry; spawned threads do).
+    threads: BTreeMap<u64, GuestThreadInfo>,
+    /// Spawned thread handles in creation order (deterministic
+    /// scheduling rotation: main first, then creation order).
+    thread_order: Vec<u64>,
+    /// Handle of the guest thread currently executing on the
+    /// modelled CPU (0 = main). Backends set this at every
+    /// context switch; loader TLS/errno/thread APIs key off it.
+    current_thread: u64,
+    /// Set by blocking modelled calls (mutex/cond/semaphore/
+    /// join); consumed by the backend to suspend the thread.
+    pending_block: Option<BlockKey>,
+    /// Modelled pthread mutex state by mutex address.
+    mutexes: BTreeMap<u64, MutexState>,
+    /// pthread mutexattr kind by attr object address
+    /// (0=NORMAL default, 2=RECURSIVE modelled).
+    mutexattr_kinds: BTreeMap<u64, u32>,
+    /// pthread_attr detach state by attr object address
+    /// (0=joinable default, 1=detached).
+    attr_detach: BTreeMap<u64, u64>,
+    /// Cached modelled main-thread pthread_t token.
+    main_pthread: Option<u64>,
+    /// Next modelled mach thread id (main = 1).
+    next_thread_id: u64,
+    /// pthread_setname_np names by thread handle.
+    thread_names: BTreeMap<u64, String>,
+    /// Registered TLS destructors (dtor, arg, descriptor,
+    /// thread) from `__tlv_atexit`; invoked by backends at
+    /// thread exit when the mechanism lands.
+    tlv_destructors: Vec<(u64, u64, u64, u64)>,
+    /// Next free top for carved per-thread stacks (starts
+    /// 64 MiB below stack_top; main stack reserve).
+    next_thread_stack_top: u64,
     malloc_sizes: BTreeMap<u64, u64>,
     random_state: u64,
     main_runloop: Option<u64>,
@@ -879,6 +964,20 @@ pub struct LoadedImage {
     semaphores: BTreeMap<u32, i64>,
     /// GCD dispatch semaphore counts by object address.
     dispatch_semaphores: BTreeMap<u64, i64>,
+    /// Blocked-on key for the modelled main thread (spawned
+    /// threads track theirs in GuestThreadInfo).
+    main_blocked_on: Option<BlockKey>,
+    /// Mutex the main thread must reacquire on cond wakeup.
+    main_relock_mutex: Option<u64>,
+    /// Main thread blocked via a timed wait.
+    main_timed: bool,
+    /// pthread_join retval_out slot for the main thread waiter.
+    main_join_retval_out: Option<u64>,
+    /// Return codes to materialise when a blocked thread is
+    /// resumed (0 = acquired/woken, 110 = timed out).
+    resume_codes: BTreeMap<u64, u64>,
+    /// Set by thread_exit_current for the backend to consume.
+    pending_exit: Option<u64>,
     next_semaphore: u32,
     /// Bridged NSArray elements by token object address.
     nsarray_store: BTreeMap<u64, Vec<u64>>,
@@ -1295,9 +1394,21 @@ pub fn load_images(
         window_scene: BTreeMap::new(),
         config_delegate_class: BTreeMap::new(),
         assets_car: Vec::new(),
-        errno_cell: 0,
+        errno_cells: BTreeMap::new(),
         user_defaults_singleton: None,
         tlv_storage: BTreeMap::new(),
+        threads: BTreeMap::new(),
+        thread_order: Vec::new(),
+        current_thread: 0,
+        pending_block: None,
+        mutexes: BTreeMap::new(),
+        mutexattr_kinds: BTreeMap::new(),
+        attr_detach: BTreeMap::new(),
+        main_pthread: None,
+        next_thread_id: 2,
+        thread_names: BTreeMap::new(),
+        tlv_destructors: Vec::new(),
+        next_thread_stack_top: stack_top - (64 << 20),
         malloc_sizes: BTreeMap::new(),
         random_state: 0x853C_49E6_748F_EA9B,
         main_runloop: None,
@@ -1325,6 +1436,12 @@ pub fn load_images(
         cf_dictionaries: BTreeMap::new(),
         semaphores: BTreeMap::new(),
         dispatch_semaphores: BTreeMap::new(),
+        main_blocked_on: None,
+        main_relock_mutex: None,
+        main_timed: false,
+        main_join_retval_out: None,
+        resume_codes: BTreeMap::new(),
+        pending_exit: None,
         next_semaphore: 1,
         nsarray_store: BTreeMap::new(),
         processinfo_singleton: None,
@@ -2232,13 +2349,616 @@ impl LoadedImage {
         Some(array)
     }
 
-    /// `__error()`: Darwin errno accessor; returns the address of
-    /// the single modelled errno cell (allocated once).
+    /// `__error()`: Darwin errno accessor; returns the address
+    /// of the current guest thread's modelled errno cell
+    /// (allocated once per thread, zero-initialised).
     pub fn errno_ptr(&mut self) -> u64 {
-        if self.errno_cell == 0 {
-            self.errno_cell = self.alloc(8, 8).unwrap_or(0);
+        let me = self.current_thread;
+        if let Some(&cell) = self.errno_cells.get(&me) {
+            return cell;
         }
-        self.errno_cell
+        let cell = self.alloc(8, 8).unwrap_or(0);
+        self.errno_cells.insert(me, cell);
+        cell
+    }
+
+    /// Handle of the guest thread currently executing.
+    #[allow(dead_code)] // exercised by tests; backends track their own handle
+    pub fn current_thread(&self) -> u64 {
+        self.current_thread
+    }
+
+    /// Backend context-switch hook: identity of the guest
+    /// thread whose CPU state is now loaded.
+    pub fn set_current_thread(&mut self, handle: u64) {
+        self.current_thread = handle;
+    }
+
+    /// Allocate a fresh guest stack (1 MiB modelled, top
+    /// pointer aligned to 16 bytes for AAPCS64) carved downward
+    /// from below the main thread's 64 MiB reserve under
+    /// `stack_top`, staying inside [stack_floor, stack_top).
+    pub fn thread_stack_alloc(&mut self) -> Option<u64> {
+        const STACK_SIZE: u64 = 1 << 20;
+        let top = self.next_thread_stack_top & !0xF;
+        let base = top.checked_sub(STACK_SIZE)?;
+        if base < self.memory.stack_floor() {
+            return None;
+        }
+        self.next_thread_stack_top = base;
+        Some(top)
+    }
+
+    /// `pthread_create(out, attr, start, arg)`: register a new
+    /// guest thread (handle token + fresh stack) for backend
+    /// scheduling; the start routine is NOT run here. Returns
+    /// 0 on success, ENOMEM (12) / EINVAL (22) on failure.
+    pub fn pthread_create(&mut self, out: u64, attr: u64, start: u64, arg: u64) -> u64 {
+        if start == 0 {
+            return 22;
+        }
+        let Some(handle) = self.token_object("pthread_t", 16) else {
+            return 12;
+        };
+        let Some(stack_top) = self.thread_stack_alloc() else {
+            return 12;
+        };
+        let joinable = self.attr_detach.get(&attr).copied().unwrap_or(0) == 0;
+        let thread_id = self.next_thread_id;
+        self.next_thread_id += 1;
+        self.threads.insert(
+            handle,
+            GuestThreadInfo {
+                start_routine: start,
+                arg,
+                stack_top,
+                exited: false,
+                exit_code: 0,
+                blocked_on: None,
+                relock_mutex: None,
+                timed: false,
+                joinable,
+                join_retval_out: None,
+                thread_id,
+            },
+        );
+        self.thread_order.push(handle);
+        if out != 0 {
+            self.memory.write_u64(out, handle).ok();
+        }
+        0
+    }
+
+    /// Snapshot of a spawned thread's registry entry.
+    pub fn thread_info(&self, handle: u64) -> Option<GuestThreadInfo> {
+        self.threads.get(&handle).cloned()
+    }
+
+    /// `pthread_self()`: modelled thread handle (token object
+    /// for main, the registered handle for spawned threads).
+    pub fn pthread_self(&mut self) -> u64 {
+        if self.current_thread == MAIN_THREAD {
+            if self.main_pthread.is_none() {
+                self.main_pthread = self.token_object("pthread_t", 16);
+            }
+            self.main_pthread.unwrap_or(0)
+        } else {
+            self.current_thread
+        }
+    }
+
+    /// `pthread_threadid_np(thread)`: modelled mach thread id
+    /// (0 = current thread; main = 1, spawned assigned in
+    /// creation order). Unknown handles yield 0.
+    pub fn pthread_threadid_np(&mut self, thread: u64) -> u64 {
+        if thread == 0 {
+            if self.current_thread == MAIN_THREAD {
+                1
+            } else {
+                self.threads
+                    .get(&self.current_thread)
+                    .map(|t| t.thread_id)
+                    .unwrap_or(0)
+            }
+        } else if Some(thread) == self.main_pthread {
+            1
+        } else {
+            self.threads.get(&thread).map(|t| t.thread_id).unwrap_or(0)
+        }
+    }
+
+    /// `pthread_setname_np(thread, name)`: record the modelled
+    /// thread name (16-char truncation is guest-visible only
+    /// via getname, modelled alongside).
+    pub fn pthread_setname_np(&mut self, thread: u64, name_ptr: u64) -> u64 {
+        let handle = if thread == 0 {
+            self.current_thread
+        } else {
+            thread
+        };
+        if let Some(name) = self.memory.read_cstring(name_ptr) {
+            self.thread_names.insert(handle, name);
+        }
+        0
+    }
+
+    /// `pthread_getname_np(thread, buf, len)`: copy the
+    /// modelled name (NUL-terminated, truncated to len-1).
+    pub fn pthread_getname_np(&mut self, thread: u64, buf: u64, len: u64) -> u64 {
+        let handle = if thread == 0 {
+            self.current_thread
+        } else {
+            thread
+        };
+        let name = self.thread_names.get(&handle).cloned().unwrap_or_default();
+        if buf != 0 && len > 0 {
+            let bytes = name.as_bytes();
+            let n = (bytes.len()).min((len - 1) as usize);
+            self.memory.write_bytes(buf, &bytes[..n]).ok();
+            self.memory.write_bytes(buf + n as u64, &[0]).ok();
+        }
+        0
+    }
+
+    /// `pthread_detach(thread)`: mark joinable=false.
+    pub fn pthread_detach(&mut self, thread: u64) -> u64 {
+        match self.threads.get_mut(&thread) {
+            Some(info) => {
+                info.joinable = false;
+                0
+            }
+            None => 22,
+        }
+    }
+
+    fn rotation(&self) -> Vec<u64> {
+        let mut order = vec![MAIN_THREAD];
+        order.extend_from_slice(&self.thread_order);
+        order
+    }
+
+    fn blocked_on(&self, handle: u64) -> Option<BlockKey> {
+        if handle == MAIN_THREAD {
+            self.main_blocked_on
+        } else {
+            self.threads.get(&handle).and_then(|t| t.blocked_on)
+        }
+    }
+
+    fn set_blocked(&mut self, handle: u64, key: BlockKey, relock: Option<u64>, timed: bool) {
+        if handle == MAIN_THREAD {
+            self.main_blocked_on = Some(key);
+            self.main_relock_mutex = relock;
+            self.main_timed = timed;
+        } else if let Some(info) = self.threads.get_mut(&handle) {
+            info.blocked_on = Some(key);
+            info.relock_mutex = relock;
+            info.timed = timed;
+        }
+        self.pending_block = Some(key);
+    }
+
+    fn clear_blocked(&mut self, handle: u64) {
+        if handle == MAIN_THREAD {
+            self.main_blocked_on = None;
+            self.main_relock_mutex = None;
+            self.main_timed = false;
+        } else if let Some(info) = self.threads.get_mut(&handle) {
+            info.blocked_on = None;
+            info.relock_mutex = None;
+            info.timed = false;
+        }
+    }
+
+    /// Record guest thread termination (start-routine return
+    /// or `pthread_exit`): mark exited, store the exit code,
+    /// and wake any thread blocked in `pthread_join` on it
+    /// (writing the exit code to joiners' retval_out slots).
+    pub fn thread_exit_current(&mut self, code: u64) {
+        let me = self.current_thread;
+        self.pending_exit = Some(code);
+        if me != MAIN_THREAD
+            && let Some(info) = self.threads.get_mut(&me)
+        {
+            info.exited = true;
+            info.exit_code = code;
+            info.blocked_on = None;
+        }
+        let key = BlockKey::Join(me);
+        for h in self.rotation() {
+            if self.blocked_on(h) == Some(key) {
+                let out = if h == MAIN_THREAD {
+                    self.main_join_retval_out
+                } else {
+                    self.threads.get(&h).and_then(|t| t.join_retval_out)
+                };
+                if let Some(out) = out
+                    && out != 0
+                {
+                    self.memory.write_u64(out, code).ok();
+                }
+                self.clear_blocked(h);
+                self.resume_codes.insert(h, 0);
+            }
+        }
+    }
+
+    /// Backend consumes the pending-exit request set by
+    /// `pthread_exit` / start-routine return handling.
+    pub fn take_pending_exit(&mut self) -> Option<u64> {
+        self.pending_exit.take()
+    }
+
+    /// Take a pending block request recorded by a blocking
+    /// modelled call (backend suspends the current thread).
+    pub fn take_pending_block(&mut self) -> Option<BlockKey> {
+        self.pending_block.take()
+    }
+
+    /// Resume code to materialise as x0 when a previously
+    /// blocked thread is switched back in (0 = acquired/woken,
+    /// 110 = timed out).
+    pub fn take_resume_code(&mut self, handle: u64) -> Option<u64> {
+        self.resume_codes.remove(&handle)
+    }
+
+    /// Deterministic next runnable thread in rotation order
+    /// (main first, then creation order), searching strictly
+    /// after `after` and wrapping. Returns `after` itself when
+    /// it is the only runnable thread.
+    pub fn thread_next_runnable(&self, after: u64) -> Option<u64> {
+        let order = self.rotation();
+        let start = order.iter().position(|&h| h == after).unwrap_or(0);
+        for k in 1..=order.len() {
+            let h = order[(start + k) % order.len()];
+            if self.thread_runnable(h) {
+                return Some(h);
+            }
+        }
+        None
+    }
+
+    fn thread_runnable(&self, handle: u64) -> bool {
+        if handle == MAIN_THREAD {
+            self.main_blocked_on.is_none()
+        } else {
+            self.threads
+                .get(&handle)
+                .is_some_and(|t| !t.exited && t.blocked_on.is_none())
+        }
+    }
+
+    /// Whether any guest thread other than `except` is runnable.
+    pub fn thread_any_runnable_excluding(&self, except: u64) -> bool {
+        self.rotation()
+            .iter()
+            .any(|&h| h != except && self.thread_runnable(h))
+    }
+
+    /// Whether the given thread is currently blocked.
+    #[allow(dead_code)] // exercised by tests; scheduler uses blocked_on
+    pub fn thread_is_blocked(&self, handle: u64) -> bool {
+        self.blocked_on(handle).is_some()
+    }
+
+    /// Wake the lowest-rotation waiter blocked on `key`,
+    /// transferring mutex ownership for Mutex keys. Returns
+    /// true when a waiter was woken.
+    fn wake_one(&mut self, key: BlockKey) -> bool {
+        for h in self.rotation() {
+            if self.blocked_on(h) == Some(key) {
+                match key {
+                    BlockKey::Mutex(addr) => {
+                        let st = self.mutexes.entry(addr).or_insert(MutexState {
+                            owner: None,
+                            depth: 0,
+                            kind: 0,
+                        });
+                        st.owner = Some(h);
+                        st.depth = 1;
+                        self.clear_blocked(h);
+                        self.resume_codes.insert(h, 0);
+                        return true;
+                    }
+                    _ => {
+                        self.clear_blocked(h);
+                        self.resume_codes.insert(h, 0);
+                        return true;
+                    }
+                }
+            }
+        }
+        false
+    }
+
+    /// `pthread_mutex_init(mutex, attr)`: register modelled
+    /// mutex state (kind from mutexattr_settype, default NORMAL).
+    pub fn mutex_init(&mut self, mutex: u64, attr: u64) -> u64 {
+        if mutex == 0 {
+            return 22;
+        }
+        let kind = self.mutexattr_kinds.get(&attr).copied().unwrap_or(0);
+        self.mutexes.insert(
+            mutex,
+            MutexState {
+                owner: None,
+                depth: 0,
+                kind,
+            },
+        );
+        0
+    }
+
+    /// `pthread_mutexattr_settype(attr, kind)`: remember kind.
+    pub fn mutexattr_settype(&mut self, attr: u64, kind: u32) -> u64 {
+        self.mutexattr_kinds.insert(attr, kind);
+        0
+    }
+
+    /// `pthread_mutex_lock`: acquire, or block (backend
+    /// suspends via pending_block). NORMAL relock by owner
+    /// blocks (self-deadlock, detected by backend); RECURSIVE
+    /// (kind 2) relocks with depth++.
+    pub fn mutex_lock(&mut self, mutex: u64) -> BlockOutcome {
+        let me = self.current_thread;
+        let st = self.mutexes.entry(mutex).or_insert(MutexState {
+            owner: None,
+            depth: 0,
+            kind: 0,
+        });
+        match st.owner {
+            None => {
+                st.owner = Some(me);
+                st.depth = 1;
+                BlockOutcome::Done(0)
+            }
+            Some(owner) if owner == me && st.kind == 2 => {
+                st.depth = st.depth.saturating_add(1);
+                BlockOutcome::Done(0)
+            }
+            _ => {
+                let key = BlockKey::Mutex(mutex);
+                self.set_blocked(me, key, None, false);
+                BlockOutcome::Blocked
+            }
+        }
+    }
+
+    /// `pthread_mutex_trylock`: 0 acquired, EBUSY (16) if held.
+    pub fn mutex_trylock(&mut self, mutex: u64) -> u64 {
+        let me = self.current_thread;
+        let st = self.mutexes.entry(mutex).or_insert(MutexState {
+            owner: None,
+            depth: 0,
+            kind: 0,
+        });
+        match st.owner {
+            None => {
+                st.owner = Some(me);
+                st.depth = 1;
+                0
+            }
+            Some(owner) if owner == me && st.kind == 2 => {
+                st.depth = st.depth.saturating_add(1);
+                0
+            }
+            _ => 16,
+        }
+    }
+
+    /// `pthread_mutex_unlock`: release; wakes one waiter via
+    /// ownership transfer. EPERM (1) when not the owner.
+    pub fn mutex_unlock(&mut self, mutex: u64) -> u64 {
+        let me = self.current_thread;
+        let Some(st) = self.mutexes.get_mut(&mutex) else {
+            return 1;
+        };
+        if st.owner != Some(me) {
+            return 1;
+        }
+        st.depth = st.depth.saturating_sub(1);
+        if st.depth > 0 {
+            return 0;
+        }
+        st.owner = None;
+        self.wake_one(BlockKey::Mutex(mutex));
+        0
+    }
+
+    /// `pthread_mutex_destroy`: drop modelled state (16=EBUSY
+    /// when still locked, mirroring libpthread).
+    pub fn mutex_destroy(&mut self, mutex: u64) -> u64 {
+        match self.mutexes.get(&mutex) {
+            Some(st) if st.owner.is_some() => 16,
+            _ => {
+                self.mutexes.remove(&mutex);
+                0
+            }
+        }
+    }
+
+    fn mutex_release_for_cond(&mut self, mutex: u64, me: u64) -> bool {
+        let Some(st) = self.mutexes.get_mut(&mutex) else {
+            return false;
+        };
+        if st.owner != Some(me) {
+            return false;
+        }
+        st.depth = 0;
+        st.owner = None;
+        true
+    }
+
+    fn cond_wake_waiter(&mut self, handle: u64) -> bool {
+        // Reacquire the waiter's mutex (transfer on success);
+        // on contention the waiter stays blocked on the mutex.
+        let relock = if handle == MAIN_THREAD {
+            self.main_relock_mutex
+        } else {
+            self.threads.get(&handle).and_then(|t| t.relock_mutex)
+        };
+        if let Some(mutex) = relock {
+            let free = {
+                let st = self.mutexes.entry(mutex).or_insert(MutexState {
+                    owner: None,
+                    depth: 0,
+                    kind: 0,
+                });
+                if st.owner.is_none() {
+                    st.owner = Some(handle);
+                    st.depth = 1;
+                    true
+                } else {
+                    false
+                }
+            };
+            if free {
+                self.clear_blocked(handle);
+                self.resume_codes.insert(handle, 0);
+                return true;
+            }
+            if handle == MAIN_THREAD {
+                self.main_blocked_on = Some(BlockKey::Mutex(mutex));
+            } else if let Some(info) = self.threads.get_mut(&handle) {
+                info.blocked_on = Some(BlockKey::Mutex(mutex));
+                info.relock_mutex = None;
+            }
+            return false;
+        }
+        self.clear_blocked(handle);
+        self.resume_codes.insert(handle, 0);
+        true
+    }
+
+    /// `pthread_cond_wait(cond, mutex)`: release mutex (waking
+    /// its waiters), block on cond; signal transfers mutex
+    /// ownership back before wakeup completes.
+    pub fn cond_wait(&mut self, cond: u64, mutex: u64) -> BlockOutcome {
+        self.cond_wait_common(cond, mutex, false)
+    }
+
+    /// `pthread_cond_timedwait`: like cond_wait, but returns
+    /// ETIMEDOUT (110) immediately when no other thread is
+    /// runnable to signal (modelled finite-timeout expiry).
+    pub fn cond_timedwait(&mut self, cond: u64, mutex: u64) -> BlockOutcome {
+        self.cond_wait_common(cond, mutex, true)
+    }
+
+    fn cond_wait_common(&mut self, cond: u64, mutex: u64, timed: bool) -> BlockOutcome {
+        let me = self.current_thread;
+        if !self.mutex_release_for_cond(mutex, me) {
+            return BlockOutcome::Done(1); // EPERM: mutex not owned
+        }
+        self.wake_one(BlockKey::Mutex(mutex));
+        if timed && !self.thread_any_runnable_excluding(me) {
+            // Nothing can signal: reacquire and time out.
+            let st = self.mutexes.entry(mutex).or_insert(MutexState {
+                owner: None,
+                depth: 0,
+                kind: 0,
+            });
+            if st.owner.is_none() {
+                st.owner = Some(me);
+                st.depth = 1;
+            }
+            return BlockOutcome::Done(110);
+        }
+        let key = BlockKey::Cond(cond);
+        self.set_blocked(me, key, Some(mutex), timed);
+        BlockOutcome::Blocked
+    }
+
+    /// `pthread_cond_signal`: wake the lowest-rotation waiter.
+    pub fn cond_signal(&mut self, cond: u64) -> u64 {
+        let key = BlockKey::Cond(cond);
+        for h in self.rotation() {
+            if self.blocked_on(h) == Some(key) {
+                self.cond_wake_waiter(h);
+                break;
+            }
+        }
+        0
+    }
+
+    /// `pthread_cond_broadcast`: wake all cond waiters.
+    pub fn cond_broadcast(&mut self, cond: u64) -> u64 {
+        let key = BlockKey::Cond(cond);
+        for h in self.rotation() {
+            if self.blocked_on(h) == Some(key) {
+                self.cond_wake_waiter(h);
+            }
+        }
+        0
+    }
+
+    /// Expire one timed waiter (backend deadlock rescue):
+    /// reacquires its mutex when free and queues ETIMEDOUT.
+    /// Returns true when a waiter was expired.
+    pub fn expire_timed_waiter(&mut self) -> bool {
+        for h in self.rotation() {
+            let timed = if h == MAIN_THREAD {
+                self.main_timed
+            } else {
+                self.threads.get(&h).is_some_and(|t| t.timed)
+            };
+            if !timed || self.blocked_on(h).is_none() {
+                continue;
+            }
+            // Same relock path as a signal wake, but the resume
+            // code is ETIMEDOUT instead of 0.
+            let relock = if h == MAIN_THREAD {
+                self.main_relock_mutex
+            } else {
+                self.threads.get(&h).and_then(|t| t.relock_mutex)
+            };
+            if let Some(mutex) = relock {
+                let st = self.mutexes.entry(mutex).or_insert(MutexState {
+                    owner: None,
+                    depth: 0,
+                    kind: 0,
+                });
+                if st.owner.is_none() {
+                    st.owner = Some(h);
+                    st.depth = 1;
+                    self.clear_blocked(h);
+                    self.resume_codes.insert(h, 110);
+                    return true;
+                }
+                continue;
+            }
+            self.clear_blocked(h);
+            self.resume_codes.insert(h, 110);
+            return true;
+        }
+        false
+    }
+
+    /// `pthread_join(thread, retval_out)`: Done(0) with the
+    /// exit code written when exited; Done(ESRCH=3) unknown,
+    /// Done(EINVAL=22) detached; otherwise Blocked.
+    pub fn pthread_join(&mut self, thread: u64, retval_out: u64) -> BlockOutcome {
+        let Some(info) = self.threads.get(&thread) else {
+            return BlockOutcome::Done(3);
+        };
+        if !info.joinable {
+            return BlockOutcome::Done(22);
+        }
+        if info.exited {
+            let code = info.exit_code;
+            if retval_out != 0 {
+                self.memory.write_u64(retval_out, code).ok();
+            }
+            return BlockOutcome::Done(0);
+        }
+        let me = self.current_thread;
+        if me == MAIN_THREAD {
+            self.main_join_retval_out = Some(retval_out);
+        } else if let Some(w) = self.threads.get_mut(&me) {
+            w.join_retval_out = Some(retval_out);
+        }
+        let key = BlockKey::Join(thread);
+        self.set_blocked(me, key, None, false);
+        BlockOutcome::Blocked
     }
 
     /// `strerror_r(errnum, buf, buflen)`: XSI variant; writes the
@@ -2309,20 +3029,6 @@ impl LoadedImage {
         0
     }
 
-    /// `pthread_create(out, attr, start, arg)`: modelled thread
-    /// handle allocation. The start routine is NOT run yet
-    /// (single-threaded model; execution of spawned guest
-    /// threads is pending modelled mechanism - see report).
-    pub fn pthread_create(&mut self, out: u64, start: u64, arg: u64) -> u64 {
-        let _ = start;
-        let _ = arg;
-        let handle = self.token_object("pthread_t", 16).unwrap_or(0);
-        if out != 0 {
-            self.memory.write_u64(out, handle).ok();
-        }
-        0
-    }
-
     /// `__tlv_bootstrap(descriptor)`: dyld TLS bootstrap. Allocate
     /// the TLS storage block (zeroed 64 bytes in this
     /// single-threaded model), store it in the descriptor's data
@@ -2330,12 +3036,12 @@ impl LoadedImage {
     /// thunk, and return the block. Repeated calls (via either the
     /// original thunk or the fast thunk) return the same block.
     pub fn tlv_bootstrap(&mut self, descriptor: u64) -> Option<u64> {
-        if let Some(&block) = self.tlv_storage.get(&descriptor) {
-            return Some(block);
+        let me = self.current_thread;
+        let existed = self.tlv_storage.contains_key(&(descriptor, me));
+        let block = self.tlv_block_for(descriptor)?;
+        if me == MAIN_THREAD && !existed {
+            self.memory.write_u64(descriptor + 16, block).ok()?;
         }
-        let block = self.alloc(64, 8)?;
-        self.tlv_storage.insert(descriptor, block);
-        self.memory.write_u64(descriptor + 16, block).ok()?;
         if self.tlv_fast_thunk != 0 {
             self.memory
                 .write_u64(descriptor, self.tlv_fast_thunk)
@@ -2344,10 +3050,37 @@ impl LoadedImage {
         Some(block)
     }
 
+    /// Per-thread TLS block for `descriptor`, lazily allocated
+    /// (zeroed) on first access by this thread - dyld
+    /// `instantiateVariable` semantics (template copy +
+    /// initializer are guest-side in this model: guest std
+    /// lazy-init writes block contents itself).
+    pub fn tlv_block_for(&mut self, descriptor: u64) -> Option<u64> {
+        let me = self.current_thread;
+        if let Some(&block) = self.tlv_storage.get(&(descriptor, me)) {
+            return Some(block);
+        }
+        let block = self.alloc(64, 8)?;
+        self.tlv_storage.insert((descriptor, me), block);
+        Some(block)
+    }
+
+    /// `__tlv_atexit(dtor, arg, descriptor)`: register a TLS
+    /// destructor for the current thread's block; returns 0.
+    /// Destructors are invoked by the backends at thread exit
+    /// (pending mechanism; registration alone is faithful for
+    /// threads that never exit in the modelled run).
+    pub fn tlv_atexit(&mut self, dtor: u64, arg: u64, descriptor: u64) -> u64 {
+        self.tlv_destructors
+            .push((dtor, arg, descriptor, self.current_thread));
+        0
+    }
+
     /// Modelled TLS fast thunk installed by `tlv_bootstrap`:
-    /// returns the descriptor's storage block.
-    pub fn tlv_fast_thunk(&self, descriptor: u64) -> u64 {
-        self.tlv_storage.get(&descriptor).copied().unwrap_or(0)
+    /// returns the current thread's storage block for the
+    /// descriptor, lazily allocating it on first access.
+    pub fn tlv_fast_thunk(&mut self, descriptor: u64) -> u64 {
+        self.tlv_block_for(descriptor).unwrap_or(0)
     }
 
     /// Host `malloc` over the guest heap (bump allocator; freed
@@ -4076,33 +4809,59 @@ impl LoadedImage {
         object
     }
 
-    /// `dispatch_semaphore_signal`: increment; returns 1 when a
-    /// waiter would have been woken (count was <= 0), else 0.
+    /// `dispatch_semaphore_signal`: hand the token to a blocked
+    /// waiter when one exists (count unchanged, returns 1);
+    /// otherwise increment the count (returns 0), per GCD.
     pub fn dispatch_semaphore_signal(&mut self, sem: u64) -> u64 {
-        match self.dispatch_semaphores.get_mut(&sem) {
-            Some(c) => {
-                let prev = *c;
-                *c += 1;
-                u64::from(prev <= 0)
+        let key = BlockKey::DispatchSemaphore(sem);
+        for h in self.rotation() {
+            if self.blocked_on(h) == Some(key) {
+                self.clear_blocked(h);
+                self.resume_codes.insert(h, 0);
+                return 1;
             }
-            None => 0,
         }
-    }
-
-    /// `dispatch_semaphore_wait(sem, timeout)`: decrement when
-    /// positive and return 0 (success). In the single-threaded
-    /// model a zero/negative count also returns success without
-    /// blocking (documented deviation, same as Mach
-    /// `semaphore_wait`): no other guest thread exists yet to
-    /// signal, and modelled dispatch work runs to completion
-    /// before returning here in practice.
-    pub fn dispatch_semaphore_wait(&mut self, sem: u64) -> u64 {
-        if let Some(c) = self.dispatch_semaphores.get_mut(&sem)
-            && *c > 0
-        {
-            *c -= 1;
+        if let Some(c) = self.dispatch_semaphores.get_mut(&sem) {
+            *c += 1;
         }
         0
+    }
+
+    /// `dispatch_semaphore_wait(sem, timeout)`: decrement and
+    /// return 0 when positive. Timeout 0 (DISPATCH_TIME_NOW) or
+    /// a finite timeout with no other runnable thread returns
+    /// 1 (timed out) immediately; otherwise blocks (backend
+    /// suspends via pending_block). DISPATCH_TIME_FOREVER is
+    /// u64::MAX.
+    pub fn dispatch_semaphore_wait2(&mut self, sem: u64, timeout: u64) -> BlockOutcome {
+        let me = self.current_thread;
+        let count = self.dispatch_semaphores.entry(sem).or_insert(0);
+        if *count > 0 {
+            *count -= 1;
+            return BlockOutcome::Done(0);
+        }
+        if timeout == 0 {
+            return BlockOutcome::Done(1);
+        }
+        let finite = timeout != u64::MAX;
+        if finite && !self.thread_any_runnable_excluding(me) {
+            return BlockOutcome::Done(1);
+        }
+        let key = BlockKey::DispatchSemaphore(sem);
+        self.set_blocked(me, key, None, finite);
+        BlockOutcome::Blocked
+    }
+
+    /// `pthread_attr_setdetachstate(attr, state)`: remember the
+    /// detach state for later `pthread_create` calls.
+    pub fn pthread_attr_setdetachstate(&mut self, attr: u64, state: u64) -> u64 {
+        self.attr_detach.insert(attr, state);
+        0
+    }
+
+    /// Stored detach state for an attr object (0 = joinable).
+    pub fn pthread_attr_getdetachstate_value(&self, attr: u64) -> u64 {
+        self.attr_detach.get(&attr).copied().unwrap_or(0)
     }
 
     /// `semaphore_destroy`: drop the semaphore.
@@ -4996,7 +5755,7 @@ impl LoadedImage {
             // __tlv_bootstrap; once bootstrapped they hold the real
             // storage pointer.
             if bind.symbol == "__tlv_bootstrap"
-                && let Some(&block) = self.tlv_storage.get(&slot)
+                && let Some(&block) = self.tlv_storage.get(&(slot, self.current_thread))
             {
                 return Some(block);
             }
