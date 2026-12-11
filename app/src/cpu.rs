@@ -4473,9 +4473,20 @@ impl CpuBackend for Interpreter {
                                     Some(0)
                                 }
                                 "_gettimeofday" => Some(self.image.write_timeval(regs[0], regs[1])),
-                                s if crate::loader::LoadedImage::is_modelled_sync_symbol(s) => self
-                                    .image
-                                    .modelled_sync_call(s, [regs[0], regs[1], regs[2], regs[3]]),
+                                s if crate::loader::LoadedImage::is_modelled_sync_symbol(s) => {
+                                    match self
+                                        .image
+                                        .modelled_sync_call(s, [regs[0], regs[1], regs[2], regs[3]])
+                                    {
+                                        Some(crate::loader::threads::SyncOutcome::Completed(
+                                            code,
+                                        )) => Some(code),
+                                        Some(crate::loader::threads::SyncOutcome::Blocked) => {
+                                            Some(0)
+                                        }
+                                        None => None,
+                                    }
+                                }
                                 "_pthread_attr_destroy"
                                 | "_pthread_attr_setdetachstate"
                                 | "_pthread_attr_setstacksize"
@@ -4686,9 +4697,20 @@ impl CpuBackend for Interpreter {
                                         .ok();
                                     Some(0)
                                 }
-                                s if crate::loader::LoadedImage::is_modelled_sync_symbol(s) => self
-                                    .image
-                                    .modelled_sync_call(s, [regs[0], regs[1], regs[2], regs[3]]),
+                                s if crate::loader::LoadedImage::is_modelled_sync_symbol(s) => {
+                                    match self
+                                        .image
+                                        .modelled_sync_call(s, [regs[0], regs[1], regs[2], regs[3]])
+                                    {
+                                        Some(crate::loader::threads::SyncOutcome::Completed(
+                                            code,
+                                        )) => Some(code),
+                                        Some(crate::loader::threads::SyncOutcome::Blocked) => {
+                                            Some(0)
+                                        }
+                                        None => None,
+                                    }
+                                }
                                 s if crate::loader::is_iostream_ctor_dtor(s) => {
                                     if s.contains("6sentryC1") {
                                         self.image.memory.write_bytes(regs[0] + 8, &[1]).ok();

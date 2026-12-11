@@ -1404,9 +1404,12 @@ impl DynEngine {
                 img.memory.write_bytes(a + 4, &1u32.to_le_bytes()).ok();
                 0
             }
-            s if crate::loader::LoadedImage::is_modelled_sync_symbol(s) => img
-                .modelled_sync_call(s, [a, b, c, state.x[3]])
-                .unwrap_or(0),
+            s if crate::loader::LoadedImage::is_modelled_sync_symbol(s) => {
+                match img.modelled_sync_call(s, [a, b, c, state.x[3]]) {
+                    Some(crate::loader::threads::SyncOutcome::Completed(code)) => code,
+                    Some(crate::loader::threads::SyncOutcome::Blocked) | None => 0,
+                }
+            }
             "_pthread_exit" => {
                 img.thread_exit_current(a);
                 a

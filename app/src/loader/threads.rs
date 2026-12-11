@@ -106,6 +106,18 @@ pub enum BlockOutcome {
     Blocked,
 }
 
+/// Typed outcome of a modelled synchronisation call (Cycle 17):
+/// `Blocked` is explicit, so backends never infer suspension
+/// from a magic return code. Suspension itself still rides the
+/// loader `pending_block` state consumed by each backend.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SyncOutcome {
+    /// Completed immediately with this modelled return code.
+    Completed(u64),
+    /// Caller (backend) must suspend the current guest thread.
+    Blocked,
+}
+
 /// Per-guest-thread modelled state (shared process memory and
 /// code are global; CPU snapshots live in the backends).
 #[derive(Debug, Clone)]
@@ -1006,9 +1018,10 @@ impl LoadedImage {
     /// cluster (Cycle 16, debt D1): one implementation used by
     /// both backends so dispatch cannot diverge. `args` are guest
     /// x0..x3. Returns None outside the cluster. Blocking
-    /// primitives map Blocked to result 0 here; each backend
-    /// performs the actual suspension from loader pending_block
-    /// state (interpreter post-call check, engine scheduler).
+    /// primitives return `SyncOutcome::Blocked` explicitly;
+    /// each backend performs the actual suspension from loader
+    /// pending_block state (interpreter post-call check,
+    /// engine scheduler).
     /// Deliberately excluded (backend-specific control flow or
     /// known divergence): _pthread_create, _pthread_exit,
     /// _pthread_attr_setdetachstate and
@@ -1016,41 +1029,45 @@ impl LoadedImage {
     /// no-ops these while the engine stores the value;
     /// convergence is a behavioural change for a later cycle,
     /// see module-inventory debt D1).
-    pub fn modelled_sync_call(&mut self, symbol: &str, args: [u64; 4]) -> Option<u64> {
+    pub fn modelled_sync_call(&mut self, symbol: &str, args: [u64; 4]) -> Option<SyncOutcome> {
         let (a, b, c, d) = (args[0], args[1], args[2], args[3]);
         let done = |o: BlockOutcome| match o {
-            BlockOutcome::Done(code) => code,
-            BlockOutcome::Blocked => 0,
+            BlockOutcome::Done(code) => SyncOutcome::Completed(code),
+            BlockOutcome::Blocked => SyncOutcome::Blocked,
         };
         Some(match symbol {
-            "_pthread_attr_init" => self.pthread_attr_init(a),
-            "_pthread_threadid_np" => self.pthread_threadid_np(a),
-            "_pthread_setname_np" => self.pthread_setname_np(a, b),
-            "_pthread_getname_np" => self.pthread_getname_np(a, b, c),
-            "_semaphore_create" => self.semaphore_create(b, d),
-            "_semaphore_signal" => self.semaphore_signal(a),
-            "_semaphore_signal_all" => self.semaphore_signal_all(a),
-            "_semaphore_wait" => self.semaphore_wait(a),
-            "_semaphore_destroy" => self.semaphore_destroy(a),
-            "_dispatch_semaphore_create" => self.dispatch_semaphore_create(a as i64),
-            "_dispatch_semaphore_signal" => self.dispatch_semaphore_signal(a),
+            "_pthread_attr_init" => SyncOutcome::Completed(self.pthread_attr_init(a)),
+            "_pthread_threadid_np" => SyncOutcome::Completed(self.pthread_threadid_np(a)),
+            "_pthread_setname_np" => SyncOutcome::Completed(self.pthread_setname_np(a, b)),
+            "_pthread_getname_np" => SyncOutcome::Completed(self.pthread_getname_np(a, b, c)),
+            "_semaphore_create" => SyncOutcome::Completed(self.semaphore_create(b, d)),
+            "_semaphore_signal" => SyncOutcome::Completed(self.semaphore_signal(a)),
+            "_semaphore_signal_all" => SyncOutcome::Completed(self.semaphore_signal_all(a)),
+            "_semaphore_wait" => SyncOutcome::Completed(self.semaphore_wait(a)),
+            "_semaphore_destroy" => SyncOutcome::Completed(self.semaphore_destroy(a)),
+            "_dispatch_semaphore_create" => {
+                SyncOutcome::Completed(self.dispatch_semaphore_create(a as i64))
+            }
+            "_dispatch_semaphore_signal" => {
+                SyncOutcome::Completed(self.dispatch_semaphore_signal(a))
+            }
             "_dispatch_semaphore_wait" => done(self.dispatch_semaphore_wait2(a, b)),
-            "_pthread_mutex_init" => self.mutex_init(a, b),
+            "_pthread_mutex_init" => SyncOutcome::Completed(self.mutex_init(a, b)),
             "_pthread_cond_init" => {
                 self.mem_set(a, 0, 64);
-                0
+                SyncOutcome::Completed(0)
             }
             "_pthread_mutexattr_init" => {
                 self.mem_set(a, 0, 8);
-                0
+                SyncOutcome::Completed(0)
             }
             "_pthread_rwlock_init" => {
                 self.mem_set(a, 0, 72);
-                0
+                SyncOutcome::Completed(0)
             }
             "_pthread_rwlockattr_init" => {
                 self.mem_set(a, 0, 24);
-                0
+                SyncOutcome::Completed(0)
             }
             "_pthread_rwlock_rdlock"
             | "_pthread_rwlock_wrlock"
@@ -1059,21 +1076,23 @@ impl LoadedImage {
             | "_pthread_rwlock_trywrlock"
             | "_pthread_rwlock_destroy"
             | "_pthread_rwlockattr_destroy"
-            | "_pthread_rwlockattr_setkind_np" => 0,
+            | "_pthread_rwlockattr_setkind_np" => SyncOutcome::Completed(0),
             "_pthread_mutex_lock" => done(self.mutex_lock(a)),
-            "_pthread_mutex_unlock" => self.mutex_unlock(a),
-            "_pthread_mutex_trylock" => self.mutex_trylock(a),
-            "_pthread_mutex_destroy" => self.mutex_destroy(a),
-            "_pthread_mutexattr_settype" => self.mutexattr_settype(a, b as u32),
-            "_pthread_mutexattr_destroy" | "_pthread_cond_destroy" => 0,
-            "_pthread_cond_signal" => self.cond_signal(a),
-            "_pthread_cond_broadcast" => self.cond_broadcast(a),
+            "_pthread_mutex_unlock" => SyncOutcome::Completed(self.mutex_unlock(a)),
+            "_pthread_mutex_trylock" => SyncOutcome::Completed(self.mutex_trylock(a)),
+            "_pthread_mutex_destroy" => SyncOutcome::Completed(self.mutex_destroy(a)),
+            "_pthread_mutexattr_settype" => {
+                SyncOutcome::Completed(self.mutexattr_settype(a, b as u32))
+            }
+            "_pthread_mutexattr_destroy" | "_pthread_cond_destroy" => SyncOutcome::Completed(0),
+            "_pthread_cond_signal" => SyncOutcome::Completed(self.cond_signal(a)),
+            "_pthread_cond_broadcast" => SyncOutcome::Completed(self.cond_broadcast(a)),
             "_pthread_cond_wait" => done(self.cond_wait(a, b)),
             "_pthread_cond_timedwait" => done(self.cond_timedwait(a, b)),
             "_pthread_join" => done(self.pthread_join(a, b)),
-            "_pthread_self" => self.pthread_self(),
-            "_pthread_equal" => u64::from(a == b),
-            "_pthread_detach" => self.pthread_detach(a),
+            "_pthread_self" => SyncOutcome::Completed(self.pthread_self()),
+            "_pthread_equal" => SyncOutcome::Completed(u64::from(a == b)),
+            "_pthread_detach" => SyncOutcome::Completed(self.pthread_detach(a)),
             _ => return None,
         })
     }
