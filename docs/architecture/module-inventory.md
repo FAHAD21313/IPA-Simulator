@@ -66,21 +66,19 @@ exempt per directive §5.
 
 ## Technical debt register (post-Cycle-16)
 
-- **D1 (partially resolved)** — The 40-symbol synchronisation cluster
-  (mutex/condvar/join/self/equal/detach/threadid/names, Mach + GCD
-  semaphores, attr_init, init zeroing) is now dispatched through one
-  shared implementation, `LoadedImage::modelled_sync_call` in
-  `loader/threads.rs`, used identically by both backends (Cycle 16,
-  commit `31c362c`, endpoint-identical). Remaining duplication: the
-  rest of the modelled dispatch tables (interpreter `run_trace` arms
-  vs engine `handle_import`) still mirror each other over loader-owned
+- **D1 (partially resolved; typed outcomes in Cycle 17)** — The
+  40-symbol synchronisation cluster is dispatched through one shared
+  implementation, `LoadedImage::modelled_sync_call` in
+  `loader/threads.rs` (Cycle 16, `31c362c`), returning the typed
+  `SyncOutcome` enum since Cycle 17 (`8924213`) instead of collapsing
+  `Blocked` to a magic 0. Remaining duplication: the rest of the
+  modelled dispatch tables (interpreter `run_trace` arms vs engine
+  `handle_import`) still mirror each other over loader-owned
   semantics; unify incrementally per symbol cluster with parity
-  validation. **Known behavioural divergence found during unification
-  (not changed in the structural cycle):** `_pthread_attr_setdetachstate`
-  / `_pthread_attr_getdetachstate` — the interpreter no-ops them (always
-  reports joinable 0) while the engine stores and returns the modelled
-  detach state. Convergence (to the engine's store-and-return semantics)
-  is a behavioural fix for a later cycle.
+  validation. **Known behavioural divergence (recorded as SD-4 in
+  `semantic-defects.md`):** `_pthread_attr_setdetachstate` /
+  `_pthread_attr_getdetachstate` — interpreter no-ops vs engine
+  store-and-return; convergence is a later behavioural fix.
 - **D2 (resolved, Cycle 16)** — Swift metadata extracted to
   `loader/swift_meta.rs` (typeref decoding, metadata records,
   instantiation, value witnesses, witness tables, nominal naming +
@@ -89,11 +87,16 @@ exempt per directive §5.
 - **D3 (resolved, Cycle 16)** — FP helpers extracted to
   `translator/fp.rs`; SIMD lowering to `translator/simd.rs`
   (SIMD→FP dependency explicit via `super::fp` imports).
-- **D7 (new)** — QuartzCore/CoreText modelling cluster (CGColor/CA
-  layers, CGImage/contexts, CT fonts/lines, ~600 lines) still resides
-  in `loader.rs`; candidate `loader/quartz.rs` extraction when next
-  touched. `sel_get_name` similarly remains in the parent (ObjC
-  selector-name lookup; candidate move to `loader/objc.rs`).
+- **D7 (resolved, Cycle 17)** — QuartzCore/CoreGraphics/CoreText
+  separated into `loader/quartz_core.rs`, `loader/core_graphics.rs`,
+  `loader/core_text.rs` over the shared owned `GraphicsState`
+  (`loader/graphics.rs`). `sel_get_name` remains in the parent
+  (selector-name lookup adjacent to `sel_register_name`'s registry;
+  candidate move to `loader/objc.rs`).
+- **D8 (new)** — Swift `DataStorage`/main-actor metadata glue still
+  resides in `loader.rs` (`data_storage_*`, `main_actor_metadata`);
+  candidate move to `loader/foundation.rs`/`loader/swift_meta.rs`
+  when next touched.
 - **D4** — Architecture docs were stale (cycle-2 era); updated in this
   cycle (`overview.md`, `dependency-graph.md`, this inventory).
 - **D5** — Linux execution not validated in the development environment
@@ -102,21 +105,53 @@ exempt per directive §5.
 - **D6** — Workspace/crate split (directive §4 target tree) deferred
   until module boundaries are proven stable (ADR-0007).
 
-## Post-refactoring sizes (HEAD after Cycle-16)
+## Cycle-17 audit: remaining `loader.rs` / `cpu.rs` responsibilities
+
+After the ownership pass, `LoadedImage` retains only image-loading
+state (guest memory, binds/symbols, stub ranges, heap cursor,
+trampolines, dyld image list, profile) plus seven owned components:
+`threading`, `swift`, `objc`, `foundation`, `ui`, `darwin`,
+`graphics`. Remaining parent responsibilities, by design or debt:
+
+- `loader.rs` (2,942 lines): Mach-O loading/fixups/binds/rebases
+  (the loader proper), libc/libcpp modelled words (printf/sscanf/
+  cpp-string), ObjC class fabrication helpers feeding `objc.rs`,
+  stub resolution, host heap/env glue, and the Swift `DataStorage`/
+  main-actor metadata glue (candidate move to `foundation.rs` /
+  `swift_meta.rs`, debt D8). QuartzCore/CoreGraphics/CoreText
+  method bodies now live in their own modules (Cycle 17).
+- `cpu.rs` (4,960 lines): the reference interpreter core (`step()`
+  instruction semantics — deliberately independent of the native
+  translator for correctness verification, directive §6/§21),
+  `run_trace` dispatch (modelled-import arms + scheduler switches),
+  cooperative runloop helpers. A future `cpu/modelled.rs` split of
+  the dispatch arms is possible but touches the hot path; deferred
+  (debt D1 remainder) and must be endpoint-validated if attempted.
+- Translator independence (directive §18): the translation core
+  (`translator.rs`, `fp.rs`, `simd.rs`, `ldst.rs`, `state.rs`)
+  depends only on `arm64`/`x86_64` — no framework/loader imports.
+  The integration sits in `translator/engine.rs` (callouts into
+  loader-owned semantics), which is the documented boundary.
+
+## Post-refactoring sizes (HEAD after Cycle-17)
 
 | File | Lines |
 |---|---|
-| `loader.rs` | 3,864 |
-| `cpu.rs` | 4,938 |
+| `loader.rs` | 2,942 |
+| `cpu.rs` | 4,960 |
 | `translator.rs` | 2,245 |
-| `translator/engine.rs` | 1,916 |
-| `loader/swift_meta.rs` | 1,162 |
-| `loader/threads.rs` | 988 |
-| `loader/objc.rs` | 520 |
-| `loader/darwin.rs` | 515 |
-| `loader/foundation.rs` | 184 |
-| `loader/uikit.rs` | 204 |
-| `loader/guest_memory.rs` | ~190 |
+| `translator/engine.rs` | 1,919 |
+| `loader/swift_meta.rs` | 1,196 |
+| `loader/threads.rs` | 1,099 |
+| `loader/objc.rs` | 169 |
+| `loader/darwin.rs` | 656 |
+| `loader/foundation.rs` | 329 |
+| `loader/uikit.rs` | 470 |
+| `loader/graphics.rs` | 185 |
+| `loader/core_graphics.rs` | 214 |
+| `loader/quartz_core.rs` | 376 |
+| `loader/core_text.rs` | 101 |
+| `loader/guest_memory.rs` | ~200 |
 | `cpu/ui_launch.rs` | 368 |
 | `cpu/scheduler.rs` | 102 |
 | `translator/ldst.rs` | 366 |
@@ -125,11 +160,11 @@ exempt per directive §5.
 | `translator/engine/scheduler.rs` / `ui_launch.rs` | ~90 / ~310 |
 
 Files still >1,000 lines are justified cohesive cores (`step()`/
-`run_trace` interpretation loop in `cpu.rs`, Mach-O loading + QuartzCore
-modelling in `loader.rs`, `translate_instr` lowering algorithm,
-decoder, encoder, generated tables, and the two subsystem files
-`swift_meta.rs`/`simd.rs` whose internal splits would fragment single
-algorithms) — see ADR-0007 revisit conditions. All extracted modules
-now use explicit import lists instead of broad parent coupling
-(Cycle 16, commit `61b7e22`; remaining `use super::*` occurrences are
-unit-test modules and `exec_mem`'s internal platform variants).
+`run_trace` interpretation loop in `cpu.rs`, Mach-O loading in
+`loader.rs`, `translate_instr` lowering algorithm, decoder, encoder,
+generated tables, and the two subsystem files `swift_meta.rs`/
+`simd.rs` whose internal splits would fragment single algorithms) —
+see ADR-0007 revisit conditions. All extracted modules use explicit
+import lists instead of broad parent coupling (Cycle 16,
+commit `61b7e22`; remaining `use super::*` occurrences are unit-test
+modules and `exec_mem`'s internal platform variants).

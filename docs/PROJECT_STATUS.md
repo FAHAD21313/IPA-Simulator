@@ -46,7 +46,7 @@ Workspace member `app`, pinned toolchain 1.98.1 (`rust-toolchain.toml`).
 |---|---|---|
 | CLI / entry | `app/src/main.rs`, `app/src/report.rs` | subcommands (`run`, `inspect`, CUDA/native bench), execution reports |
 | Mach-O loading | `app/src/macho.rs`, `app/src/package.rs` | IPA (zip) unpacking, Mach-O parse, segments, chained fixups, LC_SYMTAB binds |
-| Loader + modelled imports | `app/src/loader.rs`, `app/src/loader/guest_memory.rs`, `app/src/loader/threads.rs`, `app/src/loader/objc.rs`, `app/src/loader/swift_meta.rs`, `app/src/loader/uikit.rs`, `app/src/loader/foundation.rs`, `app/src/loader/darwin.rs` | image loading, guest memory (256MiB stack reserve), trampolines; ~286 modelled imports incl. the **thread registry** (`loader/threads.rs`, incl. shared `modelled_sync_call` dispatch), ObjC core (`loader/objc.rs`), Swift metadata (`loader/swift_meta.rs`) — extracted in Cycles 15–16 (ADR-0007) |
+| Loader + modelled imports | `app/src/loader.rs`, `app/src/loader/guest_memory.rs`, `app/src/loader/threads.rs`, `app/src/loader/objc.rs`, `app/src/loader/swift_meta.rs`, `app/src/loader/uikit.rs`, `app/src/loader/foundation.rs`, `app/src/loader/darwin.rs`, `app/src/loader/graphics.rs`, `app/src/loader/core_graphics.rs`, `app/src/loader/quartz_core.rs`, `app/src/loader/core_text.rs` | image loading (parent retains memory/binds/trampolines/dyld/heap only) + seven owned state components (`ThreadState`, `SwiftState`, `ObjcState`, `FoundationState`, `UiState`, `DarwinState`, `GraphicsState`) extracted Cycles 15–17 (ADR-0007); shared typed `SyncOutcome` sync dispatch |
 | Reference interpreter | `app/src/cpu.rs`, `app/src/cpu/policy.rs`, `app/src/cpu/ui_launch.rs`, `app/src/cpu/scheduler.rs` | A64 interpreter; trace mode; per-thread contexts; return policies for modelled imports; UIKit launch lifecycle + thread scheduler extracted Cycle 15 |
 | Native translator | `app/src/translator.rs`, `app/src/translator/state.rs`, `app/src/translator/ldst.rs`, `app/src/translator/fp.rs`, `app/src/translator/simd.rs` | ARM64→x86-64 lowering, register cache, budget gate, SIMD; load/store + FP + SIMD lowering extracted Cycles 15–16 |
 | Dynamic engine | `app/src/translator/engine.rs`, `app/src/translator/engine/scheduler.rs`, `app/src/translator/engine/ui_launch.rs`, `app/src/translator/engine/tests.rs` | block cache, chaining via linkage slots, dispatcher, import callouts, **thread scheduler** + UI launch (extracted Cycle 15) |
@@ -182,6 +182,33 @@ are tracked in `module-inventory.md`. Performance record:
 before/after every step; `bench-native` verification PASS, 80.6×
 synthetic speedup vs interpreter). Endpoint unchanged (Section 5);
 Tokio blocker investigation resumes next as a behavioural cycle.
+
+### Cycle 17 (ownership pass — completed)
+
+Third structural pass: genuine subsystem ownership, not file moves.
+`LoadedImage` split into image-loading state (parent) + seven owned
+components (`ThreadState`, `SwiftState`, `ObjcState`,
+`FoundationState`, `UiState`, `DarwinState`, `GraphicsState`), each
+defined in its subsystem module and borrowed through `LoadedImage`
+methods/accessors (UIKit host facts behind
+`has_scene_configurations()`/setters). Graphics split by framework
+(`core_graphics`/`quartz_core`/`core_text` over `GraphicsState`).
+Framework selector handling extracted from central `objc_msg_send`
+into per-framework dispatchers in their owning modules; the centre
+keeps generic ObjC behaviour only. Sync dispatch now returns the
+typed `SyncOutcome` enum. Translator core verified independent of
+framework compatibility (`translator.rs`/`fp`/`simd`/`ldst` import
+only `arm64`/`x86_64`); interpreter `step()` semantics untouched.
+Existing semantic defects recorded separately in
+`docs/architecture/semantic-defects.md` (SD-1 rwlock no-ops, SD-2
+timed-wait immediate expiry, SD-3 TLS destructor/block limitations,
+SD-4 pthread attr detach divergence, SD-5 Mach semaphore waits,
+SD-6 barrier-nop cooperative caveat, SD-7 unmodelled unwind) — none
+changed behaviourally this cycle. Performance:
+`docs/performance/cycle17-bench.md` (before/after; endpoint counters
+byte-identical, bench medians within noise). Remaining loader/cpu
+audit + debt D1–D8 in `module-inventory.md`. Endpoint unchanged
+(Section 5); Tokio behavioural cycle resumes next.
 
 Current verification state at HEAD: `cargo fmt --check` clean;
 `cargo clippy --all-targets -- -D warnings` clean; `cargo test` 113/113;

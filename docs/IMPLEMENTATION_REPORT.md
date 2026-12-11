@@ -1334,3 +1334,67 @@ executed in this Windows environment — preserved by construction
   `unsafe` with `// SAFETY:`, zero `todo!`/`unimplemented!`, TEMP
   traps absent, `fallback_count 0`.
 
+## Cycle 17 - ownership pass: LoadedImage decomposed into state-owning components, graphics framework split, typed sync outcomes
+
+Third structural pass (ADR-0007 steps 14-17 + typed outcomes),
+focused on genuine subsystem ownership rather than file moves.
+Every step validated: 113/113 tests, byte-identical Stremio endpoint
+statistics in both backends (native 56,827 callouts / 748,052
+weighted / fallback 0; interpreter 56,831 / 1,176,285, verified by
+full GUI trace run at Cycle-16 values). Before/after benchmarks:
+`docs/performance/cycle17-bench.md` (translation+publish 8.4us
+unchanged; native 4.99e9 -> 4.85e9 instr/s and engine cold medians
+within run-to-run noise; verification PASS throughout). Linux:
+preserved by construction, execution still owed (D5).
+
+- `ThreadState` (`loader/threads.rs`): 24 threading fields moved
+  off flat `LoadedImage` into an owned component (registry,
+  errno/TLS, mutex/condvar/join/semaphores, scheduler handoff).
+- `GraphicsState` (`loader/graphics.rs`) + framework split:
+  `core_graphics.rs` (CGColor/CGImage/CGContext),
+  `quartz_core.rs` (CALayer tree, transactions, `flatten_nodes`),
+  `core_text.rs` (CTFont/CTLine/attributed strings); CF data/string/
+  dictionary methods to `darwin.rs`. Shared captured-geometry types
+  (DrawOp/CgImage/CgContext/CaNode/FlatRect/FlatOp, affine helpers)
+  live in `graphics.rs`.
+- `SwiftState`, `ObjcState`, `FoundationState`, `UiState`,
+  `DarwinState` components own their former flat fields; UIKit host
+  facts (`has_scene_configurations`, scene delegate name, Assets.car)
+  now behind accessors/setters in `loader::uikit` used by `main.rs`
+  and both backends. `LoadedImage` retains image-loading state only
+  (memory, binds, trampolines, dyld images, heap, profile) plus the
+  seven components. Guest-memory ownership unchanged and explicit
+  (sole owner `LoadedImage`, borrowed access).
+- Framework selector dispatch extracted from central
+  `objc_msg_send` into `foundation_msg_send` / `uikit_msg_send` /
+  `quartz_msg_send` / `darwin_msg_send` in their owning modules
+  (verbatim arm blocks, previous precedence preserved by composing
+  handlers before the generic match); the centre keeps generic ObjC
+  behaviour (alloc/init/retain/release/class, frame/bounds sret,
+  init-prefix fallback). objc.rs: 520 -> 169 lines.
+- Typed execution outcomes: `modelled_sync_call` returns
+  `Option<SyncOutcome>` (`Completed(code)` | `Blocked`) instead of
+  collapsing Blocked to magic 0; both backends map explicitly
+  (interpreter still suspends via pending_block afterwards).
+- Independence preserved: translator core (`translator.rs`, `fp.rs`,
+  `simd.rs`, `ldst.rs`, `state.rs`) imports only `arm64`/`x86_64`
+  (verified by grep — no loader/framework references); interpreter
+  `step()` semantics untouched (reference backend).
+- Semantic defects recorded separately in
+  `docs/architecture/semantic-defects.md` (SD-1 rwlock no-ops,
+  SD-2 timed-wait immediate expiry, SD-3 TLS destructor/block
+  limits, SD-4 pthread attr detach divergence, SD-5 Mach semaphore
+  waits, SD-6 barrier-nop caveat, SD-7 unmodelled unwind). No
+  behavioural fix attempted in this structural cycle.
+- Remaining-responsibility audit for `loader.rs` (2,942 lines:
+  Mach-O loading proper, libc/libcpp words, class fabrication,
+  stub resolution, DataStorage glue D8) and `cpu.rs` (4,960:
+  interpreter core + run_trace dispatch) in `module-inventory.md`;
+  architecture docs + dependency graph updated to actual ownership.
+- Endpoint unchanged: guest tokio nested-runtime panic during core
+  init. Next: behavioural cycle (Tokio blocker; SD-2/SD-4 are
+  recorded suspects to revisit with evidence).
+- Gates: fmt/clippy (`-D warnings`) clean, 113/113 tests, every
+  `unsafe` with `// SAFETY:`, zero `todo!`/`unimplemented!`, TEMP
+  traps absent, `fallback_count 0`.
+

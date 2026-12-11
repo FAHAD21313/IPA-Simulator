@@ -24,6 +24,10 @@ app/src/
   loader/foundation.rs    Foundation bridging (Data/NSString/NSArray)[verified]
   loader/darwin.rs        Darwin services (runloop/GCD/dyld/clocks/
                           env/os_log/sysctl)                         [verified]
+  loader/graphics.rs      GraphicsState + shared CG/CA types         [verified]
+  loader/core_graphics.rs CoreGraphics modelling (CGImage/contexts)  [verified]
+  loader/quartz_core.rs   QuartzCore (CALayer tree + flattening)     [verified]
+  loader/core_text.rs     CoreText (fonts/attributed strings/lines)  [verified]
   cpu.rs        reference A64 interpreter + trace/import dispatch    [verified as reference]
   cpu/policy.rs return policies + implemented-symbol table (286)     [verified]
   cpu/ui_launch.rs        interpreter UIKit launch lifecycle         [verified]
@@ -140,3 +144,23 @@ is dispatched through one shared implementation
 dispatch-table duplication and the attr-detach-state divergence are
 tracked as debt D1. Performance record:
 `docs/performance/cycle16-bench.md`.
+
+## Cycle-17 ownership update (2026-12-11)
+
+`LoadedImage` is no longer a monolithic state container: image-loading
+state (guest memory, binds, trampolines, dyld images, heap) stays in
+the parent, while seven cohesive components own their state —
+`threading`, `swift`, `objc`, `foundation`, `ui`, `darwin`, `graphics`
+(each a `loader::<module>::<Comp>State`, borrowed through
+`LoadedImage`). Graphics is split by framework (`core_graphics` /
+`quartz_core` / `core_text` over shared `GraphicsState`). Framework
+selector handling moved out of the central `objc_msg_send` into
+per-framework dispatch functions in their owning modules
+(`foundation_msg_send`, `uikit_msg_send`, `quartz_msg_send`,
+`darwin_msg_send`); the central function keeps generic ObjC behaviour
+only. Synchronisation dispatch returns the typed `SyncOutcome` enum.
+Known semantic defects are recorded separately in
+`semantic-defects.md` (SD-1..SD-7); none were changed behaviourally.
+Remaining loader/cpu responsibilities and debt D1–D8:
+`module-inventory.md`. Performance:
+`docs/performance/cycle17-bench.md`.

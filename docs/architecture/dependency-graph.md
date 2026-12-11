@@ -117,3 +117,35 @@ deferred until these boundaries are proven stable (debt D6 in
   permitted: backends depend on loader public API).
 - All extracted submodules use explicit `use super::{…}` lists
   (no broad `use super::*` coupling).
+
+## Cycle-17 ownership additions (state components)
+
+Actual ownership boundaries after the third pass (arrows: owner →
+owned state; all accessed only through `LoadedImage` methods):
+
+- `loader` (image loading: memory, binds, trampolines, dyld images,
+  heap) owns seven state components, each defined in its subsystem
+  module: `threads::ThreadState`, `swift_meta::SwiftState`,
+  `objc::ObjcState`, `foundation::FoundationState`,
+  `uikit::UiState`, `darwin::DarwinState`, `graphics::GraphicsState`.
+  Subsystem modules depend only on their own component + parent
+  storage types; backends depend on `loader` public API only
+  (methods/accessors, no direct component field access from
+  `cpu`/`translator::engine` — UIKit host facts go through
+  `has_scene_configurations()` / setters in `loader::uikit`).
+- `loader::core_graphics`, `loader::quartz_core`,
+  `loader::core_text` depend on `loader::graphics` (shared types +
+  `GraphicsState`) and parent `LoadedImage` methods.
+- Framework selector dispatch: `loader::objc::objc_msg_send`
+  (generic core) calls `foundation::foundation_msg_send`,
+  `uikit::uikit_msg_send`, `quartz_core::quartz_msg_send`,
+  `darwin::darwin_msg_send` (each `Option<u64>`).
+- Typed outcomes: `loader::threads::SyncOutcome` is the explicit
+  result type of `modelled_sync_call`; both backends map it
+  (Completed→code, Blocked→suspend-via-pending_block).
+- Translator independence verified: `translator.rs` / `fp.rs` /
+  `simd.rs` / `ldst.rs` / `state.rs` import only `arm64`/`x86_64`
+  (no `loader`/`cpu` framework references). The sole compatibility
+  boundary is `translator::engine` → `loader` callouts, by design.
+- Interpreter independence: `cpu.rs` `step()` semantics unchanged
+  by loader ownership changes (reference backend, directive §6).
