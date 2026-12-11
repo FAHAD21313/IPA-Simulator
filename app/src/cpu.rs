@@ -2789,13 +2789,9 @@ impl Interpreter {
             let imm12 = u64::from((word >> 10) & 0xFFF) << (shift * 12);
             let rn = (word >> 5) & 0x1F;
             let rd = word & 0x1F;
-            // Rn=31 means SP only for the non-flag-setting forms;
-            // ADDS/SUBS (CMP/CMN) read ZR there.
-            let a = if setflags {
-                self.reg_zr(rn)
-            } else {
-                self.reg_sp(rn)
-            };
+            // Rn=31 is SP in all ADD/SUB immediate forms,
+            // including flag-setting (DDI0487; Cycle-19 SD-18).
+            let a = self.reg_sp(rn);
             let result = if sub {
                 a.wrapping_sub(imm12)
             } else {
@@ -2914,11 +2910,8 @@ impl Interpreter {
             } else {
                 u64::from((ext as u32) << imm3)
             };
-            let a = if setflags {
-                self.reg_zr(rn)
-            } else {
-                self.reg_sp(rn)
-            };
+            // Rn=31 is SP in all extended forms too (Cycle-19 SD-18).
+            let a = self.reg_sp(rn);
             let result = if sub {
                 a.wrapping_sub(operand)
             } else {
@@ -2947,6 +2940,10 @@ impl Interpreter {
             let imm6 = (word >> 10) & 0x3F;
             let rn = (word >> 5) & 0x1F;
             let rd = word & 0x1F;
+            if shift_type == 3 {
+                // ROR is reserved for ADD/SUB shifted register.
+                return Err(Self::unsupported(word, cur));
+            }
             let a = self.reg_zr(rn);
             let b = self.shifted(self.reg_zr(rm), shift_type, imm6, sf);
             let result = if sub {
@@ -5214,5 +5211,62 @@ mod tests {
             interp.image.memory.read_u64(cell + 24).expect("rt"),
             0x9ABC_DEF0
         );
+    }
+
+    #[test]
+    fn cmp_sp_immediate_interpreter() {
+        use crate::arm64::synth;
+        use crate::macho::MachO;
+        // Rn=31 is SP in flag-setting immediate forms too (SD-18):
+        // ADDS X3, SP, #0 materialises SP; SUBS XZR, SP, #0 sees a
+        // nonzero SP, so EQ is false and CSEL picks 0xBB. A ZR read
+        // would produce X3=0 and EQ true (0xAA).
+        let w = vec![
+            synth::add_sub_imm(true, false, true, 0, false, 31, 3),
+            synth::ldst_unsigned(3, 0, 0, 0, 3),
+            synth::add_sub_imm(true, true, true, 0, false, 31, 31),
+            synth::movz(true, 0xAA, 0, 1),
+            synth::movz(true, 0xBB, 0, 2),
+            synth::csel(true, 0, 0, 2, 0, 1, 3),
+            synth::ldst_unsigned(3, 0, 1, 0, 3),
+            synth::ret(),
+        ];
+        let macho =
+            MachO::parse(crate::translator::bench::synth_macho(&w), "synth").expect("synth macho");
+        let entry = macho.entry_point();
+        let mut image = crate::loader::load_images(&macho, "synth", &[]).expect("load synth");
+        let top = image.memory.stack_top();
+        let cell = image.host_malloc(32);
+        let mut interp = Interpreter::new(image, entry, None);
+        interp.x[0] = cell;
+        let _ = interp.run_trace(10000);
+        assert_eq!(interp.image.memory.read_u64(cell).expect("sp"), top);
+        assert_eq!(interp.image.memory.read_u64(cell + 8).expect("sel"), 0xBB);
+    }
+
+    #[test]
+    fn adds_extended_sp_interpreter() {
+        use crate::arm64::synth;
+        use crate::macho::MachO;
+        let adds_ext = (1u32 << 31)
+            | (1 << 29)
+            | (0x0B << 24)
+            | (1 << 21)
+            | (4 << 16)
+            | (2 << 13)
+            | (31 << 5)
+            | 3;
+        let w = vec![adds_ext, synth::ldst_unsigned(3, 0, 0, 0, 3), synth::ret()];
+        let macho =
+            MachO::parse(crate::translator::bench::synth_macho(&w), "synth").expect("synth macho");
+        let entry = macho.entry_point();
+        let mut image = crate::loader::load_images(&macho, "synth", &[]).expect("load synth");
+        let cell = image.host_malloc(32);
+        let top = image.memory.stack_top();
+        let mut interp = Interpreter::new(image, entry, None);
+        interp.x[0] = cell;
+        interp.x[4] = 0x10;
+        let _ = interp.run_trace(10000);
+        assert_eq!(interp.image.memory.read_u64(cell).expect("sum"), top + 0x10);
     }
 }

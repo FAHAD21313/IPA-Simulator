@@ -1804,3 +1804,72 @@ fn ldxp_stxp_second_register_xzr() {
     assert_eq!(img.memory.read_u64(cell).expect("cell lo"), 0xFEED);
     assert_eq!(img.memory.read_u64(cell + 8).expect("cell hi"), 0);
 }
+
+#[test]
+fn cmp_sp_immediate_reads_sp_not_zr() {
+    // SD-18 (Cycle 19): Rn=31 is SP in ADD/SUB immediate even when
+    // setting flags. ADDS X3, SP, #0 materialises SP itself; the
+    // following SUBS XZR, SP, #0 must see nonzero SP (EQ false ->
+    // CSEL picks 0xBB). Reading ZR would give X3=0 and EQ true.
+    // (SP is the engine-set stack_top; a synthetic tiny SP would
+    // trip the dispatcher's stack_floor check.)
+    let w = vec![
+        synth::add_sub_imm(true, false, true, 0, false, 31, 3),
+        str_x(3, 0, 0),
+        synth::add_sub_imm(true, true, true, 0, false, 31, 31),
+        synth::movz(true, 0xAA, 0, 1),
+        synth::movz(true, 0xBB, 0, 2),
+        synth::csel(true, 0, 0, 2, 0, 1, 3),
+        str_x(3, 0, 8),
+        synth::ret(),
+    ];
+    let (mut image, entry) = image_from_words(&w);
+    let top = image.memory.stack_top();
+    let cell = image.host_malloc(32);
+    let mut engine = DynEngine::new(image).expect("engine");
+    let mut st = GuestState::default();
+    st.x[0] = cell;
+    let _ = engine.run(entry, &mut st);
+    let img = &engine.ctx().image;
+    assert_eq!(img.memory.read_u64(cell).expect("sp"), top);
+    assert_eq!(img.memory.read_u64(cell + 8).expect("sel"), 0xBB);
+}
+
+#[test]
+fn adds_extended_rn_is_sp_including_flags_form() {
+    // ADDS extended register: Rn=31 is SP (DDI0487), even for the
+    // flag-setting form. Result and CMP-style zero detection.
+    let adds_ext =
+        (1u32 << 31) | (1 << 29) | (0x0B << 24) | (1 << 21) | (4 << 16) | (2 << 13) | (31 << 5) | 3;
+    let subs_ext_xzr = (1u32 << 31)
+        | (1 << 30)
+        | (1 << 29)
+        | (0x0B << 24)
+        | (1 << 21)
+        | (4 << 16)
+        | (2 << 13)
+        | (31 << 5)
+        | 31;
+    let w = vec![
+        adds_ext,
+        str_x(3, 0, 0),
+        subs_ext_xzr,
+        synth::movz(true, 0xAA, 0, 1),
+        synth::movz(true, 0xBB, 0, 2),
+        synth::csel(true, 0, 0, 2, 0, 1, 3),
+        str_x(3, 0, 8),
+        synth::ret(),
+    ];
+    let (mut image, entry) = image_from_words(&w);
+    let top = image.memory.stack_top();
+    let cell = image.host_malloc(32);
+    let mut engine = DynEngine::new(image).expect("engine");
+    let mut st = GuestState::default();
+    st.x[0] = cell;
+    st.x[4] = 0x10;
+    let _ = engine.run(entry, &mut st);
+    let img = &engine.ctx().image;
+    assert_eq!(img.memory.read_u64(cell).expect("sum"), top + 0x10);
+    // Second instruction compared SP (stack_top) with 0x10 -> not zero.
+    assert_eq!(img.memory.read_u64(cell + 8).expect("cmp"), 0xBB);
+}

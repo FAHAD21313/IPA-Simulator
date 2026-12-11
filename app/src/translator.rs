@@ -646,9 +646,12 @@ fn translate_instr(
             rn,
             rd,
         } => {
-            // Immediate form: Rn=31 is SP when not flag-setting,
-            // ZR for ADDS/SUBS (CMP/CMN).
-            load_guest_c(buf, &mut ctx.cache, Reg::Rax, rn, !set_flags);
+            // Immediate form: Rn=31 is SP in all forms including
+            // flag-setting (DDI0487 ADD immediate pseudocode:
+            // operand1 = if n == 31 then SP). Rd=31 remains ZR
+            // (discarded) when set_flags, SP otherwise. Cycle-19
+            // SD-18 fix (was !set_flags, reading ZR for CMP SP).
+            load_guest_c(buf, &mut ctx.cache, Reg::Rax, rn, true);
             let op = if sub { AluOp::Sub } else { AluOp::Add };
             if imm <= i32::MAX as u64 {
                 buf.alu_imm(op, Reg::Rax, imm as i64, size(sf));
@@ -825,7 +828,9 @@ fn translate_instr(
             if imm3 > 0 {
                 buf.shift_imm(ShiftOp::Shl, Reg::Rcx, imm3 as u8, OpSize::Q);
             }
-            load_guest_c(buf, &mut ctx.cache, Reg::Rax, rn, !set_flags);
+            // Extended form: Rn=31 is SP in all forms too
+            // (DDI0487 ADDS extended pseudocode, Cycle-19 SD-18).
+            load_guest_c(buf, &mut ctx.cache, Reg::Rax, rn, true);
             let op = if sub { AluOp::Sub } else { AluOp::Add };
             buf.alu_reg(op, Operand::Reg(Reg::Rax), Reg::Rcx, size(sf));
             if set_flags {

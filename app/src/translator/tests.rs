@@ -862,9 +862,10 @@ fn shifted_addsub_rn31_is_zr_not_sp() {
 }
 
 #[test]
-fn addsub_imm_flagsetting_rn31_is_zr() {
-    // subs x0, xzr, #1: Rn=31 is ZR for flag-setting immediate forms
-    // (SP only when S=0). Poison SP so a wrong SP read is visible.
+fn addsub_imm_flagsetting_rn31_is_sp() {
+    // subs x0, sp, #1: Rn=31 is SP even for flag-setting immediate
+    // forms (DDI0487 ADD immediate: operand1 = SP if n==31).
+    // Cycle-19 SD-18 correction of the earlier ZR expectation.
     let words = [
         synth::add_sub_imm(true, true, true, 1, false, 31, 0),
         synth::ret(),
@@ -875,7 +876,7 @@ fn addsub_imm_flagsetting_rn31_is_zr() {
     };
     let mut mem = fresh_mem();
     run(&words, &mut st, &mut mem);
-    assert_eq!(st.x[0], u64::MAX);
+    assert_eq!(st.x[0], 0x1122_3343);
 }
 
 #[test]

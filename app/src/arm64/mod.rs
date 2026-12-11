@@ -599,6 +599,12 @@ pub fn decode(word: u32) -> Result<Decoded, DecodeError> {
         let set_flags = word >> 29 & 1 == 1;
         let rm = ((word >> 16) & 0x1F) as u8;
         if word >> 21 & 1 == 1 {
+            if (word >> 10) & 0x7 > 4 {
+                return Err(DecodeError::Reserved {
+                    word,
+                    why: "ADD/SUB extended imm3 > 4",
+                });
+            }
             return Ok(Decoded::AddSubExtended {
                 sf,
                 sub,
@@ -616,6 +622,13 @@ pub fn decode(word: u32) -> Result<Decoded, DecodeError> {
             return Err(DecodeError::Reserved {
                 word,
                 why: "shift amount >= 32 requires sf=1",
+            });
+        }
+        if shift_type == 3 {
+            // ROR is not a valid shift for ADD/SUB shifted register.
+            return Err(DecodeError::Reserved {
+                word,
+                why: "ROR shift in ADD/SUB shifted register",
             });
         }
         return Ok(Decoded::ShiftedReg {
@@ -1850,5 +1863,33 @@ mod tests {
             assert_eq!(decode(0xD503_305F | (imm << 8)).unwrap(), Decoded::Clrex);
         }
         assert_eq!(decode(0xD503_3F5F).unwrap(), Decoded::Clrex);
+    }
+
+    #[test]
+    fn addsub_reserved_encodings_cycle19() {
+        // ADD/SUB extended imm3 > 4 is reserved (DDI0487).
+        let ext_bad = (1u32 << 31)
+            | (0x0B << 24)
+            | (1 << 21)
+            | (4 << 16)
+            | (2 << 13)
+            | (5 << 10)
+            | (31 << 5)
+            | 3;
+        assert!(decode(ext_bad).is_err(), "extended imm3>4");
+        let ext_ok = (1u32 << 31)
+            | (0x0B << 24)
+            | (1 << 21)
+            | (4 << 16)
+            | (2 << 13)
+            | (4 << 10)
+            | (31 << 5)
+            | 3;
+        assert!(decode(ext_ok).is_ok(), "extended imm3=4");
+        // ADD/SUB shifted-register ROR (shift=11) is reserved.
+        let ror = (1u32 << 31) | (0x0B << 24) | (3 << 22) | (4 << 16) | (1 << 5) | 3;
+        assert!(decode(ror).is_err(), "ADD/SUB shifted ROR");
+        let lsl = (1u32 << 31) | (0x0B << 24) | (4 << 16) | (1 << 5) | 3;
+        assert!(decode(lsl).is_ok(), "ADD shifted LSL");
     }
 }
