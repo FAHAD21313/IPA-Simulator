@@ -194,3 +194,136 @@ impl LoadedImage {
         Some(object)
     }
 }
+
+impl LoadedImage {
+    /// Foundation modelled selector dispatch (NSArray/NSData/NSString/NSProcessInfo/NSUserDefaults), extracted from the central objc_msg_send in the Cycle-17 ownership pass. Returns None when no Foundation handler matches; the caller (objc_msg_send) keeps generic ObjC behaviour as fallback.
+    #[allow(clippy::too_many_arguments)] // register-shaped ObjC call
+    pub(super) fn foundation_msg_send(
+        &mut self,
+        receiver: u64,
+        selector: &str,
+        _fp_args: [f64; 4],
+        sret: u64,
+        arg2: u64,
+        arg3: u64,
+        _arg4: u64,
+        _arg5: u64,
+    ) -> Option<u64> {
+        Some(match selector {
+            "count" if self.foundation.nsarray_store.contains_key(&receiver) => {
+                self.foundation.nsarray_store[&receiver].len() as u64
+            }
+            "length" if self.class_name(receiver).as_deref() == Some("NSData") => {
+                self.memory.read_u64(receiver + 24).unwrap_or(0)
+            }
+            "bytes" if self.class_name(receiver).as_deref() == Some("NSData") => {
+                self.memory.read_u64(receiver + 16).unwrap_or(0)
+            }
+            "initWithData:" if self.class_name(receiver).as_deref() == Some("NSData") => {
+                // NSData initWithData:: copy bytes+length from the
+                // argument modelled NSData ({isa, refcount, bytes*,
+                // len} layout) into this fresh instance.
+                if arg2 != 0 {
+                    let len = self.memory.read_u64(arg2 + 24).unwrap_or(0);
+                    let src = self.memory.read_u64(arg2 + 16).unwrap_or(0);
+                    if len <= 1_048_576
+                        && src != 0
+                        && let Ok(bytes) = self.memory.read_bytes(src, len as usize)
+                        && let Some(buffer) = self.alloc(len.max(1), 8)
+                    {
+                        self.memory.write_bytes(buffer, &bytes).ok();
+                        self.memory.write_u64(receiver + 16, buffer).ok();
+                        self.memory.write_u64(receiver + 24, len).ok();
+                    }
+                }
+                receiver
+            }
+            "initWithBytes:length:encoding:" | "initWithBytes:length:" => {
+                // NSString initWithBytes (UTF-8 encoding 4): copy the
+                // bytes into modelled storage and return self.
+                let len = arg3 as usize;
+                if len <= 1_048_576
+                    && let Ok(bytes) = self.memory.read_bytes(arg2, len)
+                    && let Some(buffer) = self.alloc(len.max(1) as u64, 8)
+                {
+                    self.memory.write_bytes(buffer, &bytes).ok();
+                    self.memory.write_u64(receiver + 16, buffer).ok();
+                    self.memory.write_u64(receiver + 24, len as u64).ok();
+                }
+                receiver
+            }
+            "objectAtIndex:" if self.foundation.nsarray_store.contains_key(&receiver) => {
+                self.foundation.nsarray_store[&receiver]
+                    .get(arg2 as usize)
+                    .copied()
+                    .unwrap_or(0)
+            }
+            "firstObject" if self.foundation.nsarray_store.contains_key(&receiver) => {
+                self.foundation.nsarray_store[&receiver]
+                    .first()
+                    .copied()
+                    .unwrap_or(0)
+            }
+            "lastObject" if self.foundation.nsarray_store.contains_key(&receiver) => {
+                self.foundation.nsarray_store[&receiver]
+                    .last()
+                    .copied()
+                    .unwrap_or(0)
+            }
+            "operatingSystemVersion" if self.foundation.processinfo_singleton == Some(receiver) => {
+                // NSOperatingSystemVersion {major, minor, patch} via
+                // the sret pointer, from the device profile.
+                let (major, minor, patch) = self.profile.os_version;
+                if sret != 0 {
+                    self.memory.write_u64(sret, major).ok();
+                    self.memory.write_u64(sret + 8, minor).ok();
+                    self.memory.write_u64(sret + 16, patch).ok();
+                }
+                sret
+            }
+            "operatingSystemVersionString"
+                if self.foundation.processinfo_singleton == Some(receiver) =>
+            {
+                let text = format!(
+                    "Version {} (Build {})",
+                    self.profile.os_version_string(),
+                    self.profile.os_build
+                );
+                self.modelled_nsstring(&text)
+            }
+            "processInfo" if self.class_name(receiver).as_deref() == Some("NSProcessInfo") => {
+                if self.foundation.processinfo_singleton.is_none() {
+                    self.foundation.processinfo_singleton = self.token_object("NSProcessInfo", 16);
+                }
+                self.foundation.processinfo_singleton.unwrap_or(0)
+            }
+            "stringForKey:" | "objectForKey:" | "arrayForKey:" | "dictionaryForKey:"
+                if self.foundation.user_defaults_singleton == Some(receiver) =>
+            {
+                // No defaults have been written to the store yet.
+                0
+            }
+            "boolForKey:" | "integerForKey:" | "doubleForKey:" | "floatForKey:"
+                if self.foundation.user_defaults_singleton == Some(receiver) =>
+            {
+                0
+            }
+            "standardUserDefaults"
+                if self.class_name(receiver).as_deref() == Some("NSUserDefaults") =>
+            {
+                if let Some(singleton) = self.foundation.user_defaults_singleton {
+                    singleton
+                } else {
+                    match self.alloc_object(receiver) {
+                        Some(object) => {
+                            self.foundation.user_defaults_singleton = Some(object);
+                            object
+                        }
+                        None => 0,
+                    }
+                }
+            }
+            _ => return None,
+        })
+    }
+}

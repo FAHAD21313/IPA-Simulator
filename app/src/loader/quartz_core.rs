@@ -280,3 +280,97 @@ impl LoadedImage {
         )
     }
 }
+
+impl LoadedImage {
+    /// QuartzCore modelled selector dispatch (CALayer property accessors), extracted from the central objc_msg_send in the Cycle-17 ownership pass. Returns None when no QuartzCore handler matches.
+    #[allow(clippy::too_many_arguments)] // register-shaped ObjC call
+    pub(super) fn quartz_msg_send(
+        &mut self,
+        receiver: u64,
+        selector: &str,
+        fp_args: [f64; 4],
+        _sret: u64,
+        arg2: u64,
+        _arg3: u64,
+        _arg4: u64,
+        _arg5: u64,
+    ) -> Option<u64> {
+        Some(match selector {
+            "layer" => self.layer_for_view(receiver).unwrap_or(0),
+            "setFrame:" => {
+                self.ca_node(receiver).frame = fp_args;
+                self.ca_sync_layer(receiver);
+                receiver
+            }
+            "setBounds:" => {
+                let node = self.ca_node(receiver);
+                node.frame[2] = fp_args[2];
+                node.frame[3] = fp_args[3];
+                self.ca_sync_layer(receiver);
+                receiver
+            }
+            "setPosition:" => {
+                let node = self.ca_node(receiver);
+                node.frame[0] = fp_args[0];
+                node.frame[1] = fp_args[1];
+                self.ca_sync_layer(receiver);
+                receiver
+            }
+            "setBackgroundColor:" => {
+                self.ca_node(receiver).background_color = Some(arg2);
+                self.ca_sync_layer(receiver);
+                receiver
+            }
+            "setBorderColor:" => {
+                self.ca_node(receiver).border_color = Some(arg2);
+                receiver
+            }
+            "setBorderWidth:" => {
+                self.ca_node(receiver).border_width = fp_args[0];
+                receiver
+            }
+            "setContents:" => {
+                self.ca_node(receiver).contents = Some(arg2);
+                receiver
+            }
+            "setOpacity:" => {
+                self.ca_node(receiver).opacity = fp_args[0];
+                receiver
+            }
+            "setCornerRadius:" => {
+                self.ca_node(receiver).corner_radius = fp_args[0];
+                receiver
+            }
+            "setHidden:" => {
+                self.ca_node(receiver).hidden = arg2 & 1 != 0;
+                receiver
+            }
+            "setNeedsDisplay" | "setNeedsDisplayInRect:" => {
+                self.graphics.ca_dirty = true;
+                receiver
+            }
+            "addSublayer:"
+            | "addSubview:"
+            | "insertSublayer:atIndex:"
+            | "insertSubview:atIndex:" => {
+                let child = arg2;
+                if child != 0 {
+                    self.ca_node(child).parent = Some(receiver);
+                    let siblings = &mut self.ca_node(receiver).children;
+                    if !siblings.contains(&child) {
+                        siblings.push(child);
+                    }
+                }
+                receiver
+            }
+            "removeFromSuperview" | "removeFromSuperlayer" => {
+                let parent = self.ca_node(receiver).parent.take();
+                if let Some(p) = parent {
+                    self.ca_node(p).children.retain(|c| *c != receiver);
+                }
+                receiver
+            }
+            _ => return None,
+        })
+    }
+}

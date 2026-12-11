@@ -253,3 +253,218 @@ impl LoadedImage {
         self.ui.assets_car = value;
     }
 }
+
+impl LoadedImage {
+    /// UIKit modelled selector dispatch (UIFont/UIScreen/UIDevice/UIWindow/scene configuration/UIColor), extracted from the central objc_msg_send in the Cycle-17 ownership pass. Returns None when no UIKit handler matches.
+    #[allow(clippy::too_many_arguments)] // register-shaped ObjC call
+    pub(super) fn uikit_msg_send(
+        &mut self,
+        receiver: u64,
+        selector: &str,
+        fp_args: [f64; 4],
+        sret: u64,
+        arg2: u64,
+        arg3: u64,
+        arg4: u64,
+        arg5: u64,
+    ) -> Option<u64> {
+        Some(match selector {
+            "systemFontOfSize:" | "boldSystemFontOfSize:" | "italicSystemFontOfSize:"
+                if self.class_name(receiver).as_deref() == Some("UIFont") =>
+            {
+                self.make_uifont(receiver, crate::font::FontKind::SfPro, fp_args[0])
+            }
+            "monospacedSystemFontOfSize:weight:"
+                if self.class_name(receiver).as_deref() == Some("UIFont") =>
+            {
+                self.make_uifont(receiver, crate::font::FontKind::SfMono, fp_args[0])
+            }
+            "fontWithName:size:" if self.class_name(receiver).as_deref() == Some("UIFont") => {
+                let name = self.string_object_text(arg2);
+                let kind = crate::font::FontKind::from_name(&name);
+                self.make_uifont(receiver, kind, fp_args[0])
+            }
+            "pointSize" => self
+                .graphics
+                .uifonts
+                .get(&receiver)
+                .map(|(_, size)| size.to_bits())
+                .unwrap_or(0),
+            "colorNamed:inBundle:compatibleWithTraitCollection:" | "colorNamed:"
+                if self.class_name(receiver).as_deref() == Some("UIColor") =>
+            {
+                let name = self.string_object_text(arg2);
+                self.uicolor_named(&name)
+            }
+            "getRed:green:blue:alpha:" => {
+                let comps = self.uicolor_components(receiver);
+                for (ptr, v) in [
+                    (arg2, comps[0]),
+                    (arg3, comps[1]),
+                    (arg4, comps[2]),
+                    (arg5, comps[3]),
+                ] {
+                    if ptr != 0 {
+                        self.memory.write_u64(ptr, v.to_bits()).ok();
+                    }
+                }
+                1
+            }
+            "CGColor" if self.class_name(receiver).as_deref() == Some("UIColor") => {
+                let c = self.uicolor_components(receiver);
+                self.cgcolor_create(c[0], c[1], c[2], c[3]).unwrap_or(0)
+            }
+            "mainScreen" if self.class_name(receiver).as_deref() == Some("UIScreen") => {
+                self.uiscreen()
+            }
+            "bounds" if self.ui.uiscreen_singleton == Some(receiver) => {
+                if sret == 0 {
+                    0
+                } else {
+                    let b = self.profile.bounds_points();
+                    for (i, v) in [b.0, b.1, b.2, b.3].iter().enumerate() {
+                        self.memory
+                            .write_u64(sret + (i as u64) * 8, v.to_bits())
+                            .ok();
+                    }
+                    sret
+                }
+            }
+            "nativeBounds" if self.ui.uiscreen_singleton == Some(receiver) => {
+                if sret == 0 {
+                    0
+                } else {
+                    let b = self.profile.native_bounds_pixels();
+                    for (i, v) in [b.0, b.1, b.2, b.3].iter().enumerate() {
+                        self.memory
+                            .write_u64(sret + (i as u64) * 8, f64::from(*v).to_bits())
+                            .ok();
+                    }
+                    sret
+                }
+            }
+            "scale" | "nativeScale" if self.ui.uiscreen_singleton == Some(receiver) => {
+                self.profile.scale.to_bits()
+            }
+            "maximumFramesPerSecond" if self.ui.uiscreen_singleton == Some(receiver) => {
+                self.profile.max_refresh_hz
+            }
+            "traitCollection" if self.ui.uiscreen_singleton == Some(receiver) => {
+                self.trait_collection()
+            }
+            "horizontalSizeClass" if self.ui.trait_singleton == Some(receiver) => {
+                if self.profile.orientation.is_landscape() {
+                    2
+                } else {
+                    1
+                }
+            }
+            "verticalSizeClass" if self.ui.trait_singleton == Some(receiver) => {
+                if self.profile.orientation.is_landscape() {
+                    1
+                } else {
+                    2
+                }
+            }
+            "userInterfaceIdiom" if self.ui.trait_singleton == Some(receiver) => 0,
+            "displayScale" if self.ui.trait_singleton == Some(receiver) => {
+                self.profile.scale.to_bits()
+            }
+            "safeAreaInsets" => {
+                if sret == 0 {
+                    0
+                } else {
+                    let ins = self.profile.safe_area_insets();
+                    for (i, v) in [ins.0, ins.1, ins.2, ins.3].iter().enumerate() {
+                        self.memory
+                            .write_u64(sret + (i as u64) * 8, v.to_bits())
+                            .ok();
+                    }
+                    sret
+                }
+            }
+            "currentDevice" if self.class_name(receiver).as_deref() == Some("UIDevice") => {
+                self.uidevice()
+            }
+            "name" if self.ui.uidevice_singleton == Some(receiver) => {
+                let n = self.profile.device_name.clone();
+                self.modelled_nsstring(&n)
+            }
+            "model" | "localizedModel" if self.ui.uidevice_singleton == Some(receiver) => {
+                let n = self.profile.device_family.clone();
+                self.modelled_nsstring(&n)
+            }
+            "systemName" if self.ui.uidevice_singleton == Some(receiver) => {
+                let n = self.profile.os_name.clone();
+                self.modelled_nsstring(&n)
+            }
+            "systemVersion" if self.ui.uidevice_singleton == Some(receiver) => {
+                let n = self.profile.os_version_string();
+                self.modelled_nsstring(&n)
+            }
+            "userInterfaceIdiom" if self.ui.uidevice_singleton == Some(receiver) => 0,
+            "orientation" if self.ui.uidevice_singleton == Some(receiver) => {
+                self.profile.orientation.ui_device_value()
+            }
+            "delegate" if self.ui.uiapplication_singleton == Some(receiver) => {
+                self.ui.app_delegate.unwrap_or(0)
+            }
+            "keyWindow" if self.ui.uiapplication_singleton == Some(receiver) => {
+                self.ui.key_window.unwrap_or(0)
+            }
+            "windows" if self.ui.uiapplication_singleton == Some(receiver) => {
+                match self.external_class("NSArray") {
+                    Some(cls) => match self.alloc_object(cls) {
+                        Some(obj) => {
+                            let elems = self.ui.key_window.into_iter().collect();
+                            self.foundation.nsarray_store.insert(obj, elems);
+                            obj
+                        }
+                        None => 0,
+                    },
+                    None => 0,
+                }
+            }
+            "initWithFrame:" => {
+                let node = self.ca_node(receiver);
+                node.frame = [fp_args[0], fp_args[1], fp_args[2], fp_args[3]];
+                receiver
+            }
+            "initWithWindowScene:" => {
+                self.ui.window_scene.insert(receiver, arg2);
+                receiver
+            }
+            "setRootViewController:" => {
+                self.ui.window_root.insert(receiver, arg2);
+                self.graphics.ca_dirty = true;
+                receiver
+            }
+            "rootViewController" => self.ui.window_root.get(&receiver).copied().unwrap_or(0),
+            "makeKeyAndVisible" => {
+                self.ui.key_window = Some(receiver);
+                self.graphics.ca_dirty = true;
+                receiver
+            }
+            "initWithName:sessionRole:" => {
+                if let Some(name) = self.ui.scene_delegate_class_name.clone()
+                    && let cls = self.objc_class_by_name(&name)
+                    && cls != 0
+                {
+                    self.ui.config_delegate_class.insert(receiver, cls);
+                }
+                receiver
+            }
+            "delegateClass" => self
+                .ui
+                .config_delegate_class
+                .get(&receiver)
+                .copied()
+                .unwrap_or(0),
+            "setDelegateClass:" => {
+                self.ui.config_delegate_class.insert(receiver, arg2);
+                receiver
+            }
+            _ => return None,
+        })
+    }
+}

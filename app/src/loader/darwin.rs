@@ -618,3 +618,39 @@ impl LoadedImage {
         }
     }
 }
+
+impl LoadedImage {
+    /// Darwin modelled selector dispatch (CFRunLoop/CADisplayLink run-loop integration), extracted from the central objc_msg_send in the Cycle-17 ownership pass. Returns None when no Darwin handler matches.
+    #[allow(clippy::too_many_arguments)] // register-shaped ObjC call
+    pub(super) fn darwin_msg_send(
+        &mut self,
+        receiver: u64,
+        selector: &str,
+        _fp_args: [f64; 4],
+        _sret: u64,
+        arg2: u64,
+        _arg3: u64,
+        _arg4: u64,
+        _arg5: u64,
+    ) -> Option<u64> {
+        Some(match selector {
+            "addToRunLoop:forMode:" => {
+                self.displaylink_set_active(receiver, true);
+                receiver
+            }
+            "start" => {
+                self.displaylink_set_active(receiver, true);
+                receiver
+            }
+            "stop" => {
+                self.displaylink_set_active(receiver, false);
+                receiver
+            }
+            "setPaused:" => {
+                self.displaylink_set_active(receiver, arg2 & 1 == 0);
+                receiver
+            }
+            _ => return None,
+        })
+    }
+}
