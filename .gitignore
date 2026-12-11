@@ -6,6 +6,11 @@ target/
 *.dll
 *.lib
 
+# Local reference corpus (extracted from
+# IPA-Simulator-references-full.zip; ~689 MB, license-restricted
+# upstream sources -- never commit or push)
+/references/
+
 # OS / editor noise
 .DS_Store
 Thumbs.db
