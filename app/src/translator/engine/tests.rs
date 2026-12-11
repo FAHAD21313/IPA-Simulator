@@ -1971,3 +1971,60 @@ fn sbc_subtracts_borrow_when_carry_clear() {
     assert_eq!(img.memory.read_u64(cell + 8).expect("sbcs"), u64::MAX - 6);
     assert_eq!(img.memory.read_u64(cell + 16).expect("sel"), 0x222);
 }
+
+fn ccmp_reg_word(sf: bool, sub: bool, rm: u32, cond: u32, nzcv: u32, rn: u32) -> u32 {
+    (u32::from(sf) << 31)
+        | (u32::from(sub) << 30)
+        | (1 << 29)
+        | (0xD2 << 21)
+        | (rm << 16)
+        | (cond << 12)
+        | (rn << 5)
+        | nzcv
+}
+fn ccmn_imm_word(sf: bool, imm5: u32, cond: u32, nzcv: u32, rn: u32) -> u32 {
+    (u32::from(sf) << 31)
+        | (1 << 29)
+        | (0xD2 << 21)
+        | (imm5 << 16)
+        | (cond << 12)
+        | (1 << 11)
+        | (rn << 5)
+        | nzcv
+}
+
+#[test]
+fn ccmp_taken_and_nztaken_paths() {
+    // Taken (reg): flags from compare. Not-taken: flags = imm4.
+    // CCMN immediate with AL: flags from the addition.
+    let mut w = vec![
+        synth::movz(true, 5, 0, 1),
+        synth::add_sub_imm(true, true, true, 0, false, 1, 31), // cmp x1,x1 -> Z=1
+        synth::movz(true, 7, 0, 3),
+        synth::movz(true, 7, 0, 4),
+        ccmp_reg_word(true, true, 4, 0, 0b1111, 3), // ccmp x3,x4,#15,eq (taken: 7-7 Z=1)
+        synth::movz(true, 0xAA, 0, 6),
+        synth::movz(true, 0xBB, 0, 7),
+        synth::csel(true, 0, 0, 7, 0, 6, 5), // eq -> AA
+        str_x(5, 0, 0),
+        ccmp_reg_word(true, true, 4, 1, 0, 3), // ccmp x3,x4,#0,ne (not taken: NZCV=0)
+        synth::csel(true, 0, 0, 7, 0, 6, 5),   // eq? Z=0 -> BB
+        str_x(5, 0, 8),
+    ];
+    w.extend(mov64(3, u64::MAX));
+    w.push(ccmn_imm_word(true, 1, 14, 0, 3)); // ccmn x3,#1,#0,al -> MAX+1=0: Z=1,C=1
+    w.push(synth::csel(true, 0, 0, 7, 0, 6, 5)); // eq -> AA
+    w.push(str_x(5, 0, 16));
+    w.push(synth::ret());
+    let (mut image, entry) = image_from_words(&w);
+    let cell = image.host_malloc(32);
+    let mut engine = DynEngine::new(image).expect("engine");
+    let mut st = GuestState::default();
+    st.x[0] = cell;
+    let _ = engine.run(entry, &mut st);
+    let img = &engine.ctx().image;
+    assert_eq!(img.memory.read_u64(cell).expect("taken"), 0xAA);
+    assert_eq!(img.memory.read_u64(cell + 8).expect("nztaken"), 0xBB);
+    assert_eq!(img.memory.read_u64(cell + 16).expect("ccmn"), 0xAA);
+    assert_eq!(engine.stats.fallback_count, 0);
+}

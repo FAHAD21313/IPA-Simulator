@@ -2860,6 +2860,9 @@ impl Interpreter {
         // If the condition holds, flags come from the compare;
         // otherwise NZCV is loaded from the imm4 field.
         if word >> 21 & 0xFF == 0xD2 && word >> 29 & 1 == 1 {
+            if word >> 10 & 1 == 1 {
+                return Err(Self::unsupported(word, cur));
+            }
             let sf = word >> 31 == 1;
             let is_add = word >> 30 & 1 == 0;
             let cond = (word >> 12) & 0xF;
@@ -5367,5 +5370,49 @@ mod tests {
         let _ = interp.run_trace(10000);
         assert_eq!(interp.image.memory.read_u64(cell).expect("adc"), 13);
         assert_eq!(interp.image.memory.read_u64(cell + 8).expect("sbc"), 6);
+    }
+
+    #[test]
+    fn ccmp_taken_and_nztaken_interpreter() {
+        use crate::arm64::synth;
+        use crate::macho::MachO;
+        fn ccmp_reg(sub: bool, rm: u32, cond: u32, nzcv: u32, rn: u32) -> u32 {
+            (1 << 31)
+                | (u32::from(sub) << 30)
+                | (1 << 29)
+                | (0xD2 << 21)
+                | (rm << 16)
+                | (cond << 12)
+                | (rn << 5)
+                | nzcv
+        }
+        let w = vec![
+            synth::movz(true, 5, 0, 1),
+            synth::add_sub_imm(true, true, true, 0, false, 1, 31),
+            synth::movz(true, 7, 0, 3),
+            synth::movz(true, 7, 0, 4),
+            ccmp_reg(true, 4, 0, 0b1111, 3),
+            synth::movz(true, 0xAA, 0, 6),
+            synth::movz(true, 0xBB, 0, 7),
+            synth::csel(true, 0, 0, 7, 0, 6, 5),
+            synth::ldst_unsigned(3, 0, 0, 0, 5),
+            ccmp_reg(true, 4, 1, 0, 3),
+            synth::csel(true, 0, 0, 7, 0, 6, 5),
+            synth::ldst_unsigned(3, 0, 1, 0, 5),
+            synth::ret(),
+        ];
+        let macho =
+            MachO::parse(crate::translator::bench::synth_macho(&w), "synth").expect("synth macho");
+        let entry = macho.entry_point();
+        let mut image = crate::loader::load_images(&macho, "synth", &[]).expect("load synth");
+        let cell = image.host_malloc(32);
+        let mut interp = Interpreter::new(image, entry, None);
+        interp.x[0] = cell;
+        let _ = interp.run_trace(10000);
+        assert_eq!(interp.image.memory.read_u64(cell).expect("taken"), 0xAA);
+        assert_eq!(
+            interp.image.memory.read_u64(cell + 8).expect("nztaken"),
+            0xBB
+        );
     }
 }

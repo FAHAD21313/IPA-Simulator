@@ -749,7 +749,14 @@ pub fn decode(word: u32) -> Result<Decoded, DecodeError> {
     }
 
     // Conditional compare: sf op S=1 11010010 Rm/imm5 cond o3 Rn nzcv
+    // (o2=bit10 must be 0 in both register and immediate forms).
     if (word >> 21) & 0xFF == 0xD2 && word >> 29 & 1 == 1 {
+        if word >> 10 & 1 == 1 {
+            return Err(DecodeError::Reserved {
+                word,
+                why: "conditional compare o2 bit must be 0",
+            });
+        }
         return Ok(Decoded::Ccmp {
             sf,
             is_add: word >> 30 & 1 == 0,
@@ -1920,5 +1927,9 @@ mod tests {
         assert!(decode(ror).is_err(), "ADD/SUB shifted ROR");
         let lsl = (1u32 << 31) | (0x0B << 24) | (4 << 16) | (1 << 5) | 3;
         assert!(decode(lsl).is_ok(), "ADD shifted LSL");
+        // CCMP/CCMN o2 bit (bit10) must be 0 in both forms.
+        let ccmp_o2 =
+            (1u32 << 31) | (1 << 30) | (1 << 29) | (0xD2 << 21) | (4 << 16) | (1 << 10) | (3 << 5);
+        assert!(decode(ccmp_o2).is_err(), "CCMP o2 bit set");
     }
 }
