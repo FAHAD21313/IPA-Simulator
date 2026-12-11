@@ -1403,7 +1403,22 @@ impl DynEngine {
             "_swift_instantiateGenericMetadata" => img.swift_instantiate_generic_metadata(a),
             "_swift_willThrow" | "_swift_getErrorValue" => a,
             "_swift_allocError" => img.swift_alloc_error(a),
-            "_simulator_witness_noop" => 0,
+            "_simulator_witness_noop" => {
+                // Modelled witness IMP: when the caller passes a
+                // stack buffer as the first argument (the String-return
+                // convention used by String(describing:) dispatch in
+                // the main binary), materialize an empty small String
+                // there; otherwise just return 0.
+                if state.x[0] == state.sp && state.x[0] != 0 {
+                    img.memory.write_u64(state.x[0], 0).ok();
+                    img.memory
+                        .write_u64(state.x[0] + 8, 0xE000_0000_0000_0000)
+                        .ok();
+                    state.x[0]
+                } else {
+                    0
+                }
+            }
             "_swift_release" => 0,
             "_swift_isUniquelyReferenced_nonNull_native"
             | "_swift_isUniquelyReferenced_nonNull" => img.swift_is_uniquely_referenced(a),

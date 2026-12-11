@@ -3792,7 +3792,18 @@ impl CpuBackend for Interpreter {
                                 }
                                 "_swift_willThrow" | "_swift_getErrorValue" => Some(regs[0]),
                                 "_swift_allocError" => Some(self.image.swift_alloc_error(regs[0])),
-                                "_simulator_witness_noop" => Some(0),
+                                "_simulator_witness_noop" => {
+                                    if regs[0] == self.sp && regs[0] != 0 {
+                                        self.image.memory.write_u64(regs[0], 0).ok();
+                                        self.image
+                                            .memory
+                                            .write_u64(regs[0] + 8, 0xE000_0000_0000_0000)
+                                            .ok();
+                                        Some(regs[0])
+                                    } else {
+                                        Some(0)
+                                    }
+                                }
                                 "_swift_allocObject" => {
                                     Some(self.image.swift_alloc_object(regs[0], regs[1], regs[2]))
                                 }

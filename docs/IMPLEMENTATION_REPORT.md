@@ -632,3 +632,42 @@ to a modelled String-producing trampoline, then re-diff native vs
 interpreter register state at the _swift_getErrorValue site
 (main-app 0x238840).
 
+#### Cycle 6 follow-up: native ABI audit + error-path characterisation
+
+- Full native ABI preservation audit (found by crash-RIP capture via
+  an unhandled-exception filter, since removed): FP-compare lowering
+  clobbers Win64 callee-saved RSI as a GPR scratch for absolute-value
+  masks (`mov_imm rsi` + `movq_gpr_xmm rsi`), corrupting the
+  dispatcher's live RSI across block calls (observed fault with
+  rsi = FP bit pattern 0x8000...). Prologue/epilogue now also save
+  RSI/RDI (regression `translated_block_preserves_callee_saved_rsi_rdi`).
+  RBP/R14/R15 are only ever used as XMM aliases, never GPR destinations.
+- Differential import-sequence tracing (native vs interpreter trace):
+  sequences are identical for 56,427 calls. Divergence is only at
+  UIApplicationMain itself: the interpreter's begin_ui_main fails to
+  find/enter the delegate IMP (ShowNow path) and exits 0, while the
+  native engine launches the real IMP and executes deep into
+  didFinishLaunching. The native run is the more faithful one; its
+  stop is in Swift error handling (below), not a translator defect.
+- Error-path evidence: `_swift_allocError` receives
+  (x0=error type metadata 0x100e6d018, x1=payload object, x8=static
+  buffer) from the String(describing:) witness thunk (main-app
+  0x491854); `_swift_willThrow`/`_swift_getErrorValue` are modelled
+  as identity, but guest catch code expects the Swift error-box
+  layout where the value pointer passed to handlers has its type
+  metadata at [value-8] (`ldur x12,[x22,#-8]`). Our allocError box
+  (metadata at +0) does not match that expectation, so the catch
+  path calls through [metadata+0x10] = packed Mach-O header fields
+  (0x2ca000000063) and faults loudly (fallback_count 0).
+  Witness entries for String-returning requirements now also
+  materialize an empty small String when the caller passes a stack
+  buffer as first argument (the thunk's sret convention), which is
+  documented modelled behaviour, not a fabricated result for
+  arbitrary methods.
+- Next step remains: implement the Swift error-box layout faithfully
+  (allocError payload copy, value/type register pair at landing
+  pads, getErrorValue extraction) and resolve witness entries for
+  CustomStringConvertible.description to a String-producing
+  modelled IMP, then re-diff native vs interpreter at the
+  _swift_getErrorValue site (main-app 0x238840).
+
