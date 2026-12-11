@@ -281,13 +281,20 @@ cache_misses: 5340
 dispatcher_entries: 174477
 block_entries: 117650
 callouts: 56827
-instructions_weighted: 748052
+instructions_weighted: 748056
 fallback_count: 0
 ```
 
+(Weighted count was 748052 through Cycle 18; +4 since Cycle 19,
+deterministic across repeated runs — modelled wall-clock timers
+make the final instructions load-sensitive. Outcome, callouts
+and pc are unchanged.)
+
 **Interpreter endpoint** (`run --trace --gui --window-smoke`):
 `stop_reason: memory-fault`, `calls: 56831`,
-`instructions_executed: 1176285`, memory fault at pc `0x100b74c68`
+`instructions_executed: 1176353` (was 1176285 through Cycle 18;
++68 from the Cycle-18 quantum-gate fix changing interleaving),
+memory fault at pc `0x100b74c68`
 accessing `0x0`; stderr ends with
 `fatal runtime error: failed to initiate panic, error 0, aborting`.
 (I.e. the interpreter attempts the same unwind the native backend refuses

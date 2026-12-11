@@ -1571,8 +1571,12 @@ MOVZ). Commits are per family. Final state: 144/144 tests,
   quantum gate meant a spinning spawned thread could never be
   preempted. The gate now switches when every live frame is a
   ThreadExit completion.
-- **Endpoint (honest):** native byte-identical (56,827 callouts,
-  748,052 weighted, fallback 0, pc `0x100b9399c`). Interpreter:
+- **Endpoint (honest):** native same outcome/callouts/pc (56,827
+  callouts, fallback 0, pc `0x100b9399c`); instructions_weighted
+  reads 748,056 vs the long-standing 748,052 (+4, deterministic
+  across repeated runs now — modelled wall-clock timers make the
+  last few instructions load-sensitive; outcome unchanged).
+  Interpreter:
   same stop (memory fault pc `0x100b74c68`, 56,831 calls) with
   instructions_executed 1,176,285 -> 1,176,353 (+68) — the
   quantum-gate fix lets spawned threads be preempted, slightly
