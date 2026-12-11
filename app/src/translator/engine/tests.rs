@@ -706,3 +706,192 @@ fn engine_pthread_once_runs_init_exactly_once() {
         "pthread_once __state byte must be marked done"
     );
 }
+
+/// Regression: Swift error-box roundtrip (`swift_allocError` /
+/// `swift_getErrorValue`) with the Darwin ObjC-bridged box layout:
+/// type at +40, conformance at +48, payload copied after the 72-byte
+/// header; native boxes report the payload pointer, bridged objects
+/// report the scratch slot.
+#[test]
+fn swift_error_box_roundtrip() {
+    let (mut image, _entry) = image_from_words(&[synth::ret()]);
+    // Value-witness table: size 1, alignment mask 7.
+    let vw = image.host_malloc(96);
+    image.memory.write_u64(vw + 64, 1).expect("vw size");
+    image.memory.write_u64(vw + 80, 7).expect("vw flags");
+    // Type metadata with VW pointer at meta-8.
+    let meta_base = image.host_malloc(32);
+    let meta = meta_base + 16;
+    image.memory.write_u64(meta - 8, vw).expect("meta vw");
+    // Error value: one payload byte.
+    let value = image.host_malloc(8);
+    image.memory.write_bytes(value, &[7]).expect("value");
+    let (bx, payload) = image.swift_alloc_error(meta, 0xABC, value);
+    assert_ne!(bx, 0);
+    assert_eq!(payload, bx + 72, "8-byte alignment: payload at +72");
+    assert_eq!(
+        image.memory.read_bytes(payload, 1).expect("payload"),
+        vec![7]
+    );
+    assert_eq!(image.memory.read_u64(bx + 40).expect("type"), meta);
+    assert_eq!(
+        image.memory.read_u64(bx + 48).expect("conf"),
+        0xABC,
+        "error conformance at +48"
+    );
+    // Native path: out = {payload, type, conformance}.
+    let out = image.host_malloc(24);
+    let scratch = image.host_malloc(8);
+    image.swift_get_error_value(bx, scratch, out);
+    assert_eq!(image.memory.read_u64(out).expect("out value"), payload);
+    assert_eq!(image.memory.read_u64(out + 8).expect("out type"), meta);
+    assert_eq!(image.memory.read_u64(out + 16).expect("out conf"), 0xABC);
+    // Bridged path: out.value is the scratch slot holding the object.
+    let class = image.external_class("NSError").expect("class");
+    let err_obj = image.host_malloc(16);
+    image.memory.write_u64(err_obj, class).expect("isa");
+    image.swift_get_error_value(err_obj, scratch, out);
+    assert_eq!(image.memory.read_u64(out).expect("out value"), scratch);
+    assert_eq!(image.memory.read_u64(scratch).expect("scratch"), err_obj);
+    assert_eq!(image.memory.read_u64(out + 8).expect("out type"), class);
+}
+
+/// Regression: witness tables are built from the guest conformance
+/// pattern (Description back-reference at word 0, requirement IMPs
+/// from word 1 in requirement order) and cached per (conformance,
+/// type).
+#[test]
+fn witness_table_from_conformance_pattern() {
+    let (mut image, _entry) = image_from_words(&[synth::ret()]);
+    let conf = image.host_malloc(64);
+    let proto = image.host_malloc(64);
+    let pattern = image.host_malloc(64);
+    let ty = image.host_malloc(16);
+    // Protocol: NumRequirements = 2 at +16.
+    image.memory.write_u64(proto + 16, 2).expect("numreq");
+    // Conformance: direct Protocol rel32, pattern rel32, flags 0.
+    let prel = i32::try_from(proto - conf).expect("rel fits");
+    image
+        .memory
+        .write_u64(conf, u64::from(prel as u32))
+        .expect("proto rel");
+    let patrel = i32::try_from(pattern - (conf + 8)).expect("rel fits");
+    image
+        .memory
+        .write_u64(conf + 8, u64::from(patrel as u32))
+        .expect("pattern rel");
+    image.memory.write_u64(conf + 12, 0).expect("flags");
+    // Pattern: Description back-reference + two requirement IMPs.
+    image.memory.write_u64(pattern, conf).expect("desc");
+    image.memory.write_u64(pattern + 8, 0x1111).expect("req0");
+    image.memory.write_u64(pattern + 16, 0x2222).expect("req1");
+    let crate::loader::WitnessOutcome::Ready(table) = image.prepare_witness_table(conf, ty) else {
+        panic!("non-generic pattern table must be Ready");
+    };
+    assert_ne!(table, 0);
+    assert_eq!(image.memory.read_u64(table).expect("desc"), conf);
+    assert_eq!(image.memory.read_u64(table + 8).expect("req0"), 0x1111);
+    assert_eq!(image.memory.read_u64(table + 16).expect("req1"), 0x2222);
+    // Cached: second resolution returns the same table.
+    let crate::loader::WitnessOutcome::Ready(again) = image.prepare_witness_table(conf, ty) else {
+        panic!("cached table must be Ready");
+    };
+    assert_eq!(again, table);
+}
+
+/// Regression: modelled Optional<payload> metadata (kind 0x202,
+/// payload generic arg, tag byte after the payload) and its
+/// value-witness/trampoline operations, plus `String(describing:)`
+/// over an enum value using real field-descriptor case names.
+#[test]
+fn optional_metadata_vw_and_describing() {
+    let (mut image, _entry) = image_from_words(&[synth::ret()]);
+    // Payload struct metadata "Thing": VW size 8, align mask 7.
+    let pvw = image.host_malloc(96);
+    image.memory.write_u64(pvw + 64, 8).expect("size");
+    image.memory.write_u64(pvw + 80, 7).expect("flags");
+    let pbase = image.host_malloc(48);
+    let pmeta = pbase + 16;
+    image.memory.write_u64(pmeta - 8, pvw).expect("vw ptr");
+    image.memory.write_u64(pmeta, 0x200).expect("struct kind");
+    let desc = image.host_malloc(64);
+    let name_va = image.host_malloc(8);
+    image.memory.write_bytes(name_va, b"Thing\0").expect("name");
+    let nrel = i32::try_from(name_va - (desc + 8)).expect("rel fits");
+    image
+        .memory
+        .write_u64(desc + 8, u64::from(nrel as u32))
+        .expect("name rel");
+    image.memory.write_u64(pmeta + 8, desc).expect("descriptor");
+    // Optional<Thing>: kind, payload arg, tag offset = payload size.
+    let opt = image.make_optional_metadata(pmeta);
+    assert_ne!(opt, 0);
+    assert_eq!(image.memory.read_u64(opt).expect("kind"), 0x202);
+    assert_eq!(image.memory.read_u64(opt + 16).expect("payload"), pmeta);
+    assert_eq!(image.memory.read_u64(opt + 24).expect("tagoff"), 8);
+    // VW copy: payload bytes + tag byte; tag store/get round-trip.
+    let src = image.host_malloc(16);
+    let dst = image.host_malloc(16);
+    image
+        .memory
+        .write_bytes(src, &[1, 2, 3, 4, 5, 6, 7, 8, 0])
+        .expect("src");
+    let ret = image.vw_initialize_with_copy(dst, src, opt);
+    assert_eq!(ret, dst);
+    assert_eq!(
+        image.memory.read_bytes(dst, 9).expect("dst"),
+        vec![1, 2, 3, 4, 5, 6, 7, 8, 0]
+    );
+    assert_eq!(image.vw_get_tag(src, opt), 0, "tag 0 = some");
+    image.vw_store_tag(src, 1, opt);
+    assert_eq!(image.vw_get_tag(src, opt), 1, "tag 1 = none");
+    // Enum describing: case name from the field descriptor.
+    let edesc = image.host_malloc(64);
+    let ename = image.host_malloc(16);
+    image.memory.write_bytes(ename, b"MyEnum\0").expect("ename");
+    let erel = i32::try_from(ename - (edesc + 8)).expect("rel fits");
+    image
+        .memory
+        .write_u64(edesc + 8, u64::from(erel as u32))
+        .expect("ename rel");
+    let fdesc = image.host_malloc(96);
+    image.memory.write_u64(fdesc + 12, 2).expect("numfields");
+    let fields = edesc + 16;
+    let frel = i32::try_from(fdesc - fields).expect("rel fits");
+    image
+        .memory
+        .write_u64(fields, u64::from(frel as u32))
+        .expect("fields rel");
+    for (i, case) in ["firstCase", "secondCase"].iter().enumerate() {
+        let rec = fdesc + 16 + (i as u64) * 12;
+        let cva = image.host_malloc(16);
+        let mut bytes = case.as_bytes().to_vec();
+        bytes.push(0);
+        image.memory.write_bytes(cva, &bytes).expect("case");
+        let crel = i32::try_from(cva - (rec + 8)).expect("rel fits");
+        image
+            .memory
+            .write_u64(rec + 8, u64::from(crel as u32))
+            .expect("case rel");
+    }
+    let evw = image.host_malloc(96);
+    image.memory.write_u64(evw + 64, 1).expect("enum size");
+    let ebase = image.host_malloc(48);
+    let emeta = ebase + 16;
+    image.memory.write_u64(emeta - 8, evw).expect("enum vw");
+    image.memory.write_u64(emeta, 0x201).expect("enum kind");
+    image.memory.write_u64(emeta + 8, edesc).expect("enum desc");
+    image
+        .memory
+        .write_u64(edesc + 20, 0)
+        .expect("payload cases");
+    let val = image.host_malloc(8);
+    image.memory.write_bytes(val, &[1]).expect("tag");
+    let (w0, w1) = image.string_describing(val, emeta);
+    // Decode the small-string pair.
+    let count = ((w1 >> 56) & 0x1F) as usize;
+    let mut bytes = w0.to_le_bytes().to_vec();
+    bytes.extend_from_slice(&w1.to_le_bytes()[..7]);
+    bytes.truncate(count);
+    assert_eq!(bytes, b"secondCase");
+}

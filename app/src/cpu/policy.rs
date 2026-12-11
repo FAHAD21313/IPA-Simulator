@@ -67,17 +67,27 @@ pub const BRIDGE_FROM_OBJECTIVE_C: &str =
 
 pub const BRIDGE_TO_OBJECTIVE_C: &str = "_$sSS10FoundationE19_bridgeToObjectiveCSo8NSStringCyF";
 
-const IMPLEMENTED_SYMBOLS: [&str; 226] = [
+const IMPLEMENTED_SYMBOLS: [&str; 236] = [
     "_objc_opt_self",
     "_objc_allocWithZone",
     "_objc_alloc",
     "_swift_instantiateGenericMetadata",
     "_swift_isUniquelyReferenced_nonNull_native",
     "_swift_isUniquelyReferenced_nonNull",
-    "_simulator_witness_noop",
     "_swift_allocError",
     "_swift_willThrow",
     "_swift_getErrorValue",
+    "_swift_errorRetain",
+    "_swift_errorRelease",
+    "_simulator_vw_initializeBufferWithCopyOfBuffer",
+    "_simulator_vw_destroy",
+    "_simulator_vw_initializeWithCopy",
+    "_simulator_vw_assignWithCopy",
+    "_simulator_vw_initializeWithTake",
+    "_simulator_vw_assignWithTake",
+    "_simulator_vw_getEnumTagSinglePayload",
+    "_simulator_vw_storeEnumTagSinglePayload",
+    "_$sSS10describingSSx_tclufC",
     "_$sSa10FoundationE19_bridgeToObjectiveCSo7NSArrayCyF",
     "_$s10Foundation17NSLocalizedString_9tableName6bundle5value7commentS2S_SSSgSo8NSBundleCS2StF",
     "_NSLocalizedString",

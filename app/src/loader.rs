@@ -795,7 +795,18 @@ pub struct LoadedImage {
     witness_tables: BTreeMap<(u64, u64), u64>,
     type_metadata_cache: BTreeMap<Vec<u8>, u64>,
     instantiate_trampoline: u64,
-    witness_noop_trampoline: u64,
+    /// Canonical metadata resolved from nominal type descriptors
+    /// (keyed by (descriptor, isOptional)); filled when a guest
+    /// access function returns.
+    descriptor_metadata: BTreeMap<(u64, bool), u64>,
+    /// Stack of (descriptor, isOptional) awaiting access-function
+    /// completion, in callback order.
+    pending_access: Vec<(u64, bool)>,
+    /// Modelled optional metadata by payload canonical pointer.
+    optional_by_payload: BTreeMap<u64, u64>,
+    /// Island trampoline addresses for modelled value-witness
+    /// functions (see `VW_SYMBOLS`).
+    vw_trampolines: [u64; 8],
     user_defaults_singleton: Option<u64>,
     tlv_storage: BTreeMap<u64, u64>,
     malloc_sizes: BTreeMap<u64, u64>,
@@ -836,6 +847,45 @@ pub struct LoadedImage {
     main_queue_blocks: std::collections::VecDeque<u64>,
     after_blocks: Vec<(f64, u64)>,
     main_actor_singleton: Option<u64>,
+}
+
+/// WitnessTableFirstRequirementOffset (MetadataValues.h): the first
+/// requirement's witness occupies word index 1 of a witness table.
+pub const WITNESS_FIRST_REQUIREMENT_OFFSET: usize = 1;
+
+/// Modelled value-witness trampoline symbols, in ValueWitnessTable
+/// order (8 required witnesses).
+pub const VW_SYMBOLS: [&str; 8] = [
+    "_simulator_vw_initializeBufferWithCopyOfBuffer",
+    "_simulator_vw_destroy",
+    "_simulator_vw_initializeWithCopy",
+    "_simulator_vw_assignWithCopy",
+    "_simulator_vw_initializeWithTake",
+    "_simulator_vw_assignWithTake",
+    "_simulator_vw_getEnumTagSinglePayload",
+    "_simulator_vw_storeEnumTagSinglePayload",
+];
+
+/// Outcome of resolving a type by mangled name: ready metadata, or a
+/// guest descriptor access function must be called first (with a
+/// complete blocking `MetadataRequest` in x0) and its x0 returned.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TypeMetadataOutcome {
+    Ready(u64),
+    Access {
+        func: u64,
+        descriptor: u64,
+        optional: bool,
+    },
+}
+
+/// Outcome of resolving a protocol witness table from a conformance
+/// descriptor: either ready to use, or a guest instantiator function
+/// must be called with (table, type, instantiationArgs) first.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum WitnessOutcome {
+    Ready(u64),
+    Instantiate { func: u64, table: u64 },
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -1180,7 +1230,10 @@ pub fn load_images(
         witness_tables: BTreeMap::new(),
         type_metadata_cache: BTreeMap::new(),
         instantiate_trampoline: 0,
-        witness_noop_trampoline: 0,
+        descriptor_metadata: BTreeMap::new(),
+        pending_access: Vec::new(),
+        optional_by_payload: BTreeMap::new(),
+        vw_trampolines: [0; 8],
         user_defaults_singleton: None,
         tlv_storage: BTreeMap::new(),
         malloc_sizes: BTreeMap::new(),
@@ -1360,17 +1413,20 @@ pub fn load_images(
         },
     );
     next += 16;
-    // Synthetic trampoline for protocol-witness entries our model
-    // cannot resolve to guest IMPs (see swift_get_witness_table).
-    let witness_noop_trampoline = next;
-    trampoline_symbols.insert(
-        next,
-        BindInfo {
-            symbol: "_simulator_witness_noop".to_string(),
-            library: String::new(),
-        },
-    );
-    next += 16;
+    // Modelled value-witness trampolines for metadata we construct
+    // ourselves (optional-of-nominal types); see `make_optional_metadata`.
+    let mut vw_trampolines = [0u64; 8];
+    for (i, symbol) in VW_SYMBOLS.iter().enumerate() {
+        vw_trampolines[i] = next;
+        trampoline_symbols.insert(
+            next,
+            BindInfo {
+                symbol: (*symbol).to_string(),
+                library: String::new(),
+            },
+        );
+        next += 16;
+    }
     {
         let need = (next - base) as usize;
         if need > image.memory.data.len() {
@@ -1381,7 +1437,7 @@ pub fn load_images(
     image.trampoline_symbols = trampoline_symbols;
     image.island_range = (island_base, next);
     image.instantiate_trampoline = instantiate_trampoline;
-    image.witness_noop_trampoline = witness_noop_trampoline;
+    image.vw_trampolines = vw_trampolines;
     image.memory.protect_range(island_base, next);
     // Materialize function bind slots: write each trampoline address into
     // the slot's guest memory. Guest loads of function pointers then read
@@ -4070,6 +4126,471 @@ impl LoadedImage {
         va
     }
 
+    /// Parse a binary typeref stream holding a single symbolic
+    /// nominal-type reference (kind 0x01 direct / 0x02 indirect),
+    /// optionally followed by `Sg` (Optional<...>; Demangler
+    /// `demangleStandardSubstitution`) or 0xFF alignment padding.
+    /// Returns (descriptor VA, isOptional).
+    fn symbolic_nominal(&self, bytes: &[u8], name_ptr: u64) -> Option<(u64, bool)> {
+        if bytes.len() < 5 {
+            return None;
+        }
+        let kind = bytes[0];
+        if kind != 1 && kind != 2 {
+            return None;
+        }
+        let payload = i32::from_le_bytes([bytes[1], bytes[2], bytes[3], bytes[4]]);
+        let field = name_ptr + 1;
+        let target = field.wrapping_add(i64::from(payload) as u64);
+        let descriptor = if kind == 1 {
+            target
+        } else {
+            self.memory.read_u64(target).ok()?
+        };
+        if descriptor == 0 || self.memory.read_u32(descriptor).is_err() {
+            return None;
+        }
+        let mut rest = &bytes[5..];
+        while matches!(rest.first(), Some(0xFF)) {
+            rest = &rest[1..];
+        }
+        let optional = if rest == b"Sg" {
+            true
+        } else if rest.is_empty() || rest == [0] {
+            false
+        } else {
+            return None;
+        };
+        Some((descriptor, optional))
+    }
+
+    /// `_swift_getTypeByMangledNameInContext` resolution with real
+    /// canonical metadata: a single nominal reference resolves by
+    /// calling the descriptor's guest access function (whose return
+    /// x0 is the canonical metadata); `Sg`-wrapped references then
+    /// wrap the payload in modelled optional metadata. Other
+    /// typerefs fall back to the fabricated-record model.
+    pub fn resolve_type_by_mangled(&mut self, name_ptr: u64, len: u64) -> TypeMetadataOutcome {
+        let Ok(count) = usize::try_from(len) else {
+            return TypeMetadataOutcome::Ready(0);
+        };
+        let bytes = self.memory.read_bytes(name_ptr, count).unwrap_or_default();
+        if let Some((descriptor, optional)) = self.symbolic_nominal(&bytes, name_ptr) {
+            let flags = self.rd32s(descriptor);
+            // Generic nominal descriptors need instantiation
+            // arguments; keep the fabricated-record fall-back.
+            if flags & 0x80 == 0
+                && let Some(&va) = self.descriptor_metadata.get(&(descriptor, optional))
+            {
+                return TypeMetadataOutcome::Ready(va);
+            }
+            if flags & 0x80 == 0 {
+                if optional
+                    && let Some(&payload) = self.descriptor_metadata.get(&(descriptor, false))
+                {
+                    let va = self.make_optional_metadata(payload);
+                    if va != 0 {
+                        self.descriptor_metadata.insert((descriptor, true), va);
+                        return TypeMetadataOutcome::Ready(va);
+                    }
+                }
+                if let Some(func) = self.rel_direct(descriptor + 12) {
+                    self.pending_access.push((descriptor, optional));
+                    return TypeMetadataOutcome::Access {
+                        func,
+                        descriptor,
+                        optional,
+                    };
+                }
+            }
+        }
+        TypeMetadataOutcome::Ready(self.type_by_mangled_name(name_ptr, len))
+    }
+
+    /// Record the result of a guest descriptor access-function call
+    /// (its x0) and return the metadata the caller should receive
+    /// (wrapping in optional metadata when the typeref was `Sg`).
+    pub fn complete_pending_access(&mut self, canonical: u64) -> u64 {
+        let Some((descriptor, optional)) = self.pending_access.pop() else {
+            return canonical;
+        };
+        if canonical == 0 {
+            return 0;
+        }
+        self.descriptor_metadata
+            .insert((descriptor, false), canonical);
+        if optional {
+            let va = self.make_optional_metadata(canonical);
+            if va != 0 {
+                self.descriptor_metadata.insert((descriptor, true), va);
+                return va;
+            }
+        }
+        canonical
+    }
+
+    /// Modelled `Optional<payload>` metadata (swift_getOptionalMetadata
+    /// equivalent) for a payload with real canonical metadata. Layout
+    /// per EnumImpl single-payload rules: payload at offset 0; when
+    /// the payload has no extra inhabitants, one tag byte at
+    /// `payloadSize` (0 = some, 1 = none for the single empty case);
+    /// otherwise the empty case uses an extra inhabitant and no tag
+    /// byte is appended (tag offset stored as u64::MAX at meta+24).
+    /// The value-witness functions are generic modelled trampolines
+    /// (`VW_SYMBOLS`) performing bitwise payload+tag copies; the
+    /// guest heap is leak-managed, so modelled destroy is a no-op.
+    pub(crate) fn make_optional_metadata(&mut self, payload: u64) -> u64 {
+        if let Some(&va) = self.optional_by_payload.get(&payload) {
+            return va;
+        }
+        let payload_vw = payload
+            .checked_sub(8)
+            .and_then(|p| self.memory.read_u64(p).ok())
+            .unwrap_or(0);
+        let (psize, palign_mask) = self.type_layout(payload);
+        let extra = if payload_vw != 0 {
+            self.rd32s(payload_vw + 88)
+        } else {
+            0
+        };
+        let pflags = if payload_vw != 0 {
+            self.rd32s(payload_vw + 80)
+        } else {
+            0
+        };
+        let (size, tag_offset, extra_out) = if extra >= 1 {
+            (psize, u64::MAX, extra - 1)
+        } else {
+            (psize + 1, psize, 0)
+        };
+        let align = (palign_mask + 1).max(1);
+        let stride = (size.div_ceil(align) * align).max(1);
+        let flags = (palign_mask as u32) | 0x20_0000 | (pflags & 0x1_0000);
+        let Some(vw) = self.alloc(96, 8) else {
+            return 0;
+        };
+        for (i, slot) in self.vw_trampolines.iter().enumerate() {
+            self.memory.write_u64(vw + (i as u64) * 8, *slot).ok();
+        }
+        self.memory.write_u64(vw + 64, size).ok();
+        self.memory.write_u64(vw + 72, stride).ok();
+        self.memory.write_u64(vw + 80, u64::from(flags)).ok();
+        self.memory.write_u64(vw + 88, u64::from(extra_out)).ok();
+        let Some(base) = self.alloc(48, 16) else {
+            return 0;
+        };
+        let meta = base + 16;
+        self.memory.write_u64(base, 0).ok();
+        self.memory.write_u64(base + 8, vw).ok();
+        // Kind = Optional (2 | IsNonHeap 0x200); Description unknown
+        // (stdlib descriptor not loaded) stays 0; generic arg at +16.
+        self.memory.write_u64(meta, 0x202).ok();
+        self.memory.write_u64(meta + 8, 0).ok();
+        self.memory.write_u64(meta + 16, payload).ok();
+        self.memory.write_u64(meta + 24, tag_offset).ok();
+        self.optional_by_payload.insert(payload, meta);
+        meta
+    }
+
+    /// Size of a type from its value-witness table (metadata-8 head).
+    fn vw_size_of(&self, ty: u64) -> u64 {
+        if ty >= 8
+            && let Ok(vw) = self.memory.read_u64(ty - 8)
+            && vw != 0
+            && let Ok(size) = self.memory.read_u64(vw + 64)
+            && size <= (1 << 20)
+        {
+            return size;
+        }
+        self.type_layout(ty).0
+    }
+
+    /// Bitwise modelled value-witness copy (initialize/assignWithCopy
+    /// share it; `take` additionally invalidates the source).
+    fn vw_copy(&mut self, dest: u64, src: u64, ty: u64, take: bool) -> u64 {
+        let size = self.vw_size_of(ty);
+        if dest != 0 && src != 0 && size > 0 {
+            if let Ok(bytes) = self.memory.read_bytes(src, size as usize) {
+                self.memory.write_bytes(dest, &bytes).ok();
+            }
+            if take && src != dest {
+                let zeros = vec![0u8; size as usize];
+                self.memory.write_bytes(src, &zeros).ok();
+            }
+        }
+        dest
+    }
+
+    /// Modelled `initializeWithCopy`/`assignWithCopy` (see `vw_copy`).
+    pub fn vw_initialize_with_copy(&mut self, dest: u64, src: u64, ty: u64) -> u64 {
+        self.vw_copy(dest, src, ty, false)
+    }
+
+    /// Modelled `initializeWithTake`/`assignWithTake` (see `vw_copy`).
+    pub fn vw_initialize_with_take(&mut self, dest: u64, src: u64, ty: u64) -> u64 {
+        self.vw_copy(dest, src, ty, true)
+    }
+
+    /// Modelled `initializeBufferWithCopyOfBuffer`: bitwise copy
+    /// between the two value buffers.
+    pub fn vw_initialize_buffer_with_copy(&mut self, dest: u64, src: u64, ty: u64) -> u64 {
+        self.vw_copy(dest, src, ty, false)
+    }
+
+    /// Modelled `getEnumTagSinglePayload` for modelled optional
+    /// metadata: tag byte at the stored tag offset (payload present
+    /// when the offset is the extra-inhabitant sentinel).
+    pub fn vw_get_tag(&mut self, ptr: u64, ty: u64) -> u64 {
+        let off = self.memory.read_u64(ty + 24).unwrap_or(u64::MAX);
+        if off == u64::MAX || ptr == 0 {
+            return 0;
+        }
+        self.memory
+            .read_bytes(ptr + off, 1)
+            .map(|b| u64::from(b[0]))
+            .unwrap_or(0)
+    }
+
+    /// Modelled `storeEnumTagSinglePayload` (see `vw_get_tag`).
+    pub fn vw_store_tag(&mut self, ptr: u64, tag: u64, ty: u64) -> u64 {
+        let off = self.memory.read_u64(ty + 24).unwrap_or(u64::MAX);
+        if off != u64::MAX && ptr != 0 {
+            self.memory
+                .write_bytes(ptr + off, &[(tag & 0xFF) as u8])
+                .ok();
+        }
+        ptr
+    }
+
+    /// Encode a Rust string as a Swift String register pair
+    /// (word0, word1): small-string inline form for up to 15 bytes
+    /// (top nibble 0xE, count at bits 56..61), heap form otherwise
+    /// (raw byte buffer, count in word1 low bits — the convention
+    /// used by `string_from_utf8_repairing`).
+    fn swift_string_pair(&mut self, text: &str) -> (u64, u64) {
+        let bytes = text.as_bytes();
+        if bytes.len() <= 15 {
+            let mut w0 = [0u8; 8];
+            let mut w1 = [0u8; 8];
+            let first = bytes.len().min(8);
+            w0[..first].copy_from_slice(&bytes[..first]);
+            if bytes.len() > 8 {
+                w1[..bytes.len() - 8].copy_from_slice(&bytes[8..]);
+            }
+            let word0 = u64::from_le_bytes(w0);
+            let word1 =
+                0xE000_0000_0000_0000 | ((bytes.len() as u64) << 56) | u64::from_le_bytes(w1);
+            return (word0, word1);
+        }
+        match self.alloc(bytes.len() as u64, 8) {
+            Some(ptr) => {
+                self.memory.write_bytes(ptr, bytes).ok();
+                (ptr, bytes.len() as u64)
+            }
+            None => (0, 0),
+        }
+    }
+
+    /// Decode a Swift String pair stored at `ptr` (two words).
+    fn decode_string_at(&self, ptr: u64) -> Option<String> {
+        let w0 = self.memory.read_u64(ptr).ok()?;
+        let w1 = self.memory.read_u64(ptr + 8).ok()?;
+        let bytes: Vec<u8> = if w1 >> 61 == 0b111 {
+            let count = ((w1 >> 56) & 0x1F) as usize;
+            if count > 15 {
+                return None;
+            }
+            let mut b = w0.to_le_bytes().to_vec();
+            b.extend_from_slice(&w1.to_le_bytes()[..7]);
+            b.truncate(count);
+            b
+        } else {
+            let count = usize::try_from(w1 & 0xFFFF_FFFF_FFFF).ok()?;
+            if count > 1_048_576 {
+                return None;
+            }
+            self.memory.read_bytes(w0, count).ok()?
+        };
+        Some(String::from_utf8_lossy(&bytes).into_owned())
+    }
+
+    /// Nominal descriptor name (Name field rel32 at descriptor+8).
+    fn descriptor_name(&self, descriptor: u64) -> Option<String> {
+        if descriptor == 0 {
+            return None;
+        }
+        let rel = self.rd32s(descriptor + 8) as i32;
+        let name_va = (descriptor + 8).wrapping_add(i64::from(rel) as u64);
+        self.memory.read_cstring(name_va)
+    }
+
+    /// Enum case name by index from the field descriptor records
+    /// (FieldName rel32 at record+8, 12-byte records after the
+    /// 16-byte FieldDescriptor header).
+    fn enum_case_name(&self, descriptor: u64, index: u64) -> Option<String> {
+        let fields = self.rel_direct(descriptor + 16)?;
+        let count = self.rd32s(fields + 12) as u64;
+        if index >= count {
+            return None;
+        }
+        let record = fields + 16 + index * 12;
+        let rel = self.rd32s(record + 8) as i32;
+        if rel == 0 {
+            return None;
+        }
+        let name_va = (record + 8).wrapping_add(i64::from(rel) as u64);
+        self.memory.read_cstring(name_va)
+    }
+
+    /// Scalar stdlib types reached through fabricated metadata
+    /// records (cache key = mangled typeref bytes such as `Si`).
+    fn describe_scalar(&self, key: &[u8], value: u64) -> Option<String> {
+        let (inner, optional) = match key.strip_suffix(b"Sg") {
+            Some(i) => (i, true),
+            None => (key, false),
+        };
+        let size: u64 = match inner {
+            b"Si" | b"Su" | b"Sd" => 8,
+            b"Sf" => 4,
+            b"Sb" => 1,
+            b"SS" => 16,
+            _ => return None,
+        };
+        if optional {
+            let tag = self
+                .memory
+                .read_bytes(value + size, 1)
+                .map(|b| b[0])
+                .unwrap_or(1);
+            if tag != 0 {
+                return Some("nil".to_string());
+            }
+            let inner_text = self.describe_scalar(inner, value)?;
+            return Some(format!("Optional({inner_text})"));
+        }
+        let text = match inner {
+            b"Si" => self
+                .memory
+                .read_u64(value)
+                .map(|v| (v as i64).to_string())
+                .ok()?,
+            b"Su" => self.memory.read_u64(value).ok()?.to_string(),
+            b"Sd" => self
+                .memory
+                .read_u64(value)
+                .map(|v| f64::from_bits(v).to_string())
+                .ok()?,
+            b"Sf" => {
+                let b = self.memory.read_bytes(value, 4).ok()?;
+                f32::from_le_bytes([b[0], b[1], b[2], b[3]]).to_string()
+            }
+            b"Sb" => {
+                let b = self.memory.read_bytes(value, 1).ok()?;
+                if b[0] != 0 {
+                    "true".to_string()
+                } else {
+                    "false".to_string()
+                }
+            }
+            b"SS" => self.decode_string_at(value)?,
+            _ => return None,
+        };
+        Some(text)
+    }
+
+    /// Modelled `String(describing:)` (`_$sSS10describingSSx_tclufC`,
+    /// args: value pointer, type metadata; returns String pair).
+    /// Uses real reflection data where available: enum case names
+    /// and tags from the descriptor/value, nominal type names, and
+    /// scalar decoding for stdlib types. Struct/class values
+    /// without scalar decoding render as their type name (fields
+    /// are not reflected).
+    pub fn string_describing(&mut self, value: u64, ty: u64) -> (u64, u64) {
+        let text = self.describe_value(value, ty);
+        self.swift_string_pair(&text)
+    }
+
+    fn describe_value(&self, value: u64, ty: u64) -> String {
+        if ty == 0 || value == 0 {
+            return "nil".to_string();
+        }
+        // Fabricated stdlib records keyed by mangled bytes.
+        for (key, va) in &self.type_metadata_cache {
+            if *va == ty
+                && let Some(text) = self.describe_scalar(key, value)
+            {
+                return text;
+            }
+        }
+        let kind_word = self.memory.read_u64(ty).unwrap_or(0);
+        // Modelled optional metadata: payload at +16, tag at +24.
+        if kind_word == 0x202 {
+            let payload = self.memory.read_u64(ty + 16).unwrap_or(0);
+            let tag_off = self.memory.read_u64(ty + 24).unwrap_or(u64::MAX);
+            if tag_off != u64::MAX {
+                let tag = self
+                    .memory
+                    .read_bytes(value + tag_off, 1)
+                    .map(|b| b[0])
+                    .unwrap_or(1);
+                if tag != 0 {
+                    return "nil".to_string();
+                }
+            }
+            if payload != 0 {
+                return format!("Optional({})", self.describe_value(value, payload));
+            }
+            return "nil".to_string();
+        }
+        let descriptor = self.memory.read_u64(ty + 8).unwrap_or(0);
+        let name = self.descriptor_name(descriptor).unwrap_or_default();
+        match kind_word {
+            0x201 => {
+                // Enum: payload-case count in low 16 bits at +20.
+                let layout = self.rd32s(descriptor + 20);
+                let num_payload = u64::from(layout & 0xFFFF);
+                if num_payload == 0 {
+                    let size = self.vw_size_of(ty).min(8);
+                    let tag = self
+                        .memory
+                        .read_bytes(value, size as usize)
+                        .map(|b| {
+                            let mut v = 0u64;
+                            for (i, byte) in b.iter().enumerate() {
+                                v |= u64::from(*byte) << (8 * i);
+                            }
+                            v
+                        })
+                        .unwrap_or(0);
+                    if let Some(case) = self.enum_case_name(descriptor, tag) {
+                        return case;
+                    }
+                }
+                if name.is_empty() {
+                    "unknown".to_string()
+                } else {
+                    name
+                }
+            }
+            0x200 => {
+                if name == "String" {
+                    self.decode_string_at(value).unwrap_or_default()
+                } else if name.is_empty() {
+                    "unknown".to_string()
+                } else {
+                    name
+                }
+            }
+            _ => {
+                if name.is_empty() {
+                    "unknown".to_string()
+                } else {
+                    name
+                }
+            }
+        }
+    }
+
     /// `malloc_size(ptr)`: usable size from the modelled allocation
     /// table (0 for NULL or pointers we did not allocate).
     pub fn malloc_size(&self, ptr: u64) -> u64 {
@@ -4136,15 +4657,135 @@ impl LoadedImage {
         }
     }
 
-    /// `_swift_allocError(type)`: allocate a modelled Swift error
-    /// object (metadata word from the type argument, static refcount).
-    pub fn swift_alloc_error(&mut self, type_va: u64) -> u64 {
-        let Some(obj) = self.alloc(64, 8) else {
-            return 0;
+    /// RelativeDirectPointer read at `field`: None when the stored
+    /// offset is zero (nullable encoding).
+    fn rd32s(&self, va: u64) -> u32 {
+        self.memory.read_u32(va).unwrap_or(0)
+    }
+
+    fn rd16s(&self, va: u64) -> u16 {
+        self.rd32s(va) as u16
+    }
+
+    /// RelativeDirectPointer read at `field`: None when the stored
+    fn rel_direct(&self, field: u64) -> Option<u64> {
+        let v = self.memory.read_u32(field).unwrap_or(0) as i32;
+        if v == 0 {
+            None
+        } else {
+            Some(field.wrapping_add(v as i64 as u64))
+        }
+    }
+
+    /// RelativeIndirectablePointer read at `field`: low bit set means
+    /// indirect (target is the pointer stored at field+offset).
+    fn rel_indirectable(&self, field: u64) -> Option<u64> {
+        let v = self.memory.read_u32(field).unwrap_or(0) as i32;
+        if v == 0 {
+            return None;
+        }
+        let addr = field.wrapping_add(((v & !1) as i64) as u64);
+        if v & 1 == 1 {
+            let p = self.memory.read_u64(addr).unwrap_or(0);
+            if p == 0 { None } else { Some(p) }
+        } else {
+            Some(addr)
+        }
+    }
+
+    /// (size, alignment mask) of a type from its metadata value
+    /// witness table (FullMetadata header: ValueWitnesses at
+    /// metadata-8; table layout: 8 required fn pointers, then size,
+    /// stride, flags). Falls back to (16, 7) for fabricated records
+    /// without a readable table.
+    fn type_layout(&self, ty: u64) -> (u64, u64) {
+        if ty == 0 {
+            return (16, 7);
+        }
+        let vw = self.memory.read_u64(ty - 8).unwrap_or(0);
+        if vw == 0 {
+            return (16, 7);
+        }
+        let size = self.memory.read_u64(vw + 64).unwrap_or(0);
+        let flags = self.memory.read_u32(vw + 80).unwrap_or(0);
+        if size > (1 << 20) {
+            return (16, 7);
+        }
+        (size, u64::from(flags & 0xFF))
+    }
+
+    /// The modelled __SwiftNativeNSError class object (isa marker for
+    /// native Swift error boxes, per ErrorObject.h ObjC layout).
+    fn native_error_class(&mut self) -> u64 {
+        self.external_class("__SwiftNativeNSError").unwrap_or(0)
+    }
+
+    /// `swift_allocError(type, conformance, value, isTake)` returning
+    /// the BoxPair (object, payload). Darwin ObjC-bridged box layout
+    /// (ErrorObject.h): SwiftErrorHeader (40B: CFRuntimeBase, code,
+    /// domain, userInfo), then type@+40, errorConformance@+48,
+    /// hashableBase@+56, hashableConformance@+64; payload tail-allocated
+    /// at +72 aligned to the type alignment. The initial value (when
+    /// non-null) is copied into the payload (take/copy are identical
+    /// byte-wise in the leak model).
+    pub fn swift_alloc_error(&mut self, type_va: u64, conformance: u64, value: u64) -> (u64, u64) {
+        let (size, align_mask) = self.type_layout(type_va);
+        let padding = (72u64).wrapping_neg() & align_mask;
+        let value_offset = 72 + padding;
+        let total = value_offset + size;
+        let isa = self.native_error_class();
+        if isa == 0 {
+            return (0, 0);
+        }
+        let align = (align_mask + 1).max(8);
+        let Some(bx) = self.alloc(total, align) else {
+            return (0, 0);
         };
-        self.memory.write_u64(obj, type_va).ok();
-        self.memory.write_u64(obj + 8, 1u64 << 32).ok();
-        obj
+        self.memory.write_u64(bx, isa).ok();
+        self.memory.write_u64(bx + 40, type_va).ok();
+        self.memory.write_u64(bx + 48, conformance).ok();
+        // hashableBaseType/hashableConformance (+56/+64) stay zero.
+        let payload = bx + value_offset;
+        if value != 0
+            && size > 0
+            && let Ok(bytes) = self.memory.read_bytes(value, size as usize)
+        {
+            self.memory.write_bytes(payload, &bytes).ok();
+        }
+        (bx, payload)
+    }
+
+    /// `swift_getErrorValue(errorObject, scratch, out)` (C ABI):
+    /// writes ErrorValueResult {value, type, conformance} to `out`.
+    /// Native boxes (isa == modelled __SwiftNativeNSError) yield
+    /// their payload pointer; bridged NSError objects yield the
+    /// scratch slot holding the object itself.
+    pub fn swift_get_error_value(&mut self, error_object: u64, scratch: u64, out: u64) {
+        if error_object == 0 || out == 0 {
+            return;
+        }
+        let isa = self.memory.read_u64(error_object).unwrap_or(0);
+        let native = self.native_error_class();
+        if isa != 0 && isa == native {
+            let ty = self.memory.read_u64(error_object + 40).unwrap_or(0);
+            let conformance = self.memory.read_u64(error_object + 48).unwrap_or(0);
+            let (_size, align_mask) = self.type_layout(ty);
+            let padding = (72u64).wrapping_neg() & align_mask;
+            let payload = error_object + 72 + padding;
+            self.memory.write_u64(out, payload).ok();
+            self.memory.write_u64(out + 8, ty).ok();
+            self.memory.write_u64(out + 16, conformance).ok();
+        } else {
+            // Pure NSError: value is the object itself via scratch.
+            if scratch != 0 {
+                self.memory.write_u64(scratch, error_object).ok();
+            }
+            let ty = self.swift_get_objc_class(isa).unwrap_or(0);
+            self.memory.write_u64(out, scratch).ok();
+            self.memory.write_u64(out + 8, ty).ok();
+            let conf = self.swift_get_witness_table(0, ty);
+            self.memory.write_u64(out + 16, conf).ok();
+        }
     }
 
     /// `_swift_instantiateGenericMetadata(template)`: our fabricated
@@ -4162,39 +4803,110 @@ impl LoadedImage {
         }
     }
 
-    /// `_swift_getWitnessTable`: cached 32-byte witness-table allocation
-    /// keyed by (protocol, type); null/unmapped arguments return 0.
-    pub fn swift_get_witness_table(&mut self, protocol_va: u64, type_va: u64) -> u64 {
-        if protocol_va == 0
-            || type_va == 0
-            || self.memory.read_u64(protocol_va).is_err()
-            || self.memory.read_u64(type_va).is_err()
-        {
-            return 0;
+    /// `_swift_getWitnessTable(conformance, type, instantiationArgs)`:
+    /// resolve (or instantiate) the witness table for a protocol
+    /// conformance descriptor parsed from guest memory. Returns
+    /// Ready(table) or Instantiate{func, table} when the conformance
+    /// has a generic witness table requiring the guest instantiator.
+    pub fn prepare_witness_table(&mut self, conformance_va: u64, type_va: u64) -> WitnessOutcome {
+        if conformance_va == 0 || type_va == 0 {
+            return WitnessOutcome::Ready(0);
         }
-        if let Some(&table) = self.witness_tables.get(&(protocol_va, type_va)) {
-            return table;
+        if let Some(&table) = self.witness_tables.get(&(conformance_va, type_va)) {
+            return WitnessOutcome::Ready(table);
         }
-        // Modelled witness table: 256 bytes; header qword at +8 holds
-        // the protocol descriptor, entries from +0x10 point at the
-        // synthetic no-op trampoline (resolving real protocol IMPs
-        // from guest metadata is not modelled; calls return 0 like
-        // other modelled no-op imports).
-        let Some(table) = self.alloc(256, 8) else {
-            return 0;
+        let protocol_va = self.rel_indirectable(conformance_va);
+        let flags = self.rd32s(conformance_va + 12);
+        let pattern_va = self.rel_direct(conformance_va + 8);
+        let num_requirements = protocol_va
+            .map(|p| self.rd32s(p + 16) as usize)
+            .unwrap_or(0);
+        // Trailing generic witness table location (fixed part is 16
+        // bytes; conditional requirements are 12 bytes each).
+        let num_conditional = ((flags >> 8) & 0xFF) as usize;
+        let num_pack_desc = ((flags >> 24) & 0xFF) as usize;
+        let has_resilient = flags & (1 << 16) != 0;
+        let has_generic = flags & (1 << 17) != 0;
+        let mut gen_off = 16u64;
+        if flags & (1 << 6) != 0 {
+            gen_off += 4; // retroactive context pointer
+        }
+        gen_off += (num_conditional as u64) * 12;
+        gen_off += (num_pack_desc as u64) * 4;
+        let mut resilient_count = 0usize;
+        if has_resilient {
+            resilient_count = self.rd32s(conformance_va + gen_off) as usize;
+            gen_off += 4 + (resilient_count as u64) * 8;
+        }
+        let (size_words, requires_instantiation, instantiator) = if has_generic {
+            let gen_va = conformance_va + gen_off;
+            let sz = self.rd16s(gen_va) as usize;
+            let priv_req = self.rd16s(gen_va + 2);
+            let inst = self.rel_direct(gen_va + 4);
+            let req = (priv_req & 1) == 1
+                || inst.is_some()
+                || (priv_req >> 1) > 0
+                || sz != num_requirements + 1
+                || resilient_count > 0;
+            (sz, req, inst)
+        } else {
+            (num_requirements + 1, false, None)
         };
-        self.memory.write_u64(table + 8, protocol_va).ok();
-        if self.witness_noop_trampoline != 0 {
-            let mut off = 0x10u64;
-            while off < 256 {
-                self.memory
-                    .write_u64(table + off, self.witness_noop_trampoline)
-                    .ok();
-                off += 8;
+        let size_words = size_words.clamp(1, 4096);
+        let Some(table) = self.alloc((size_words as u64) * 8, 8) else {
+            return WitnessOutcome::Ready(0);
+        };
+        // Copy the pattern (Description back-reference + entries are
+        // already absolute, rebased pointers in guest memory).
+        if let Some(pat) = pattern_va {
+            for i in 0..size_words {
+                let v = self.memory.read_u64(pat + (i as u64) * 8).unwrap_or(0);
+                self.memory.write_u64(table + (i as u64) * 8, v).ok();
+            }
+        } else {
+            self.memory.write_u64(table, conformance_va).ok();
+        }
+        // Resilient witnesses override pattern entries by requirement.
+        if has_resilient && resilient_count > 0 {
+            let base = gen_off - 4 - (resilient_count as u64) * 8;
+            let req_base = protocol_va
+                .map(|p| {
+                    p + 24 + (self.rd32s(p + 12) as usize as u64) * 12
+                        - (WITNESS_FIRST_REQUIREMENT_OFFSET as u64) * 8
+                })
+                .unwrap_or(0);
+            for i in 0..resilient_count {
+                let field = conformance_va + base + 4 + (i as u64) * 8;
+                if let Some(req_ptr) = self.rel_indirectable(field)
+                    && req_base != 0
+                    && req_ptr >= req_base
+                {
+                    let idx = ((req_ptr - req_base) / 8) as usize;
+                    if idx + 1 < size_words
+                        && let Some(imp) = self.rel_direct(field + 4)
+                    {
+                        self.memory
+                            .write_u64(table + ((idx + 1) as u64) * 8, imp)
+                            .ok();
+                    }
+                }
             }
         }
-        self.witness_tables.insert((protocol_va, type_va), table);
-        table
+        self.witness_tables.insert((conformance_va, type_va), table);
+        if requires_instantiation && let Some(func) = instantiator {
+            return WitnessOutcome::Instantiate { func, table };
+        }
+        WitnessOutcome::Ready(table)
+    }
+
+    /// `_swift_getWitnessTable`: table for (conformance, type),
+    /// instantiating synchronously only when no guest instantiator
+    /// is required (see prepare_witness_table for the full path).
+    pub fn swift_get_witness_table(&mut self, conformance_va: u64, type_va: u64) -> u64 {
+        match self.prepare_witness_table(conformance_va, type_va) {
+            WitnessOutcome::Ready(t) => t,
+            WitnessOutcome::Instantiate { table, .. } => table,
+        }
     }
 
     /// `_swift_initStaticObject(object)`: stamps the immortal

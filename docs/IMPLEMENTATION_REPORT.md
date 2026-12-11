@@ -671,3 +671,85 @@ interpreter register state at the _swift_getErrorValue site
   modelled IMP, then re-diff native vs interpreter at the
   _swift_getErrorValue site (main-app 0x238840).
 
+## Cycle 7 (Swift error-box + witness instantiation; native Stremio completes didFinishLaunching catch path)
+
+- Swift error ABI implemented from swift-6.0.3 sources
+  (`ErrorObject.h`, `Error.h`): `swift_allocError(type, conformance,
+  value, isTake)` returns the BoxPair in x0/x1 with the Darwin
+  ObjC-bridged layout (40B SwiftErrorHeader, type@+40,
+  errorConformance@+48, hashable fields zero, payload tail-copied at
+  +72 aligned to the type alignment from its value-witness size/
+  align-mask); `swift_getErrorValue` writes the
+  `ErrorValueResult{value,type,conformance}` out-struct on both the
+  native (payload pointer) and bridged-NSError (scratch) paths;
+  `_swift_errorRetain`/`_swift_errorRelease` modelled. Regression
+  `swift_error_box_roundtrip`.
+- Witness tables are now built from real guest conformance
+  descriptors: `prepare_witness_table` parses the protocol
+  (RelativeIndirectablePointer), NumRequirements, pattern
+  (RelativeDirectPointer, absolute rebased entries copied verbatim),
+  flags (generic/resilient/conditional/pack tails), applies
+  resilient-witness overrides, and — when the GenericWitnessTable
+  requires instantiation — jumps to the guest instantiator through
+  the sentinel callback stack (interpreter parity via
+  `FrameCompletion::WitnessReady`). The fabricated `_simulator_witness_noop`
+  entries and trampoline are removed. Regression
+  `witness_table_from_conformance_pattern`.
+- Next fault (trap-evidenced): a guest wrapper called the value
+  witness `[metadata-8]+0x10` (initializeWithCopy) through our
+  fabricated `metadata_record`, where `[meta-8]` was a template, not
+  a VW table — control jumped into the heap
+  (`pc 0x1012e7ff0`). Fixed properly: single symbolic nominal
+  typerefs resolve to the *real* canonical metadata by calling the
+  descriptor's guest access function (small-int request, complete
+  state; sentinel callback preserves guest x0 and caches per
+  descriptor), and `Sg`-wrapped typerefs
+  (`Optional<Nominal>`, demangler-proven) wrap the payload in
+  modelled optional metadata (kind 0x202, EnumImpl single-payload
+  layout: tag byte at payloadSize when the payload has no extra
+  inhabitants) whose 8 value witnesses are generic modelled
+  trampolines (bitwise payload+tag copy/take, tag get/store; destroy
+  is a no-op in the leak-managed heap). Regression
+  `optional_metadata_vw_and_describing`.
+- `_swift_getTypeByMangledNameInContext` is reached via the guest
+  lazy-accessor slow path (even/odd cache-slot decode in guest code
+  at main 0x1df03c); the ObjC `So...C` extraction and
+  fabricated-record fall-back for other typerefs are unchanged and
+  remain documented models, not product behaviour for real types.
+- `_`$sSS10describingSSx_tclufC` (`String(describing:)`, args value
+  pointer + type metadata, returns String pair) modelled from real
+  reflection data: enum case names from field-descriptor records
+  with the tag read under the empty-enum layout, nominal type names
+  from descriptors, scalar stdlib decoding (Int/UInt/Bool/Float/
+  Double/String) for fabricated records, optional unwrapping via
+  the tag byte, and Swift small-string (<16B) / heap pair encoding.
+  Struct/class values without scalar decoding render as their type
+  name (fields are not reflected) — a documented partial model.
+- Result: chained native Stremio now runs *through* the
+  didFinishLaunching error path (witness `isInitialized` true →
+  `serializedData` → `BinaryEncodingError` throw → catch →
+  getErrorValue → VW copy → String(describing:) → os_log → release)
+  and exits cleanly: `guest _exit(0)`, 4,523 blocks, 740,306
+  weighted instructions, `fallback_count 0`. GUI window verified
+  visible on Windows (host splash only; no guest layers yet — the
+  delegate returns before window creation, below).
+- Next blocker (precisely characterised): `LaunchParameters`
+  (SwiftProtobuf `Message`; fields `unknownFields`, `_clientInfo:
+  Optional<ClientInfo>`, `_osVersion: Optional<Version>`,
+  `_modelIdentifier`/`_systemLanguage: Optional<String>`)
+  serialization throws `BinaryEncodingError.missingRequiredFields`
+  because a required field of the modelled value is empty (its
+  source is a modelled Foundation/UIKit value); the delegate catches
+  it, logs the description, and returns, after which the modelled
+  `UIApplicationMain` returns and the guest exits. Pinpointing the
+  empty required field (trap dump at the encode entry
+  main 0x3a2a1c shows the stack value; field offsets from the
+  descriptor vector `[0,16,88,128,144]`) and modelling
+  `UIApplicationMain` runloop/window creation are the next cycle's
+  work toward the first genuine guest frame. All temporary trap
+  diagnostics were stripped before commit.
+- Gates: `cargo fmt --check`, `cargo clippy --all-targets -- -D
+  warnings`, `cargo test` 86/86 (3 new regressions above), unsafe
+  audit (81 occurrences, all with `// SAFETY:`), zero
+  `todo!`/`unimplemented!`.
+

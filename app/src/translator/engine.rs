@@ -45,6 +45,11 @@ const EPI_OFF: usize = 0;
 /// import caller. Far outside every loaded guest VA range.
 const GUEST_CALLBACK_SENTINEL: u64 = 0xFFFF_FFFF_FFFF_FFF8;
 
+/// Callback-stack return-value marker: preserve the guest callback's
+/// x0 (descriptor access functions return canonical metadata there)
+/// instead of overwriting it with a stored value.
+const PRESERVE_X0: u64 = u64::MAX;
+
 /// Shared guest-process context: one loaded image plus its memory facts.
 /// Per-thread architectural state lives in `GuestState` (caller-owned).
 pub struct GuestProcessCtx {
@@ -1051,12 +1056,52 @@ impl DynEngine {
             "_swift_task_reportUnexpectedExecutor" => 0,
             "_swift_allocObject" => img.swift_alloc_object(a, b, c),
             "_swift_initStaticObject" => img.swift_init_static_object(a),
-            "_swift_getWitnessTable" => img.swift_get_witness_table(a, b),
+            "_swift_getWitnessTable" => match img.prepare_witness_table(a, b) {
+                crate::loader::WitnessOutcome::Ready(t) => t,
+                crate::loader::WitnessOutcome::Instantiate { func, table } => {
+                    self.callback_stack.push((state.x[30], table));
+                    state.x[0] = table;
+                    state.x[1] = b;
+                    state.x[2] = c;
+                    state.x[30] = GUEST_CALLBACK_SENTINEL;
+                    state.pc = func;
+                    return ImportAction::Continue;
+                }
+            },
             "_$sSa28_allocateBufferUninitialized15minimumCapacitys06_ArrayB0VyxGSi_tFZ" => {
                 img.swift_allocate_buffer_uninitialized(a, b)
             }
             "_swift_getTypeByMangledNameInContext" | "_swift_getTypeByMangledName" => {
-                img.type_by_mangled_name(a, b)
+                match img.resolve_type_by_mangled(a, b) {
+                    crate::loader::TypeMetadataOutcome::Ready(va) => va,
+                    crate::loader::TypeMetadataOutcome::Access { func, .. } => {
+                        self.callback_stack.push((state.x[30], PRESERVE_X0));
+                        state.x[0] = 0;
+                        state.x[1] = 0;
+                        state.x[2] = 0;
+                        state.x[3] = 0;
+                        state.x[30] = GUEST_CALLBACK_SENTINEL;
+                        state.pc = func;
+                        return ImportAction::Continue;
+                    }
+                }
+            }
+            "_simulator_vw_initializeWithCopy" | "_simulator_vw_assignWithCopy" => {
+                img.vw_initialize_with_copy(a, b, c)
+            }
+            "_simulator_vw_initializeWithTake" | "_simulator_vw_assignWithTake" => {
+                img.vw_initialize_with_take(a, b, c)
+            }
+            "_simulator_vw_initializeBufferWithCopyOfBuffer" => {
+                img.vw_initialize_buffer_with_copy(a, b, c)
+            }
+            "_simulator_vw_destroy" => 0,
+            "_simulator_vw_getEnumTagSinglePayload" => img.vw_get_tag(a, b),
+            "_simulator_vw_storeEnumTagSinglePayload" => img.vw_store_tag(a, b, c),
+            "_$sSS10describingSSx_tclufC" => {
+                let (ptr, len) = img.string_describing(a, b);
+                state.x[1] = len;
+                ptr
             }
             crate::cpu::COMMANDLINE_UNSAFE_ARGV => img.commandline_argv().unwrap_or(0),
             crate::cpu::COMMANDLINE_ARGC => img.commandline_argc(),
@@ -1401,9 +1446,18 @@ impl DynEngine {
             | "_swift_bridgeObjectRetain" => a,
             "_swift_bridgeObjectRelease" => 0,
             "_swift_instantiateGenericMetadata" => img.swift_instantiate_generic_metadata(a),
-            "_swift_willThrow" | "_swift_getErrorValue" => a,
-            "_swift_allocError" => img.swift_alloc_error(a),
-            "_simulator_witness_noop" => 0,
+            "_swift_willThrow" => a,
+            "_swift_allocError" => {
+                let (bx, payload) = img.swift_alloc_error(a, b, c);
+                state.x[1] = payload;
+                bx
+            }
+            "_swift_getErrorValue" => {
+                img.swift_get_error_value(a, b, c);
+                0
+            }
+            "_swift_errorRetain" => a,
+            "_swift_errorRelease" => 0,
             "_swift_release" => 0,
             "_swift_isUniquelyReferenced_nonNull_native"
             | "_swift_isUniquelyReferenced_nonNull" => img.swift_is_uniquely_referenced(a),
@@ -1468,7 +1522,11 @@ impl DynEngine {
                 match self.callback_stack.pop() {
                     Some((0, _)) => return EngineOutcome::MainReturned,
                     Some((ret_pc, ret_val)) => {
-                        state.x[0] = ret_val;
+                        if ret_val == PRESERVE_X0 {
+                            state.x[0] = self.ctx.image.complete_pending_access(state.x[0]);
+                        } else {
+                            state.x[0] = ret_val;
+                        }
                         state.pc = ret_pc;
                         pc = ret_pc;
                         continue;

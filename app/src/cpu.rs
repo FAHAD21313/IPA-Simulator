@@ -56,6 +56,8 @@ enum FrameCompletion {
     ShowWindow,
     DispatchOnceToken(u64),
     PthreadOnce,
+    WitnessReady(u64),
+    AccessMetadata,
     UiTick,
     RunInMode,
     InitDone,
@@ -2813,6 +2815,7 @@ impl CpuBackend for Interpreter {
                 .is_some_and(|f| self.pc == f.sentinel)
             {
                 if let Some(frame) = self.host_frames.pop() {
+                    let result = self.x[0];
                     self.x = frame.saved_x;
                     self.sp = frame.saved_sp;
                     self.n = frame.saved_n;
@@ -2822,6 +2825,12 @@ impl CpuBackend for Interpreter {
                     self.pc = frame.saved_pc;
                     if matches!(frame.completion, FrameCompletion::PthreadOnce) {
                         self.x[0] = 0;
+                    }
+                    if let FrameCompletion::WitnessReady(table) = frame.completion {
+                        self.x[0] = table;
+                    }
+                    if matches!(frame.completion, FrameCompletion::AccessMetadata) {
+                        self.x[0] = self.image.complete_pending_access(result);
                     }
                 }
                 continue;
@@ -2991,6 +3000,12 @@ impl CpuBackend for Interpreter {
                             // __state was set before the jump; the
                             // modelled call returns 0.
                             self.x[0] = 0;
+                        }
+                        FrameCompletion::WitnessReady(table) => {
+                            self.x[0] = table;
+                        }
+                        FrameCompletion::AccessMetadata => {
+                            self.x[0] = self.image.complete_pending_access(result);
                         }
                         FrameCompletion::DispatchOnceToken(token) => {
                             if self.image.memory.write_u64(token, u64::MAX).is_err() {
@@ -3194,6 +3209,60 @@ impl CpuBackend for Interpreter {
                                     });
                                     self.x[30] = 0;
                                     self.pc = regs[1];
+                                    jumped = true;
+                                }
+                            }
+                        } else if matches!(
+                            action_symbol.as_str(),
+                            "_swift_getTypeByMangledNameInContext" | "_swift_getTypeByMangledName"
+                        ) {
+                            match self.image.resolve_type_by_mangled(regs[0], regs[1]) {
+                                crate::loader::TypeMetadataOutcome::Ready(va) => {
+                                    self.x[0] = va;
+                                }
+                                crate::loader::TypeMetadataOutcome::Access { func, .. } => {
+                                    self.host_frames.push(HostCallFrame {
+                                        saved_x: self.x,
+                                        saved_sp: self.sp,
+                                        saved_n: self.n,
+                                        saved_z: self.z,
+                                        saved_c: self.c,
+                                        saved_v: self.v,
+                                        saved_pc: lr,
+                                        sentinel: 0,
+                                        completion: FrameCompletion::AccessMetadata,
+                                    });
+                                    self.x[0] = 0;
+                                    self.x[1] = 0;
+                                    self.x[2] = 0;
+                                    self.x[3] = 0;
+                                    self.x[30] = 0;
+                                    self.pc = func;
+                                    jumped = true;
+                                }
+                            }
+                        } else if action_symbol == "_swift_getWitnessTable" {
+                            match self.image.prepare_witness_table(regs[0], regs[1]) {
+                                crate::loader::WitnessOutcome::Ready(t) => {
+                                    self.x[0] = t;
+                                }
+                                crate::loader::WitnessOutcome::Instantiate { func, table } => {
+                                    self.host_frames.push(HostCallFrame {
+                                        saved_x: self.x,
+                                        saved_sp: self.sp,
+                                        saved_n: self.n,
+                                        saved_z: self.z,
+                                        saved_c: self.c,
+                                        saved_v: self.v,
+                                        saved_pc: lr,
+                                        sentinel: 0,
+                                        completion: FrameCompletion::WitnessReady(table),
+                                    });
+                                    self.x[0] = table;
+                                    self.x[1] = regs[1];
+                                    self.x[2] = regs[2];
+                                    self.x[30] = 0;
+                                    self.pc = func;
                                     jumped = true;
                                 }
                             }
@@ -3790,9 +3859,45 @@ impl CpuBackend for Interpreter {
                                 | "_swift_isUniquelyReferenced_nonNull" => {
                                     Some(self.image.swift_is_uniquely_referenced(regs[0]))
                                 }
-                                "_swift_willThrow" | "_swift_getErrorValue" => Some(regs[0]),
-                                "_swift_allocError" => Some(self.image.swift_alloc_error(regs[0])),
-                                "_simulator_witness_noop" => Some(0),
+                                "_swift_willThrow" => Some(regs[0]),
+                                "_swift_allocError" => {
+                                    let (bx, payload) =
+                                        self.image.swift_alloc_error(regs[0], regs[1], regs[2]);
+                                    self.x[1] = payload;
+                                    Some(bx)
+                                }
+                                "_swift_getErrorValue" => {
+                                    self.image.swift_get_error_value(regs[0], regs[1], regs[2]);
+                                    Some(0)
+                                }
+                                "_simulator_vw_initializeWithCopy"
+                                | "_simulator_vw_assignWithCopy" => Some(
+                                    self.image
+                                        .vw_initialize_with_copy(regs[0], regs[1], regs[2]),
+                                ),
+                                "_simulator_vw_initializeWithTake"
+                                | "_simulator_vw_assignWithTake" => Some(
+                                    self.image
+                                        .vw_initialize_with_take(regs[0], regs[1], regs[2]),
+                                ),
+                                "_simulator_vw_initializeBufferWithCopyOfBuffer" => Some(
+                                    self.image
+                                        .vw_initialize_buffer_with_copy(regs[0], regs[1], regs[2]),
+                                ),
+                                "_simulator_vw_destroy" => Some(0),
+                                "_simulator_vw_getEnumTagSinglePayload" => {
+                                    Some(self.image.vw_get_tag(regs[0], regs[1]))
+                                }
+                                "_simulator_vw_storeEnumTagSinglePayload" => {
+                                    Some(self.image.vw_store_tag(regs[0], regs[1], regs[2]))
+                                }
+                                "_$sSS10describingSSx_tclufC" => {
+                                    let (ptr, len) = self.image.string_describing(regs[0], regs[1]);
+                                    self.x[1] = len;
+                                    Some(ptr)
+                                }
+                                "_swift_errorRetain" => Some(regs[0]),
+                                "_swift_errorRelease" => Some(0),
                                 "_swift_allocObject" => {
                                     Some(self.image.swift_alloc_object(regs[0], regs[1], regs[2]))
                                 }
@@ -3800,6 +3905,9 @@ impl CpuBackend for Interpreter {
                                     Some(self.image.swift_init_static_object(regs[0]))
                                 }
                                 "_swift_getWitnessTable" => {
+                                    // Handled by the special branch above
+                                    // (instantiation may jump); unreachable
+                                    // in practice, kept total.
                                     Some(self.image.swift_get_witness_table(regs[0], regs[1]))
                                 }
                                 "_$sSa28_allocateBufferUninitialized15minimumCapacitys06_ArrayB0VyxGSi_tFZ" => {
