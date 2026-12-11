@@ -165,12 +165,14 @@ pub enum Decoded {
         /// Access size in bytes (FP 128-bit forms use 16 with size_log2=0).
         access: u32,
     },
-    /// Load/store exclusive (LDXR/STXR/LDAXR/STLXR/LDAXP/STLXP,
-    /// LDAR/STLR forms share the encoding class) and single-register
-    /// CAS. Single-threaded guest model (interpreter parity):
-    /// exclusive stores always succeed (status 0), CAS is a real
-    /// compare-and-swap. CASP (pair CAS) decodes with `cas_pair` and
-    /// is rejected at lowering, mirroring the interpreter.
+    /// Load/store exclusive (LDXR/STXR/LDAXR/STLXR/LDXP/STXP and
+    /// acquire/release forms) and the CAS family (CASB/CASH/CAS and
+    /// CASP pair forms), classified per DDI0487 at decode (Cycle 18):
+    /// CAS = o2=1,o1=1,Rt2=11111 (loaded value written to Rs,
+    /// zero-extended; Rt holds the desired value and is NOT
+    /// written); CASP = o2=0,o1=1,Rt2=11111 with bit31=0 and even
+    /// Rs/Rt; pair exclusives = o2=0,o1=1,Rt2!=11111 with element
+    /// size 4 (size=10) or 8 (size=11); singles = o1=0,o2=0.
     Exclusive {
         /// Bytes transferred per register (1/2/4/8).
         access: u32,
@@ -178,6 +180,9 @@ pub enum Decoded {
         pair: bool,
         cas: bool,
         cas_pair: bool,
+        /// LDAR/STLR acquire/release forms (o2=1, o1=0, Rs=Rt2=11111):
+        /// plain load/store with no reservation or status register.
+        acq_rel: bool,
         /// Status register (exclusive store) / expected-value
         /// register (CAS).
         rs: u8,
@@ -272,6 +277,10 @@ pub enum Decoded {
     /// future concurrent guest execution model must give these
     /// real barrier semantics (ARM DDI0487) instead.
     Barrier,
+    /// CLREX: clear the executing PE's exclusive monitor
+    /// (DDI0487). Guest threads each carry a modelled reservation
+    /// (see semantic-defects SD-6 note / Cycle-18 design).
+    Clrex,
     FpMovImm {
         ftype: u32,
         imm8: u32,
@@ -1141,6 +1150,11 @@ pub fn decode(word: u32) -> Result<Decoded, DecodeError> {
         return Ok(Decoded::Hint);
     }
 
+    // CLREX (exact word; would otherwise match the barrier mask).
+    if word == 0xD503_305F {
+        return Ok(Decoded::Clrex);
+    }
+
     // Barrier space (DMB/DSB/ISB, CRn=0011): decoded distinctly
     // from Hint; lowered as nop only under the current
     // single-threaded model (see Decoded::Barrier).
@@ -1224,7 +1238,13 @@ pub fn decode(word: u32) -> Result<Decoded, DecodeError> {
         });
     }
 
-    // Load/store exclusive & CAS: size 001000 o2 L o1 Rs o0 Rt2 Rn Rt
+    // Load/store exclusive & CAS family: size 001000 o2 L o1 Rs o0 Rt2 Rn Rt
+    // Classification per DDI0487 (Cycle 18):
+    // - o1=1,o2=1: CAS family (CASB/CASH/CAS by size); Rt2 must be 11111.
+    // - o1=1,o2=0,Rt2=11111: CASP (bit31=0 i.e. size_log2<2; Rs/Rt even).
+    // - o1=1,o2=0,Rt2!=11111: LDXP/STXP pair; size 10 = 32-bit elements,
+    //   size 11 = 64-bit elements; size 00/01 reserved.
+    // - o1=0,o2=0: LDXR/STXR single. o1=0,o2=1: reserved.
     if word >> 24 & 0x3F == 0x08 {
         let size_log2 = word >> 30;
         let o2 = word >> 23 & 1 == 1;
@@ -1232,23 +1252,35 @@ pub fn decode(word: u32) -> Result<Decoded, DecodeError> {
         let o1 = word >> 21 & 1 == 1;
         let rs = ((word >> 16) & 0x1F) as u8;
         let rt2 = ((word >> 10) & 0x1F) as u8;
-        let cas_pair = o2 && o1 && rt2 != 31;
-        let cas = o2 && o1 && rs != 31 && rt2 == 31;
-        let pair = !o2 && o1;
-        let access = if pair {
-            // Interpreter parity for pair access sizes.
-            match size_log2 {
-                0 => 4,
-                2 => 8,
-                _ => {
-                    return Err(DecodeError::Reserved {
-                        word,
-                        why: "load/store exclusive pair size encoding",
-                    });
-                }
+        let reserved = |why: &'static str| DecodeError::Reserved { word, why };
+        let (access, pair, cas, cas_pair, acq_rel) = if o1 && o2 {
+            if rt2 != 31 {
+                return Err(reserved("CAS encoding with Rt2 != 11111"));
             }
+            (1 << size_log2, false, true, false, false)
+        } else if o1 && rt2 == 31 {
+            if size_log2 >= 2 {
+                return Err(reserved("CASP encoding with size bit31 set"));
+            }
+            if rs % 2 == 1 || rd % 2 == 1 {
+                return Err(reserved("CASP with odd Rs/Rt register"));
+            }
+            (4 << size_log2, false, false, true, false)
+        } else if o1 {
+            let access = match size_log2 {
+                2 => 4,
+                3 => 8,
+                _ => return Err(reserved("load/store exclusive pair size encoding")),
+            };
+            (access, true, false, false, false)
+        } else if o2 {
+            // LDAR/STLR family: Rs and Rt2 fields are fixed 11111.
+            if rs != 31 || rt2 != 31 {
+                return Err(reserved("LDAR/STLR encoding with Rs/Rt2 != 11111"));
+            }
+            (1 << size_log2, false, false, false, true)
         } else {
-            1 << size_log2
+            (1 << size_log2, false, false, false, false)
         };
         return Ok(Decoded::Exclusive {
             access,
@@ -1256,6 +1288,7 @@ pub fn decode(word: u32) -> Result<Decoded, DecodeError> {
             pair,
             cas,
             cas_pair,
+            acq_rel,
             rs,
             rn,
             rt: rd,

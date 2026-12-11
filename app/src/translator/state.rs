@@ -20,12 +20,20 @@ pub struct GuestState {
     /// negative means exhausted. Appended last to keep offsets stable.
     /// `DynEngine::run` resets it from `EngineConfig::max_instructions`.
     pub budget_remaining: i64,
+    /// Exclusive-monitor reservation (Cycle 18): 0 = none, else
+    /// `(128-byte granule base) | 1` tagged. Per-guest-thread
+    /// (saved/restored with the thread context); cleared by CLREX,
+    /// successful STXR/STXP, and any guest-thread switch
+    /// (implementation-defined monitor policy, see
+    /// `docs/architecture/semantic-defects.md`).
+    pub excl_reservation: u64,
 }
 
 pub(super) const SP_DISP: i32 = std::mem::offset_of!(GuestState, sp) as i32;
 pub(super) const NZCV_DISP: i32 = std::mem::offset_of!(GuestState, nzcv) as i32;
 pub(super) const PC_DISP: i32 = std::mem::offset_of!(GuestState, pc) as i32;
 pub(super) const BUDGET_DISP: i32 = std::mem::offset_of!(GuestState, budget_remaining) as i32;
+pub(super) const EXCL_DISP: i32 = std::mem::offset_of!(GuestState, excl_reservation) as i32;
 
 pub(super) fn x_disp(reg: u8) -> i32 {
     (u32::from(reg) * 8) as i32

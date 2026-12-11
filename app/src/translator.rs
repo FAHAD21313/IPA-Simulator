@@ -527,6 +527,7 @@ fn translate_instr(
         | Decoded::Branch { .. }
         | Decoded::BranchReg { .. }
         | Decoded::Hint
+        | Decoded::Clrex
         | Decoded::Barrier => FlagClass::Neutral,
         _ => FlagClass::Clobberer,
     };
@@ -576,6 +577,17 @@ fn translate_instr(
     match d {
         Decoded::Hint => {
             buf.nop();
+            Ok(())
+        }
+        Decoded::Clrex => {
+            // Clear this thread's exclusive reservation (DDI0487).
+            buf.mov_imm(Reg::Rax, 0, OpSize::Q);
+            buf.mov_to(
+                Operand::Mem(Mem::new(STATE, EXCL_DISP)),
+                Reg::Rax,
+                OpSize::Q,
+            );
+            ctx.cache.invalidate_host(Reg::Rax);
             Ok(())
         }
         Decoded::Barrier => {
@@ -2117,22 +2129,53 @@ fn translate_instr(
             pair,
             cas,
             cas_pair,
+            acq_rel,
             rs,
             rn,
             rt,
             rt2,
         } => {
-            if cas_pair {
-                return Err(unsupported("CASP pair CAS in slice"));
-            }
-            // Single-threaded guest model (interpreter parity):
-            // exclusive stores always succeed (status register = 0);
-            // CAS performs a real compare-and-swap. Ordering bits
-            // (acquire/release) are no-ops.
+            // Cycle-18 spec semantics (DDI0487): CAS/CASP compare
+            // Rs(/Rs+1), conditionally store Rt(/Rt+1), and write the
+            // loaded value back to **Rs** (zero-extended); Rt is not
+            // written. Load-exclusive sets this thread's reservation
+            // (128-byte granule, tagged |1); store-exclusive succeeds
+            // only while it still matches, else stores nothing and
+            // reports status 1. Acquire/release bits are no-ops under
+            // cooperative scheduling on one host thread.
             ctx.cache.invalidate();
             load_guest_c(buf, &mut ctx.cache, Reg::Rax, rn, true);
-            let footprint = if pair { access * 2 } else { access };
+            let footprint = if pair || cas_pair { access * 2 } else { access };
             emit_bounds_check(buf, ctx, pc, idx, footprint as u64);
+            // Rax still holds the guest address here (transform below).
+            if load && !cas && !cas_pair && !acq_rel {
+                buf.mov_reg(Reg::R10, Operand::Reg(Reg::Rax), OpSize::Q);
+                buf.alu_imm(AluOp::And, Reg::R10, -128, OpSize::Q);
+                buf.alu_imm(AluOp::Add, Reg::R10, 1, OpSize::Q);
+                buf.mov_to(
+                    Operand::Mem(Mem::new(STATE, EXCL_DISP)),
+                    Reg::R10,
+                    OpSize::Q,
+                );
+            }
+            let store_excl = !load && !cas && !cas_pair && !acq_rel;
+            let excl_fail = store_excl.then(|| ctx.fresh_label());
+            let excl_done = store_excl.then(|| ctx.fresh_label());
+            if let Some(fail_label) = excl_fail {
+                buf.mov_from(
+                    Reg::R10,
+                    Operand::Mem(Mem::new(STATE, EXCL_DISP)),
+                    OpSize::Q,
+                );
+                buf.test_reg(Operand::Reg(Reg::R10), Reg::R10, OpSize::Q);
+                buf.jcc_label(Cc::E, fail_label);
+                buf.mov_reg(Reg::R11, Operand::Reg(Reg::Rax), OpSize::Q);
+                buf.alu_imm(AluOp::And, Reg::R11, -128, OpSize::Q);
+                buf.mov_reg(Reg::R9, Operand::Reg(Reg::R10), OpSize::Q);
+                buf.alu_imm(AluOp::And, Reg::R9, -2, OpSize::Q);
+                buf.alu_reg(AluOp::Cmp, Operand::Reg(Reg::R9), Reg::R11, OpSize::Q);
+                buf.jcc_label(Cc::Ne, fail_label);
+            }
             buf.alu_reg(AluOp::Sub, Operand::Reg(Reg::Rax), MEM_VA, OpSize::Q);
             buf.alu_reg(AluOp::Add, Operand::Reg(Reg::Rax), MEM_BASE, OpSize::Q);
             ctx.cache.invalidate_host(Reg::Rax);
@@ -2149,7 +2192,21 @@ fn translate_instr(
                 2 => buf.movzx(dst, op, OpSize::W),
                 _ => buf.mov_from(dst, op, size),
             };
-            if cas {
+            if acq_rel {
+                // LDAR/STLR: plain load/store, no reservation/status.
+                if load {
+                    load_to(buf, Reg::Rcx, addr);
+                    store_guest(buf, Reg::Rcx, rt, false);
+                    if rt != 31 {
+                        ctx.cache.note_store(rt, false, Reg::Rcx);
+                    } else {
+                        ctx.cache.invalidate_host(Reg::Rcx);
+                    }
+                } else {
+                    load_guest_c(buf, &mut ctx.cache, Reg::Rcx, rt, false);
+                    buf.mov_to(addr, Reg::Rcx, size);
+                }
+            } else if cas {
                 load_to(buf, Reg::Rcx, addr);
                 load_guest_c(buf, &mut ctx.cache, Reg::Rdx, rs, false);
                 if access < 8 {
@@ -2162,11 +2219,44 @@ fn translate_instr(
                 load_guest_c(buf, &mut ctx.cache, Reg::Rdx, rt, false);
                 buf.mov_to(addr, Reg::Rdx, size);
                 buf.mark_label(done_label);
-                store_guest(buf, Reg::Rcx, rt, false);
-                if rt != 31 {
-                    ctx.cache.note_store(rt, false, Reg::Rcx);
+                // Loaded value goes back to Rs (DDI0487), not Rt.
+                store_guest(buf, Reg::Rcx, rs, false);
+                if rs != 31 {
+                    ctx.cache.note_store(rs, false, Reg::Rcx);
                 } else {
                     ctx.cache.invalidate_host(Reg::Rcx);
+                }
+            } else if cas_pair {
+                load_to(buf, Reg::Rcx, addr);
+                load_to(buf, Reg::R8, addr2);
+                load_guest_c(buf, &mut ctx.cache, Reg::Rdx, rs, false);
+                load_guest_c(buf, &mut ctx.cache, Reg::R9, rs + 1, false);
+                if access < 8 {
+                    let mask = (1u64 << (access * 8)) - 1;
+                    buf.alu_imm(AluOp::And, Reg::Rdx, mask as i64, OpSize::Q);
+                    buf.alu_imm(AluOp::And, Reg::R9, mask as i64, OpSize::Q);
+                }
+                let done_label = ctx.fresh_label();
+                buf.alu_reg(AluOp::Cmp, Operand::Reg(Reg::Rcx), Reg::Rdx, OpSize::Q);
+                buf.jcc_label(Cc::Ne, done_label);
+                buf.alu_reg(AluOp::Cmp, Operand::Reg(Reg::R8), Reg::R9, OpSize::Q);
+                buf.jcc_label(Cc::Ne, done_label);
+                load_guest_c(buf, &mut ctx.cache, Reg::R10, rt, false);
+                buf.mov_to(addr, Reg::R10, size);
+                load_guest_c(buf, &mut ctx.cache, Reg::R11, rt + 1, false);
+                buf.mov_to(addr2, Reg::R11, size);
+                buf.mark_label(done_label);
+                store_guest(buf, Reg::Rcx, rs, false);
+                if rs != 31 {
+                    ctx.cache.note_store(rs, false, Reg::Rcx);
+                } else {
+                    ctx.cache.invalidate_host(Reg::Rcx);
+                }
+                store_guest(buf, Reg::R8, rs + 1, false);
+                if rs + 1 != 31 {
+                    ctx.cache.note_store(rs + 1, false, Reg::R8);
+                } else {
+                    ctx.cache.invalidate_host(Reg::R8);
                 }
             } else if load {
                 load_to(buf, Reg::Rcx, addr);
@@ -2188,6 +2278,14 @@ fn translate_instr(
                     }
                 }
             } else {
+                // Successful store-exclusive (gate above matched):
+                // clear the reservation, then store, status = 0.
+                buf.mov_imm(Reg::R10, 0, OpSize::Q);
+                buf.mov_to(
+                    Operand::Mem(Mem::new(STATE, EXCL_DISP)),
+                    Reg::R10,
+                    OpSize::Q,
+                );
                 load_guest_c(buf, &mut ctx.cache, Reg::Rcx, rt, false);
                 buf.mov_to(addr, Reg::Rcx, size);
                 if pair {
@@ -2196,6 +2294,15 @@ fn translate_instr(
                 }
                 buf.alu_reg(AluOp::Xor, Operand::Reg(Reg::Rcx), Reg::Rcx, OpSize::Q);
                 store_guest(buf, Reg::Rcx, rs, false);
+                ctx.cache.invalidate_host(Reg::Rcx);
+            }
+            if let (Some(fail_label), Some(done_label)) = (excl_fail, excl_done) {
+                buf.jmp_label(done_label);
+                buf.mark_label(fail_label);
+                buf.mov_imm(Reg::Rcx, 1, OpSize::Q);
+                store_guest(buf, Reg::Rcx, rs, false);
+                ctx.cache.invalidate_host(Reg::Rcx);
+                buf.mark_label(done_label);
             }
             Ok(())
         }

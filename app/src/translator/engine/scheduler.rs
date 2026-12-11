@@ -22,8 +22,15 @@ impl DynEngine {
     /// Save the live CPU/callback context into the current
     /// thread's slot (swap semantics with load below).
     fn save_ctx(&mut self, state: &GuestState) {
+        // Exclusive-monitor policy (Cycle 18): a guest-thread
+        // switch clears reservations (implementation-defined
+        // spurious-failure allowance in DDI0487; also covers
+        // cross-thread interfering stores deterministically
+        // under cooperative scheduling).
+        let mut saved = state.clone();
+        saved.excl_reservation = 0;
         let ctx = ThreadCtx {
-            state: state.clone(),
+            state: saved,
             callbacks: std::mem::take(&mut self.callback_stack),
             ui_launch: self.ui_launch.take(),
         };
@@ -51,6 +58,7 @@ impl DynEngine {
             self.callback_stack = vec![(0, THREAD_EXIT_MARKER)];
             self.ui_launch = None;
         }
+        state.excl_reservation = 0;
         if let Some(code) = self.ctx.image.take_resume_code(handle) {
             state.x[0] = code;
         }

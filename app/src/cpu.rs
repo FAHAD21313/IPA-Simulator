@@ -135,6 +135,10 @@ pub struct Interpreter {
     thread_ctxs: std::collections::BTreeMap<u64, InterpCtx>,
     /// Currently loaded guest thread handle (0 = main).
     current_handle: u64,
+    /// Exclusive-monitor reservation granule (128-byte aligned
+    /// base) for the loaded thread; cleared by CLREX, successful
+    /// STXR/STXP, and any guest-thread switch (Cycle 18 policy).
+    excl_reservation: Option<u64>,
 }
 
 /// Saved execution context of a suspended guest thread
@@ -150,6 +154,7 @@ struct InterpCtx {
     c: bool,
     v: bool,
     host_frames: Vec<HostCallFrame>,
+    excl_reservation: Option<u64>,
 }
 
 fn sign_extend(value: u64, bits: u32) -> i64 {
@@ -250,6 +255,7 @@ impl Interpreter {
             instruction_limit: INSTRUCTION_LIMIT,
             thread_ctxs: std::collections::BTreeMap::new(),
             current_handle: 0,
+            excl_reservation: None,
         }
     }
 
@@ -716,9 +722,13 @@ impl Interpreter {
             return Ok(());
         }
 
-        // Load/store exclusive, acquire/release, and CAS family.
-        // Single-threaded guest model: ordering bits are no-ops, exclusive
-        // stores always succeed (status 0), CAS is a real compare-and-swap.
+        // Load/store exclusive, acquire/release, and CAS family
+        // (DDI0487; Cycle-18 spec semantics). Ordering bits are
+        // no-ops under cooperative scheduling on one host thread.
+        // Exclusive monitor: per-thread reservation over a
+        // 128-byte granule, cleared by CLREX, successful
+        // STXR/STXP, and any guest-thread switch (scheduler;
+        // implementation-defined spurious-failure allowance).
         if word >> 24 & 0x3F == 0x08 {
             let size = word >> 30;
             let o2 = word >> 23 & 1 == 1;
@@ -729,7 +739,11 @@ impl Interpreter {
             let rn = (word >> 5) & 0x1F;
             let rt = word & 0x1F;
             let base = self.reg_sp(rn);
-            if o2 && o1 && rs != 31 && rt2 == 31 {
+            if o1 && o2 {
+                // CAS family: Rt2 must be 11111 (else reserved).
+                if rt2 != 31 {
+                    return Err(Self::unsupported(word, cur));
+                }
                 let nbytes = 1usize << size;
                 let old = self.load_int(cur, base, nbytes)?;
                 let mask = if nbytes >= 8 {
@@ -737,42 +751,89 @@ impl Interpreter {
                 } else {
                     (1u64 << (nbytes * 8)) - 1
                 };
+                let desired = self.reg_zr(rt);
                 if old == self.reg_zr(rs) & mask {
-                    self.store_int(cur, base, nbytes, self.reg_zr(rt))?;
+                    self.store_int(cur, base, nbytes, desired)?;
                 }
-                self.set_reg_zr(rt, old);
+                // Loaded value returns in Rs (zero-extended); Rt untouched.
+                self.set_reg_zr(rs, old);
                 return Ok(());
             }
-            if o2 && rt2 != 31 {
-                // CASP (pair CAS) is not implemented; fail loudly.
-                return Err(Self::unsupported(word, cur));
+            if o1 && rt2 == 31 {
+                // CASP: bit31=0 (size<2), Rs/Rt even (else reserved).
+                if size >= 2 || rs % 2 == 1 || rt % 2 == 1 {
+                    return Err(Self::unsupported(word, cur));
+                }
+                let elem = 4usize << size;
+                let mask = if elem >= 8 {
+                    u64::MAX
+                } else {
+                    (1u64 << (elem * 8)) - 1
+                };
+                let old_lo = self.load_int(cur, base, elem)?;
+                let old_hi = self.load_int(cur, base.wrapping_add(elem as u64), elem)?;
+                let exp = (self.reg_zr(rs) & mask, self.reg_zr(rs + 1) & mask);
+                let des = (self.reg_zr(rt), self.reg_zr(rt + 1));
+                if old_lo == exp.0 && old_hi == exp.1 {
+                    self.store_int(cur, base, elem, des.0)?;
+                    self.store_int(cur, base.wrapping_add(elem as u64), elem, des.1)?;
+                }
+                self.set_reg_zr(rs, old_lo);
+                self.set_reg_zr(rs + 1, old_hi);
+                return Ok(());
             }
-            let pair = !o2 && o1;
+            if o2 {
+                // LDAR/STLR family (o1=0 here): Rs/Rt2 fixed 11111;
+                // plain load/store, no reservation or status.
+                if rs != 31 || rt2 != 31 {
+                    return Err(Self::unsupported(word, cur));
+                }
+                let access = 1usize << size;
+                if load {
+                    let v = self.load_int(cur, base, access)?;
+                    self.set_reg_zr(rt, v);
+                } else {
+                    let v = self.reg_zr(rt);
+                    self.store_int(cur, base, access, v)?;
+                }
+                return Ok(());
+            }
+            let pair = o1;
             let access: usize = if pair {
                 match size {
-                    0 => 4,
-                    2 => 8,
+                    2 => 4,
+                    3 => 8,
                     _ => return Err(Self::unsupported(word, cur)),
                 }
             } else {
                 1usize << size
             };
+            let granule = base & !0x7Fu64;
             if load {
                 let v1 = self.load_int(cur, base, access)?;
+                let v2 = if pair {
+                    self.load_int(cur, base.wrapping_add(access as u64), access)?
+                } else {
+                    0
+                };
+                self.excl_reservation = Some(granule);
                 if pair {
-                    let v2 = self.load_int(cur, base.wrapping_add(access as u64), access)?;
                     self.set_reg_zr(rt2, v2);
                 }
                 self.set_reg_zr(rt, v1);
             } else {
-                let v1 = self.reg_zr(rt);
-                let v2 = self.reg_zr(rt2);
-                self.store_int(cur, base, access, v1)?;
-                if pair {
-                    self.store_int(cur, base.wrapping_add(access as u64), access, v2)?;
+                let success = self.excl_reservation == Some(granule);
+                if success {
+                    self.excl_reservation = None;
+                    let v1 = self.reg_zr(rt);
+                    self.store_int(cur, base, access, v1)?;
+                    if pair {
+                        let v2 = self.reg_zr(rt2);
+                        self.store_int(cur, base.wrapping_add(access as u64), access, v2)?;
+                    }
                 }
                 if rs != 31 {
-                    self.set_reg_zr(rs, 0);
+                    self.set_reg_zr(rs, u64::from(!success));
                 }
             }
             return Ok(());
@@ -1928,6 +1989,12 @@ impl Interpreter {
                 self.vec_regs[rd as usize] = out;
                 return Ok(());
             }
+        }
+
+        // CLREX: clear this thread's exclusive reservation.
+        if word == 0xD503_305F {
+            self.excl_reservation = None;
+            return Ok(());
         }
 
         // Hint space (NOP/YIELD/WFE/WFI/SEV/SEVL/DGH/DBG/BTI/

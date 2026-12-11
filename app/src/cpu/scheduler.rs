@@ -29,6 +29,9 @@ impl Interpreter {
             c: self.c,
             v: self.v,
             host_frames: std::mem::take(&mut self.host_frames),
+            // Switch clears exclusive reservations (Cycle-18
+            // monitor policy; mirrors engine save_ctx).
+            excl_reservation: None,
         };
         self.thread_ctxs.insert(self.current_handle, ctx);
     }
@@ -48,6 +51,7 @@ impl Interpreter {
             self.c = ctx.c;
             self.v = ctx.v;
             self.host_frames = ctx.host_frames;
+            self.excl_reservation = ctx.excl_reservation;
         } else {
             let info = self.image.thread_info(handle);
             self.x = [0; 31];
@@ -72,6 +76,7 @@ impl Interpreter {
                 completion: FrameCompletion::ThreadExit,
             }];
         }
+        self.excl_reservation = None;
         if let Some(code) = self.image.take_resume_code(handle) {
             self.x[0] = code;
         }
