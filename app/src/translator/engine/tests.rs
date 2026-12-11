@@ -1873,3 +1873,101 @@ fn adds_extended_rn_is_sp_including_flags_form() {
     // Second instruction compared SP (stack_top) with 0x10 -> not zero.
     assert_eq!(img.memory.read_u64(cell + 8).expect("cmp"), 0xBB);
 }
+
+fn adc_word(sf: bool, sub: bool, s: bool, rm: u32, rn: u32, rd: u32) -> u32 {
+    (u32::from(sf) << 31)
+        | (u32::from(sub) << 30)
+        | (u32::from(s) << 29)
+        | (0xD0 << 21)
+        | (rm << 16)
+        | (rn << 5)
+        | rd
+}
+
+#[test]
+fn adc_consumes_carry_from_preceding_adds() {
+    // ADDS WZR, W1(=0xFFFFFFFF), #1 sets C=1 (and Z=1); ADC then
+    // computes W2 + W3 + C = 5 + 7 + 1 = 13.
+    let w = vec![
+        synth::movz(false, 0xFFFF, 0, 1),
+        synth::movk(false, 0xFFFF, 1, 1),
+        synth::add_sub_imm(false, false, true, 1, false, 1, 31),
+        synth::movz(false, 5, 0, 2),
+        synth::movz(false, 7, 0, 3),
+        adc_word(false, false, false, 3, 2, 4),
+        str_x(4, 0, 0),
+        synth::ret(),
+    ];
+    let (mut image, entry) = image_from_words(&w);
+    let cell = image.host_malloc(32);
+    let mut engine = DynEngine::new(image).expect("engine");
+    let mut st = GuestState::default();
+    st.x[0] = cell;
+    let _ = engine.run(entry, &mut st);
+    let img = &engine.ctx().image;
+    assert_eq!(img.memory.read_u64(cell).expect("adc"), 13);
+}
+
+#[test]
+fn adcs_carry_out_visible_to_csel() {
+    // ADCS with C-in=1: MAX + MAX + 1 wraps to 0xFFFF...FE with
+    // C=1,Z=0,N=1. CSEL CS picks the carry marker.
+    let mut w = vec![];
+    w.extend(mov64(2, u64::MAX));
+    w.extend(mov64(3, u64::MAX));
+    w.push(synth::add_sub_imm(true, false, true, 1, false, 2, 31));
+    w.push(adc_word(true, false, true, 3, 2, 4));
+    w.push(synth::movz(true, 0x111, 0, 6));
+    w.push(synth::movz(true, 0x222, 0, 7));
+    w.push(synth::csel(true, 0, 0, 7, 2, 6, 5));
+    w.push(str_x(4, 0, 0));
+    w.push(str_x(5, 0, 8));
+    w.push(synth::ret());
+    let (mut image, entry) = image_from_words(&w);
+    let cell = image.host_malloc(32);
+    let mut engine = DynEngine::new(image).expect("engine");
+    let mut st = GuestState::default();
+    st.x[0] = cell;
+    let _ = engine.run(entry, &mut st);
+    let img = &engine.ctx().image;
+    // MAX + MAX + C(1) = 2^65 - 1 -> low64 = MAX, carry-out 1.
+    assert_eq!(img.memory.read_u64(cell).expect("adcs"), u64::MAX);
+    assert_eq!(img.memory.read_u64(cell + 8).expect("sel"), 0x111);
+}
+
+#[test]
+fn sbc_subtracts_borrow_when_carry_clear() {
+    // SUBS XZR, XZR, #1 sets C=0 (borrow). SBC computes
+    // Rn - Rm - (1-C): 10 - 3 - 1 = 6.
+    // Then with C=1 (ADDS overflow): SBCS 3 - 10 - 0 = -7, C=0,
+    // so CSEL CS falls through to the no-carry marker.
+    let mut w = vec![
+        synth::movz(true, 0, 0, 1),
+        synth::add_sub_imm(true, true, true, 1, false, 1, 31),
+        synth::movz(true, 10, 0, 2),
+        synth::movz(true, 3, 0, 3),
+        adc_word(true, true, false, 3, 2, 4),
+        str_x(4, 0, 0),
+    ];
+    w.extend(mov64(1, u64::MAX));
+    w.push(synth::add_sub_imm(true, false, true, 1, false, 1, 31));
+    w.push(synth::movz(true, 3, 0, 2));
+    w.push(synth::movz(true, 10, 0, 3));
+    w.push(adc_word(true, true, true, 3, 2, 5));
+    w.push(synth::movz(true, 0x111, 0, 6));
+    w.push(synth::movz(true, 0x222, 0, 7));
+    w.push(synth::csel(true, 0, 0, 7, 2, 6, 8));
+    w.push(str_x(5, 0, 8));
+    w.push(str_x(8, 0, 16));
+    w.push(synth::ret());
+    let (mut image, entry) = image_from_words(&w);
+    let cell = image.host_malloc(32);
+    let mut engine = DynEngine::new(image).expect("engine");
+    let mut st = GuestState::default();
+    st.x[0] = cell;
+    let _ = engine.run(entry, &mut st);
+    let img = &engine.ctx().image;
+    assert_eq!(img.memory.read_u64(cell).expect("sbc"), 6);
+    assert_eq!(img.memory.read_u64(cell + 8).expect("sbcs"), u64::MAX - 6);
+    assert_eq!(img.memory.read_u64(cell + 16).expect("sel"), 0x222);
+}

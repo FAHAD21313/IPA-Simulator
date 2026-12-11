@@ -505,6 +505,11 @@ fn translate_instr(
         Decoded::AddSubImm {
             set_flags: true, ..
         } => FlagClass::Producer,
+        // ADC/SBC consume Carry as an input (and produce flags
+        // when set_flags): Consumer flushes any pending producer
+        // flags into state.nzcv before the arm reads C. Producer
+        // would drop the pending capture before the carry read.
+        Decoded::AddSubCarry { .. } => FlagClass::Consumer,
         Decoded::LogicalImm { opc: 3, .. } => FlagClass::Producer,
         Decoded::ShiftedReg {
             kind: ShiftKind::AddSub {
@@ -844,6 +849,55 @@ fn translate_instr(
             } else {
                 store_guest(buf, Reg::Rax, rd, true);
                 ctx.cache.note_store(rd, true, Reg::Rax);
+            }
+            Ok(())
+        }
+        Decoded::AddSubCarry {
+            sf,
+            sub,
+            set_flags,
+            rm,
+            rn,
+            rd,
+        } => {
+            // ADC: Rd = Rn + Rm + C. SBC: Rd = Rn - Rm - (1-C).
+            // Materialise NZCV first (carry input), then set host
+            // CF explicitly: ADC consumes CF=C; SBB consumes
+            // CF=borrow=(1-C). 32-bit ops zero-extend results.
+            ctx.flush_flags(buf);
+            load_guest_c(buf, &mut ctx.cache, Reg::Rax, rn, false);
+            load_guest_c(buf, &mut ctx.cache, Reg::Rcx, rm, false);
+            buf.mov_from(
+                Reg::Rdx,
+                Operand::Mem(Mem::new(STATE, NZCV_DISP)),
+                OpSize::Q,
+            );
+            buf.shift_imm(ShiftOp::Shr, Reg::Rdx, 1, OpSize::Q);
+            buf.alu_imm(AluOp::And, Reg::Rdx, 1, OpSize::Q);
+            if sub {
+                buf.alu_imm(AluOp::Xor, Reg::Rdx, 1, OpSize::Q);
+            }
+            ctx.cache.invalidate_host(Reg::Rdx);
+            let skip_label = ctx.fresh_label();
+            buf.test_reg(Operand::Reg(Reg::Rdx), Reg::Rdx, OpSize::Q);
+            buf.jcc_label(Cc::E, skip_label);
+            buf.emit(&[0xF9]); // STC: host CF = 1
+            buf.mark_label(skip_label);
+            buf.alu_reg(
+                if sub { AluOp::Sbb } else { AluOp::Adc },
+                Operand::Reg(Reg::Rax),
+                Reg::Rcx,
+                size(sf),
+            );
+            if set_flags {
+                // ARM C is inverted x86 CF for SBC (borrow), as for SUB.
+                ctx.flags_pending = Some(sub);
+            }
+            store_guest(buf, Reg::Rax, rd, false);
+            if rd != 31 {
+                ctx.cache.note_store(rd, false, Reg::Rax);
+            } else {
+                ctx.cache.invalidate_host(Reg::Rax);
             }
             Ok(())
         }

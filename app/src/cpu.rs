@@ -2890,6 +2890,59 @@ impl Interpreter {
             return Ok(());
         }
 
+        // ADC/SBC (add/subtract with carry): sf op S 11010000 Rm
+        // 000000 Rn Rd. Carry-in is PSTATE.C; SBC subtracts (1-C).
+        if word >> 21 & 0xFF == 0xD0 {
+            let sf = word >> 31 == 1;
+            let sub = word >> 30 & 1 == 1;
+            let setflags = word >> 29 & 1 == 1;
+            if (word >> 10) & 0x3F != 0 {
+                return Err(Self::unsupported(word, cur));
+            }
+            let rm = (word >> 16) & 0x1F;
+            let rn = (word >> 5) & 0x1F;
+            let rd = word & 0x1F;
+            let datasize = if sf { 64 } else { 32 };
+            let mask = width_mask(sf);
+            let a = self.reg_zr(rn) & mask;
+            let b = self.reg_zr(rm) & mask;
+            let carry = u64::from(self.c);
+            let to_signed = |v: u64| -> i128 {
+                if sf {
+                    v as i64 as i128
+                } else {
+                    v as u32 as i32 as i128
+                }
+            };
+            let limit = 1i128 << (datasize - 1);
+            let (result, carry_out, overflow) = if !sub {
+                let unsigned = a as u128 + b as u128 + carry as u128;
+                let signed = to_signed(a) + to_signed(b) + carry as i128;
+                (
+                    (unsigned as u64) & mask,
+                    unsigned > mask as u128,
+                    signed < -limit || signed >= limit,
+                )
+            } else {
+                let borrow = 1 - carry;
+                let unsigned = a as i128 - b as i128 - borrow as i128;
+                let signed = to_signed(a) - to_signed(b) - borrow as i128;
+                (
+                    (unsigned as u64) & mask,
+                    unsigned >= 0,
+                    signed < -limit || signed >= limit,
+                )
+            };
+            if setflags {
+                self.n = result >> (datasize - 1) & 1 == 1;
+                self.z = result == 0;
+                self.c = carry_out;
+                self.v = overflow;
+            }
+            self.set_reg_zr(rd, result);
+            return Ok(());
+        }
+
         // ADD/SUB extended register.
         if word & 0x1F00_0000 == 0x0B00_0000 && word >> 21 & 1 == 1 {
             let sf = word >> 31 == 1;
@@ -5268,5 +5321,51 @@ mod tests {
         interp.x[4] = 0x10;
         let _ = interp.run_trace(10000);
         assert_eq!(interp.image.memory.read_u64(cell).expect("sum"), top + 0x10);
+    }
+
+    #[test]
+    fn adc_sbc_carry_semantics_interpreter() {
+        use crate::arm64::synth;
+        use crate::macho::MachO;
+        fn adc_w(sub: bool, s: bool, rm: u32, rn: u32, rd: u32) -> u32 {
+            (1 << 31)
+                | (u32::from(sub) << 30)
+                | (u32::from(s) << 29)
+                | (0xD0 << 21)
+                | (rm << 16)
+                | (rn << 5)
+                | rd
+        }
+        // ADDS XZR,MAX,#1 -> C=1; ADC X4,X2,X3 = 5+7+1 = 13.
+        // SUBS XZR,XZR,#1 -> C=0; SBC X5,X2,X3 = 10-3-1 = 6 (with
+        // X2/X3 reloaded between; order kept linear below).
+        let w = vec![
+            synth::movz(true, 0xFFFF, 0, 1),
+            synth::movk(true, 0xFFFF, 1, 1),
+            synth::movk(true, 0xFFFF, 2, 1),
+            synth::movk(true, 0xFFFF, 3, 1),
+            synth::add_sub_imm(true, false, true, 1, false, 1, 31),
+            synth::movz(true, 5, 0, 2),
+            synth::movz(true, 7, 0, 3),
+            adc_w(false, false, 3, 2, 4),
+            synth::ldst_unsigned(3, 0, 0, 0, 4),
+            synth::movz(true, 0, 0, 1),
+            synth::add_sub_imm(true, true, true, 1, false, 1, 31),
+            synth::movz(true, 10, 0, 2),
+            synth::movz(true, 3, 0, 3),
+            adc_w(true, false, 3, 2, 5),
+            synth::ldst_unsigned(3, 0, 1, 0, 5),
+            synth::ret(),
+        ];
+        let macho =
+            MachO::parse(crate::translator::bench::synth_macho(&w), "synth").expect("synth macho");
+        let entry = macho.entry_point();
+        let mut image = crate::loader::load_images(&macho, "synth", &[]).expect("load synth");
+        let cell = image.host_malloc(32);
+        let mut interp = Interpreter::new(image, entry, None);
+        interp.x[0] = cell;
+        let _ = interp.run_trace(10000);
+        assert_eq!(interp.image.memory.read_u64(cell).expect("adc"), 13);
+        assert_eq!(interp.image.memory.read_u64(cell + 8).expect("sbc"), 6);
     }
 }

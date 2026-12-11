@@ -77,6 +77,16 @@ pub enum Decoded {
         rn: u8,
         rd: u8,
     },
+    /// ADC/ADCS/SBC/SBCS (add/subtract with carry): result is
+    /// Rn + Rm + C (ADC) or Rn - Rm - (1-C) (SBC), C = PSTATE.C.
+    AddSubCarry {
+        sf: bool,
+        sub: bool,
+        set_flags: bool,
+        rm: u8,
+        rn: u8,
+        rd: u8,
+    },
     LogicalImm {
         sf: bool,
         opc: u32,
@@ -587,6 +597,25 @@ pub fn decode(word: u32) -> Result<Decoded, DecodeError> {
             sf,
             opc,
             imm,
+            rn,
+            rd,
+        });
+    }
+
+    // ADC/SBC (with carry): sf op S 11010000 Rm 000000 Rn Rd.
+    // Bits[15:10] must be zero (reserved otherwise).
+    if (word >> 21) & 0xFF == 0xD0 {
+        if (word >> 10) & 0x3F != 0 {
+            return Err(DecodeError::Reserved {
+                word,
+                why: "ADC/SBC imm6 field must be zero",
+            });
+        }
+        return Ok(Decoded::AddSubCarry {
+            sf,
+            sub: word >> 30 & 1 == 1,
+            set_flags: word >> 29 & 1 == 1,
+            rm: ((word >> 16) & 0x1F) as u8,
             rn,
             rd,
         });
