@@ -2138,8 +2138,10 @@ impl Interpreter {
             return Ok(());
         }
 
-        // Barrier space (DMB/DSB/ISB): no-ops in the single-threaded
-        // model (no other thread can observe ordering).
+        // Barrier space (DMB/DSB/ISB): no-ops ONLY under the
+        // current single-threaded model (no other guest thread can
+        // observe reordering). Concurrent guest execution would
+        // require real barrier semantics (ARM DDI0487).
         if word & 0xFFFF_F01F == 0xD503_301F {
             return Ok(());
         }

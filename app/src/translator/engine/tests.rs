@@ -1174,22 +1174,25 @@ fn init_with_data_copies_bytes_and_length() {
 
 #[test]
 fn clock_gettime_accepts_darwin_monotonic_ids() {
-    // Regression: Darwin CLOCK_THREAD_CPUTIME_ID (8) returned -1,
+    // Regression: Darwin CLOCK_UPTIME_RAW (8) returned -1,
     // making Rust std's Timespec::new unwrap panic. Valid ids
-    // 0..=8 write a valid {sec>=0, 0<=nsec<1e9} timespec; unknown
-    // ids fail with errno EINVAL (22).
+    // are exactly Apple's enum {0, 4, 5, 6, 8, 9, 12, 16}
+    // (Libc sys/_time.h), writing a valid {sec>=0, 0<=nsec<1e9}
+    // timespec; other ids fail with errno EINVAL (22).
     let (mut image, _entry) = image_from_words(&[synth::ret()]);
     let tp = image.host_malloc(16);
-    for clk in [0u64, 3, 8] {
+    for clk in [0u64, 4, 5, 6, 8, 9, 12, 16] {
         assert_eq!(image.write_timespec(clk, tp), 0, "clk={clk}");
         let sec = image.memory.read_u64(tp).expect("sec") as i64;
         let nsec = image.memory.read_u64(tp + 8).expect("nsec");
         assert!(sec >= 0, "clk={clk} sec={sec}");
         assert!(nsec < 1_000_000_000, "clk={clk} nsec={nsec}");
     }
-    assert_eq!(image.write_timespec(99, tp), u64::MAX);
-    let cell = image.errno_ptr();
-    assert_eq!(image.memory.read_u64(cell).expect("errno"), 22);
+    for clk in [1u64, 2, 3, 7, 99] {
+        assert_eq!(image.write_timespec(clk, tp), u64::MAX, "clk={clk}");
+        let cell = image.errno_ptr();
+        assert_eq!(image.memory.read_u64(cell).expect("errno"), 22, "clk={clk}");
+    }
 }
 
 #[test]

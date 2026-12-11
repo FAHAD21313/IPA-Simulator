@@ -1054,3 +1054,44 @@ CFRunLoop/DispatchQueue.main/safeAreaInsets documentation).
   clock-id regressions), no new `unsafe`, zero
   `todo!`/`unimplemented!`, all TEMP traps stripped.
 
+## Cycle 12 - exact corruption trace at 0xb4cac0; clock enum; barrier distinction
+
+- First corrupting write isolated by interpreter watchpoint:
+  `str x8,[sp,#0x110]` at 0xb3e1ec stores the clone struct's
+  `+0x60` qword (tv_nsec u32 in low half, padding bytes
+  +0x64..+0x67 never written by the clone constructor -
+  watchpoint-proven zero in modelled stack) into the source
+  struct's `+0x50` field. The Thread-clone callee then
+  dereferences `+0x50` as an Arc counter pointer under the
+  RandomState-TLS-initialized branch (TLS descriptor
+  0xf25120, init flag byte at block+0x10 legitimately 1;
+  verified against dyld `threadLocalHelpers.s` and std
+  `thread/local.rs` lazy-init semantics).
+- Stack ownership verified: branch2 executes after frame
+  teardown (sp = entry-0x60), so its `[sp+0xc0]` stores are
+  the guest-intended in-place update of the builder struct
+  (x23 == sp+0xc0 by construction). On iOS the padding slot
+  contains UIKit-era stack leftovers forming a mapped
+  heap-like address (benign increment, no fault); modelled
+  stack slots above guest-main were never written (modelled
+  lifecycle pushes no guest frames), so the formed address
+  is the bare tv_nsec value and faults. This is a modelled
+  stack-history divergence in uninitialized-padding reads;
+  no fabricated fix was applied.
+- Clock model corrected to Apple's exact `clockid_t` enum
+  (Libc `sys/_time.h`): {0 REALTIME, 4 MONOTONIC_RAW,
+  5 MONOTONIC_RAW_APPROX, 6 MONOTONIC, 8 UPTIME_RAW,
+  9 UPTIME_RAW_APPROX, 12 PROCESS_CPUTIME_ID,
+  16 THREAD_CPUTIME_ID}; other ids fail with EINVAL.
+- DMB/DSB/ISB now decode as a distinct `Decoded::Barrier`
+  (translator + interpreter), lowered as nop only under the
+  current single-threaded execution model with the
+  limitation documented for any future concurrent guest
+  execution (ARM DDI0487).
+- Gates: fmt/clippy clean, `cargo test` 101/101, no new
+  `unsafe`, zero `todo!`/`unimplemented!`, TEMP traps
+  stripped. Parity unchanged: 56,723 calls in both backends
+  to the same fault pc 0x100b4cac0, `fallback_count 0`.
+  Next: modelled UIKit stack-history fidelity for std
+  thread creation, then the first genuine frame.
+

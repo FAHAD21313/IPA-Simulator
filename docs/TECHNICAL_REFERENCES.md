@@ -193,6 +193,26 @@ not simulated capabilities.
   THREAD_CPUTIME_ID), barrier encodings DMB/DSB/ISB
   (CRn=0011 hint space).
 
+## Cycle 12 references
+
+- Apple libpthread (apple-oss-distributions/libpthread):
+  per-thread stack/TLS allocation semantics consulted while
+  verifying stack-frame ownership and per-thread storage.
+- dyld `libdyld/threadLocalHelpers.s`: `__tlv_get_addr`
+  (arm64) - key at descriptor+8, offset at +12, per-thread
+  allocation via TPIDRRO_EL0 array, lazy
+  `ThreadLocalVariables::instantiateVariable` on first use;
+  fast thunk preserves all registers except x0/x16/x17.
+- Rust std `library/std/src/thread/local.rs`: `LocalKey`
+  lazy-initialization state layout consulted for the TLS
+  init-flag byte traced in the faulting path.
+- Libc `include/_time.h` `clockid_t` enum: REALTIME=0,
+  MONOTONIC_RAW=4, MONOTONIC_RAW_APPROX=5, MONOTONIC=6,
+  UPTIME_RAW=8, UPTIME_RAW_APPROX=9,
+  PROCESS_CPUTIME_ID=12, THREAD_CPUTIME_ID=16.
+- ARM A-profile A64 ISA (DDI0487): DMB/DSB/ISB barrier
+  semantics and encodings; CSINC pseudocode (cycle 11).
+
 ## Earlier cycles (still load-bearing)
 
 - Swift 6.0.3 `Metadata.h`/`ProtocolConformance.cpp` (witness

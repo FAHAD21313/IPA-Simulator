@@ -3919,21 +3919,21 @@ impl LoadedImage {
     }
 
     /// `clock_gettime(clk, tp)`: write {sec, nsec}; returns 0, or -1
-    /// (as u64::MAX) for an unknown clock id. REALTIME (0) is wall
-    /// time; monotonic-family ids use the load-relative monotonic
-    /// clock (process/thread CPU clocks approximate with the same
-    /// elapsed base in this single-threaded model).
+    /// (as u64::MAX, errno EINVAL) for an unknown clock id.
+    /// Darwin `clockid_t` enum (Libc `sys/_time.h`): REALTIME=0,
+    /// MONOTONIC_RAW=4, MONOTONIC_RAW_APPROX=5, MONOTONIC=6,
+    /// UPTIME_RAW=8, UPTIME_RAW_APPROX=9, PROCESS_CPUTIME_ID=12,
+    /// THREAD_CPUTIME_ID=16. REALTIME is wall time; the monotonic
+    /// family uses the load-relative monotonic clock (CPU-time
+    /// clocks approximate with the same elapsed base in this
+    /// single-threaded model).
     pub fn write_timespec(&mut self, clk: u64, tp: u64) -> u64 {
         if tp == 0 {
             return u64::MAX;
         }
         let (sec, nsec): (i64, u64) = match clk {
             0 => self.wall_clock(),
-            // Darwin clock ids 1..=8 (VIRTUAL, PROF, MONOTONIC,
-            // UPTIME_RAW, MONOTONIC_RAW, MONOTONIC_RAW_APPROX,
-            // PROCESS_CPUTIME_ID, THREAD_CPUTIME_ID): monotonic
-            // family in this single-threaded model.
-            1..=8 => {
+            4 | 5 | 6 | 8 | 9 | 12 | 16 => {
                 let ns = self.mach_time_ns();
                 ((ns / 1_000_000_000) as i64, ns % 1_000_000_000)
             }

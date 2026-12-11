@@ -476,7 +476,8 @@ fn translate_instr(
         | Decoded::Adr { imm: 0, .. }
         | Decoded::Branch { .. }
         | Decoded::BranchReg { .. }
-        | Decoded::Hint => FlagClass::Neutral,
+        | Decoded::Hint
+        | Decoded::Barrier => FlagClass::Neutral,
         _ => FlagClass::Clobberer,
     };
     // FP/SIMD arms use GPR scratch registers (rax/rcx/rdx/r8) as temps
@@ -524,6 +525,14 @@ fn translate_instr(
 
     match d {
         Decoded::Hint => {
+            buf.nop();
+            Ok(())
+        }
+        Decoded::Barrier => {
+            // DMB/DSB/ISB: nop ONLY under the current
+            // single-threaded execution model. Concurrent guest
+            // execution would require real barrier semantics
+            // (ARM DDI0487); do not reuse this lowering there.
             buf.nop();
             Ok(())
         }
