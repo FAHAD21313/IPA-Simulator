@@ -41,6 +41,117 @@ fn hello_stub_shape_movz_add_ret() {
 }
 
 #[test]
+fn dp1_source_ops_translate() {
+    // RBIT/REV/CLZ/CLS (DP1-source) lowering matches the reference.
+    // RBIT X0, X1 with X1 = 0x8001.
+    let words = [
+        synth::movz(true, 0x8001, 0, 1),
+        synth::dp1source(true, 0, 1, 0),
+        synth::ret(),
+    ];
+    let mut st = GuestState::default();
+    let mut mem = fresh_mem();
+    run(&words, &mut st, &mut mem);
+    assert_eq!(st.x[0], 0x8001_0000_0000_0000, "rbit64");
+    // CLZ W0, W1 with W1 = 0x10 -> 27.
+    let words = [
+        synth::movz(false, 0x10, 0, 1),
+        synth::dp1source(false, 4, 1, 0),
+        synth::ret(),
+    ];
+    let mut st = GuestState::default();
+    run(&words, &mut st, &mut mem);
+    assert_eq!(st.x[0], 27, "clz32");
+    // CLS W0, W1 with W1 = 0x8000_0000 (via movz+movk) -> 0.
+    let words = [
+        synth::movz(false, 0, 0, 1),
+        synth::movk(false, 0x8000, 1, 1),
+        synth::dp1source(false, 5, 1, 0),
+        synth::ret(),
+    ];
+    let mut st = GuestState::default();
+    run(&words, &mut st, &mut mem);
+    assert_eq!(st.x[0], 0, "cls32(INT_MIN)");
+    // REV16 X0, X1 with X1 = 0xAABBCCDD -> 0xBBAA_DDCC.
+    let words = [
+        synth::movz(true, 0xCCDD, 0, 1),
+        synth::movk(true, 0xAABB, 1, 1),
+        synth::dp1source(true, 1, 1, 0),
+        synth::ret(),
+    ];
+    let mut st = GuestState::default();
+    run(&words, &mut st, &mut mem);
+    assert_eq!(st.x[0], 0xBBAA_DDCC, "rev16");
+}
+
+/// Regression (Win64 callee-saved GPRs): translated blocks must preserve
+/// RSI/RDI across execution. FP compare lowering uses RSI as a GPR
+/// scratch register for absolute-value masks (`mov_imm rsi, ...` +
+/// `movq_gpr_xmm rsi, ...`); without prologue saves the dispatcher
+/// resumes with a corrupted RSI (observed as 0x8000.. from an FP
+/// bit pattern) and faults on its next indirect load.
+#[cfg(target_arch = "x86_64")]
+#[test]
+fn translated_block_preserves_callee_saved_rsi_rdi() {
+    use std::arch::asm;
+    // FCMP from the MobileVLCKit trig body (FpCompare lowering path).
+    let words = [0x9e67_0190, synth::ret()];
+    let mut st = GuestState::default();
+    st.v[2] = 0x3FF0_0000_0000_0000u128;
+    let mut mem = fresh_mem();
+    let mut out = [0u64; 2];
+    // SAFETY: asm only moves immediates into rsi/rdi and stores them back.
+    unsafe {
+        asm!(
+            "mov rsi, {v}",
+            "mov rdi, {w}",
+            v = in(reg) 0x1122_3344_5566_7788u64,
+            w = in(reg) 0x99AA_BBCC_DDEE_FF00u64,
+            out("rsi") _,
+            out("rdi") _
+        );
+    }
+    run(&words, &mut st, &mut mem);
+    // SAFETY: asm only reads rsi/rdi into the out array.
+    unsafe {
+        asm!(
+            "mov [{p}], rsi",
+            "mov [{p} + 8], rdi",
+            p = in(reg) out.as_mut_ptr(),
+            out("rsi") _,
+            out("rdi") _
+        );
+    }
+    assert_eq!(out[0], 0x1122_3344_5566_7788, "rsi preserved");
+    assert_eq!(out[1], 0x99AA_BBCC_DDEE_FF00, "rdi preserved");
+}
+
+#[test]
+fn bics_flags_and_inverted_operand() {
+    // Regression: logical shifted-register with N=1 (BIC/BICS) was
+    // undecodable. Word 0x6A35011F = `bics wzr, w8, w21`.
+    let movz = |imm: u32, rd: u32| 0x5280_0000u32 | (imm << 5) | rd;
+    let bics = 0x6A35_011Fu32;
+    let beq = |words: u32| 0x5400_0000u32 | (words << 5); // cond EQ
+    let mov_w0_w21 = 0x2A15_03E0u32; // orr w0, wzr, w21
+    for (fill, want) in [(0xFFu32, 0xFFu64), (0x0Fu32, 0u64)] {
+        let words = [
+            movz(0xFF, 8),
+            movz(fill, 21),
+            bics,
+            beq(2),
+            movz(0, 21),
+            mov_w0_w21,
+            synth::ret(),
+        ];
+        let mut st = GuestState::default();
+        let mut mem = fresh_mem();
+        run(&words, &mut st, &mut mem);
+        assert_eq!(st.x[0], want, "fill={fill:#x}");
+    }
+}
+
+#[test]
 fn loop_sum_with_cbnz() {
     let words = [
         synth::movz(true, 0, 0, 0),

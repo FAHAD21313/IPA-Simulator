@@ -172,6 +172,37 @@ pub fn sdiv(a: u64, b: u64, sf: bool) -> u64 {
     }
 }
 
+/// Data-processing 1-source (RBIT/REV/CLZ/CLS) at the active width.
+/// Returns None for reserved opcode/width combinations.
+pub fn dp1_source(opcode: u32, sf: bool, value: u64) -> Option<u64> {
+    if sf {
+        Some(match opcode {
+            0 => value.reverse_bits(),
+            1 => ((value & 0x00FF_00FF_00FF_00FF) << 8) | ((value >> 8) & 0x00FF_00FF_00FF_00FF),
+            3 => value.swap_bytes(),
+            4 => u64::from(value.leading_zeros()),
+            5 => {
+                let y = value ^ ((value as i64 >> 63) as u64);
+                u64::from(y.leading_zeros() - 1)
+            }
+            _ => return None,
+        })
+    } else {
+        let v = value as u32;
+        Some(match opcode {
+            0 => u64::from(v.reverse_bits()),
+            1 => u64::from(((v & 0x00FF_00FF) << 8) | ((v >> 8) & 0x00FF_00FF)),
+            2 => u64::from(v.swap_bytes()),
+            4 => u64::from(v.leading_zeros()),
+            5 => {
+                let y = v ^ (((v as i32) >> 31) as u32);
+                u64::from(y.leading_zeros() - 1)
+            }
+            _ => return None,
+        })
+    }
+}
+
 /// High 64 bits of the signed 128-bit product (SMULH).
 pub fn smulh(a: u64, b: u64) -> u64 {
     let prod = (a as i64 as i128) * (b as i64 as i128);

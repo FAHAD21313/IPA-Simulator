@@ -26,8 +26,9 @@ pub enum MovKind {
 pub enum ShiftKind {
     /// ADD/SUB shifted register (`sub` selects).
     AddSub { sub: bool, set_flags: bool },
-    /// Logical shifted register: opc 0=AND 1=ORR 2=EOR 3=ANDS.
-    Logical { opc: u32 },
+    /// Logical shifted register: opc 0=AND 1=ORR 2=EOR 3=ANDS;
+    /// `inv` is the N bit (BIC/ORN/EON/BICS invert the shifted Rm).
+    Logical { opc: u32, inv: bool },
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -226,6 +227,14 @@ pub enum Decoded {
         sf: bool,
         opcode: u32,
         rm: u8,
+        rn: u8,
+        rd: u8,
+    },
+    /// Data-processing 1-source (RBIT/REV/CLZ/CLS): opcodes
+    /// 0=RBIT 1=REV16 2=REV32 3=REV64 4=CLZ 5=CLS.
+    Dp1Source {
+        sf: bool,
+        opcode: u32,
         rn: u8,
         rd: u8,
     },
@@ -593,7 +602,7 @@ pub fn decode(word: u32) -> Result<Decoded, DecodeError> {
     }
 
     // Logical shifted register: sf opc(2) 01010 shift N Rm imm6 Rn Rd
-    if (word >> 24) & 0x1F == 0b01010 && word >> 21 & 1 == 0 {
+    if (word >> 24) & 0x1F == 0b01010 {
         let shift_type = (word >> 22) & 0x3;
         let imm6 = (word >> 10) & 0x3F;
         if !sf && imm6 >= 32 {
@@ -606,6 +615,7 @@ pub fn decode(word: u32) -> Result<Decoded, DecodeError> {
             sf,
             kind: ShiftKind::Logical {
                 opc: (word >> 29) & 0x3,
+                inv: word >> 21 & 1 == 1,
             },
             shift_type,
             imm6,
@@ -679,6 +689,23 @@ pub fn decode(word: u32) -> Result<Decoded, DecodeError> {
             nzcv_imm: word & 0xF,
             rn,
         });
+    }
+
+    // Data-processing 1-source: sf 1 0 11010110 Rm(=0) opcode Rn Rd
+    // (RBIT/REV/CLZ/CLS). Checked before the 2-source form (bit 30 set).
+    if word & 0x7FE0_0000 == 0x5AC0_0000 {
+        let opcode = (word >> 10) & 0x3F;
+        if (word >> 16) & 0x1F != 0
+            || !(0..=5).contains(&opcode)
+            || (opcode == 2 && sf)
+            || (opcode == 3 && !sf)
+        {
+            return Err(DecodeError::Reserved {
+                word,
+                why: "invalid DP1-source encoding",
+            });
+        }
+        return Ok(Decoded::Dp1Source { sf, opcode, rn, rd });
     }
 
     // Data-processing 2-source: sf 0 0 11010110 Rm opcode Rn Rd
@@ -1416,6 +1443,13 @@ pub(crate) mod synth {
             | (u32::from(sf) << 22)
             | ((immr & 0x3F) << 16)
             | ((imms & 0x3F) << 10)
+            | ((rn & 0x1F) << 5)
+            | (rd & 0x1F)
+    }
+    pub fn dp1source(sf: bool, opcode: u32, rn: u32, rd: u32) -> u32 {
+        (u32::from(sf) << 31)
+            | 0x5AC0_0000
+            | ((opcode & 0x3F) << 10)
             | ((rn & 0x1F) << 5)
             | (rd & 0x1F)
     }

@@ -55,6 +55,7 @@ struct HostCallFrame {
 enum FrameCompletion {
     ShowWindow,
     DispatchOnceToken(u64),
+    PthreadOnce,
     UiTick,
     RunInMode,
     InitDone,
@@ -2376,6 +2377,24 @@ impl Interpreter {
             return Ok(());
         }
 
+        // Data-processing (1-source): RBIT/REV/CLZ/CLS.
+        if word & 0x7FE0_0000 == 0x5AC0_0000 {
+            let sf = word >> 31 == 1;
+            let opcode = (word >> 10) & 0x3F;
+            let rn = (word >> 5) & 0x1F;
+            let rd = word & 0x1F;
+            if (word >> 16) & 0x1F != 0 {
+                return Err(Self::unsupported(word, cur));
+            }
+            match crate::isa::dp1_source(opcode, sf, self.reg_zr(rn)) {
+                Some(result) => {
+                    self.set_reg_zr(rd, result & width_mask(sf));
+                    return Ok(());
+                }
+                None => return Err(Self::unsupported(word, cur)),
+            }
+        }
+
         // Data-processing (2-source): UDIV/SDIV and variable shifts.
         if word & 0x7FE0_0000 == 0x1AC0_0000 {
             let sf = word >> 31 == 1;
@@ -2801,6 +2820,9 @@ impl CpuBackend for Interpreter {
                     self.c = frame.saved_c;
                     self.v = frame.saved_v;
                     self.pc = frame.saved_pc;
+                    if matches!(frame.completion, FrameCompletion::PthreadOnce) {
+                        self.x[0] = 0;
+                    }
                 }
                 continue;
             }
@@ -2965,6 +2987,11 @@ impl CpuBackend for Interpreter {
                             // kCFRunLoopRunHandledSource (4).
                             self.x[0] = 4;
                         }
+                        FrameCompletion::PthreadOnce => {
+                            // __state was set before the jump; the
+                            // modelled call returns 0.
+                            self.x[0] = 0;
+                        }
                         FrameCompletion::DispatchOnceToken(token) => {
                             if self.image.memory.write_u64(token, u64::MAX).is_err() {
                                 let err = self.fault(frame.saved_pc, token);
@@ -3127,6 +3154,49 @@ impl CpuBackend for Interpreter {
                                     jumped = true;
                                 }
                             }
+                        } else if action_symbol == "_pthread_once" {
+                            // Darwin pthread_once_t __state byte at +8:
+                            // run the guest init routine exactly once.
+                            match self.image.memory.read_bytes(regs[0] + 8, 1) {
+                                Err(f) => {
+                                    let err = self.fault(branch_pc, f.addr);
+                                    return outcome(
+                                        events,
+                                        TraceStop::MemoryFault,
+                                        self.executed,
+                                        Some(err),
+                                    );
+                                }
+                                Ok(b) if b[0] != 0 || regs[1] == 0 => {
+                                    self.x[0] = 0;
+                                }
+                                Ok(_) => {
+                                    if let Err(f) = self.image.memory.write_bytes(regs[0] + 8, &[1])
+                                    {
+                                        let err = self.fault(branch_pc, f.addr);
+                                        return outcome(
+                                            events,
+                                            TraceStop::MemoryFault,
+                                            self.executed,
+                                            Some(err),
+                                        );
+                                    }
+                                    self.host_frames.push(HostCallFrame {
+                                        saved_x: self.x,
+                                        saved_sp: self.sp,
+                                        saved_n: self.n,
+                                        saved_z: self.z,
+                                        saved_c: self.c,
+                                        saved_v: self.v,
+                                        saved_pc: lr,
+                                        sentinel: 0,
+                                        completion: FrameCompletion::PthreadOnce,
+                                    });
+                                    self.x[30] = 0;
+                                    self.pc = regs[1];
+                                    jumped = true;
+                                }
+                            }
                         } else if matches!(
                             action_symbol.as_str(),
                             "_dispatch_async"
@@ -3183,7 +3253,32 @@ impl CpuBackend for Interpreter {
                             }
                         } else {
                             let result = match action_symbol.as_str() {
+                                "_objc_allocWithZone" | "_objc_alloc" => {
+                                    Some(self.image.alloc_object(regs[0]).unwrap_or(0))
+                                }
+                                "_$sSa10FoundationE19_bridgeToObjectiveCSo7NSArrayCyF" => {
+                                    Some(self.image.array_bridge_to_nsarray(regs[0]).unwrap_or(0))
+                                }
                                 "_objc_opt_self" => self.image.objc_opt_self(regs[0]),
+                                "_$s10Foundation17NSLocalizedString_9tableName6bundle5value7commentS2S_SSSgSo8NSBundleCS2StF" =>
+                                {
+                                    // No localization tables: fall back to
+                                    // the key when the value string (x5/x6)
+                                    // is empty, else return the value pair.
+                                    let value_empty = self.x[6] == 0
+                                        || (self.x[6] >> 60 == 0xE
+                                            && self.x[6] & 0x0FFF_FFFF_FFFF_FFFF == 0);
+                                    if value_empty {
+                                        Some(regs[0])
+                                    } else {
+                                        self.x[1] = self.x[6];
+                                        Some(self.x[5])
+                                    }
+                                }
+                                "_NSLocalizedString" => match self.image.cfstring_text(regs[2]) {
+                                    Some(v) if !v.is_empty() => Some(regs[2]),
+                                    _ => Some(regs[0]),
+                                },
                                 COMMANDLINE_UNSAFE_ARGV => self.image.commandline_argv(),
                                 COMMANDLINE_ARGC => Some(self.image.commandline_argc()),
                                 "_swift_getObjCClassFromMetadata"
@@ -3233,6 +3328,22 @@ impl CpuBackend for Interpreter {
                                 }
                                 "__tlv_bootstrap" => self.image.tlv_bootstrap(regs[0]),
                                 "_malloc" => Some(self.image.host_malloc(regs[0])),
+                                "_malloc_size" => Some(self.image.malloc_size(regs[0])),
+                                "_getenv" => Some(self.image.guest_getenv(regs[0])),
+                                "_os_log_create" => Some(self.image.os_log_create()),
+                                "_os_log_enabled"
+                                | "_os_log_type_enabled"
+                                | "_os_log"
+                                | "_os_logv"
+                                | "_os_log_fallback"
+                                | "_os_log_with_type" => Some(0),
+                                "_setenv" => {
+                                    Some(self.image.guest_setenv(regs[0], regs[1], regs[2]))
+                                }
+                                "_unsetenv" => Some(self.image.guest_unsetenv(regs[0])),
+                                "_dlsym" => Some(self.image.resolve_dlsym(
+                                    &self.image.memory.read_cstring(regs[1]).unwrap_or_default(),
+                                )),
                                 "_calloc" => Some(self.image.host_calloc(regs[0], regs[1])),
                                 "_realloc" => Some(self.image.host_realloc(regs[0], regs[1])),
                                 "_free" => Some(0),
@@ -3672,6 +3783,16 @@ impl CpuBackend for Interpreter {
                                 "_sysctlbyname" => {
                                     Some(self.image.sysctlbyname(regs[0], regs[1], regs[2]))
                                 }
+                                "_swift_instantiateGenericMetadata" => {
+                                    Some(self.image.swift_instantiate_generic_metadata(regs[0]))
+                                }
+                                "_swift_isUniquelyReferenced_nonNull_native"
+                                | "_swift_isUniquelyReferenced_nonNull" => {
+                                    Some(self.image.swift_is_uniquely_referenced(regs[0]))
+                                }
+                                "_swift_willThrow" | "_swift_getErrorValue" => Some(regs[0]),
+                                "_swift_allocError" => Some(self.image.swift_alloc_error(regs[0])),
+                                "_simulator_witness_noop" => Some(0),
                                 "_swift_allocObject" => {
                                     Some(self.image.swift_alloc_object(regs[0], regs[1], regs[2]))
                                 }
@@ -3861,7 +3982,53 @@ impl CpuBackend for Interpreter {
                                         regs[0]
                                     })
                                 }
+                                "___chkstk_darwin" | "__chkstk_darwin" => Some(0),
                                 "_getpid" => Some(u64::from(std::process::id())),
+                                "___cxa_guard_acquire" | "__cxa_guard_acquire" => {
+                                    Some(self.image.cxa_guard_acquire(regs[0]))
+                                }
+                                "___cxa_guard_release" | "__cxa_guard_release" => {
+                                    self.image.cxa_guard_release(regs[0]);
+                                    Some(0)
+                                }
+                                "___cxa_guard_abort" | "__cxa_guard_abort" => {
+                                    self.image.cxa_guard_abort(regs[0]);
+                                    Some(0)
+                                }
+                                "_gettimeofday" => Some(self.image.write_timeval(regs[0], regs[1])),
+                                "_semaphore_create" => {
+                                    Some(self.image.semaphore_create(regs[1], regs[3]))
+                                }
+                                "_semaphore_signal" => Some(self.image.semaphore_signal(regs[0])),
+                                "_semaphore_signal_all" => {
+                                    Some(self.image.semaphore_signal_all(regs[0]))
+                                }
+                                "_semaphore_wait" => Some(self.image.semaphore_wait(regs[0])),
+                                "_semaphore_destroy" => Some(self.image.semaphore_destroy(regs[0])),
+                                "_clock_gettime" => {
+                                    Some(self.image.write_timespec(regs[0], regs[1]))
+                                }
+                                "_time" => {
+                                    let secs = self.image.wall_clock().0 as u64;
+                                    if regs[0] != 0 {
+                                        self.image.memory.write_u64(regs[0], secs).ok();
+                                    }
+                                    Some(secs)
+                                }
+                                "_nanosleep" => {
+                                    let sec = self.image.memory.read_u64(regs[0]).unwrap_or(0);
+                                    let nsec = self.image.memory.read_u64(regs[0] + 8).unwrap_or(0);
+                                    crate::loader::LoadedImage::guest_sleep_ns(
+                                        sec.saturating_mul(1_000_000_000).saturating_add(nsec),
+                                    );
+                                    Some(0)
+                                }
+                                "_usleep" => {
+                                    crate::loader::LoadedImage::guest_sleep_ns(
+                                        regs[0].saturating_mul(1000),
+                                    );
+                                    Some(0)
+                                }
                                 "_getpagesize" => Some(4096),
                                 "_pthread_getspecific" => Some(0),
                                 "__ZNSt3__119__shared_weak_count16__release_sharedEv"
@@ -4016,6 +4183,9 @@ impl CpuBackend for Interpreter {
                                     eprint!("{}", String::from_utf8_lossy(&bytes));
                                     Some(regs[2])
                                 }
+                                "_mach_absolute_time" | "_mach_continuous_time" => {
+                                    Some(self.image.mach_time_ns())
+                                }
                                 "_mach_timebase_info" => {
                                     self.image
                                         .memory
@@ -4035,6 +4205,22 @@ impl CpuBackend for Interpreter {
                                     self.image.mem_set(regs[0], 0, 8);
                                     Some(0)
                                 }
+                                "_pthread_rwlock_init" => {
+                                    self.image.mem_set(regs[0], 0, 72);
+                                    Some(0)
+                                }
+                                "_pthread_rwlockattr_init" => {
+                                    self.image.mem_set(regs[0], 0, 24);
+                                    Some(0)
+                                }
+                                "_pthread_rwlock_rdlock"
+                                | "_pthread_rwlock_wrlock"
+                                | "_pthread_rwlock_unlock"
+                                | "_pthread_rwlock_tryrdlock"
+                                | "_pthread_rwlock_trywrlock"
+                                | "_pthread_rwlock_destroy"
+                                | "_pthread_rwlockattr_destroy"
+                                | "_pthread_rwlockattr_setkind_np" => Some(0),
                                 "_pthread_mutex_lock"
                                 | "_pthread_mutex_unlock"
                                 | "_pthread_mutex_trylock"

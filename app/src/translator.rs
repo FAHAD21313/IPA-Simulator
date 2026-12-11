@@ -5,7 +5,8 @@
 //! a translated block is a native function
 //! `extern "system" fn(state: *mut GuestState, mem_base: *const u8, mem_va: u64) -> u64`
 //! (SysV: rdi/rsi/rdx; Win64: rcx/rdx/r8 — the prologue moves the argument
-//! registers into callee-saved `rbx`/`r12`/`r13`, which it preserves, and
+//! registers into callee-saved `rbx`/`r12`/`r13`, which it preserves, saves
+//! `rsi`/`rdi` (FP lowering uses RSI as a GPR scratch), and
 //! saves/restores callee-saved `xmm6`–`xmm15` around the body because the
 //! FP/SIMD lowering uses the whole XMM file as scratch).
 //! Guest registers live in [`GuestState`]; the baseline lowering loads
@@ -308,6 +309,10 @@ pub(super) fn lower_block_inner(
     buf.push_reg(STATE);
     buf.push_reg(MEM_BASE);
     buf.push_reg(MEM_VA);
+    // Preserve Win64 callee-saved RSI/RDI: FP compare lowering uses
+    // RSI as a GPR scratch for FP absolute-value masks.
+    buf.push_reg(Reg::Rdi);
+    buf.push_reg(Reg::Rsi);
     #[cfg(target_os = "windows")]
     {
         buf.mov_reg(STATE, Operand::Reg(Reg::Rcx), OpSize::Q);
@@ -395,6 +400,8 @@ fn emit_return_x0(buf: &mut CodeBuffer) {
         OpSize::Q,
     );
     emit_xmm_restores(buf);
+    buf.pop_reg(Reg::Rsi);
+    buf.pop_reg(Reg::Rdi);
     buf.pop_reg(MEM_VA);
     buf.pop_reg(MEM_BASE);
     buf.pop_reg(STATE);
@@ -459,7 +466,7 @@ fn translate_instr(
             set_flags: true, ..
         } => FlagClass::Producer,
         Decoded::ShiftedReg {
-            kind: ShiftKind::Logical { opc: 3 },
+            kind: ShiftKind::Logical { opc: 3, .. },
             ..
         } => FlagClass::Producer,
         Decoded::MovWide {
@@ -658,6 +665,11 @@ fn translate_instr(
                 }
                 _ => unreachable!(),
             }
+            if matches!(kind, ShiftKind::Logical { inv: true, .. }) {
+                // BIC/ORN/EON/BICS: invert the shifted Rm operand.
+                buf.alu_imm(AluOp::Xor, Reg::Rcx, -1, size(sf));
+                ctx.cache.invalidate_host(Reg::Rcx);
+            }
             let (op, set_flags, sp_aware, invert_carry) = match kind {
                 ShiftKind::AddSub { sub, set_flags } => (
                     if sub { AluOp::Sub } else { AluOp::Add },
@@ -672,7 +684,7 @@ fn translate_instr(
                     false,
                     sub,
                 ),
-                ShiftKind::Logical { opc } => (
+                ShiftKind::Logical { opc, .. } => (
                     match opc {
                         0 | 3 => AluOp::And,
                         1 => AluOp::Or,
@@ -1838,6 +1850,57 @@ fn translate_instr(
             buf.mark_label(done_label);
             Ok(())
         }
+        Decoded::Dp1Source { sf, opcode, rn, rd } => {
+            load_guest_c(buf, &mut ctx.cache, Reg::Rax, rn, false);
+            let sz = size(sf);
+            match opcode {
+                0 => {
+                    // RBIT: SWAR bit reversal.
+                    for (m, s) in [
+                        (0x5555_5555_5555_5555u64, 1u32),
+                        (0x3333_3333_3333_3333, 2),
+                        (0x0F0F_0F0F_0F0F_0F0F, 4),
+                        (0x00FF_00FF_00FF_00FF, 8),
+                        (0x0000_FFFF_0000_FFFF, 16),
+                    ] {
+                        swar_swap(buf, m, s, sz);
+                    }
+                    if sf {
+                        swar_swap(buf, 0x0000_0000_FFFF_FFFF, 32, sz);
+                    }
+                }
+                1 => swar_swap(buf, 0x00FF_00FF_00FF_00FF, 8, sz),
+                2 if !sf => {
+                    swar_swap(buf, 0x00FF_00FF, 8, sz);
+                    swar_swap(buf, 0x0000_FFFF, 16, sz);
+                }
+                3 if sf => {
+                    swar_swap(buf, 0x00FF_00FF_00FF_00FF, 8, sz);
+                    swar_swap(buf, 0x0000_FFFF_0000_FFFF, 16, sz);
+                    swar_swap(buf, 0x0000_0000_FFFF_FFFF, 32, sz);
+                }
+                4 => buf.lzcnt_reg_sized(Reg::Rax, Reg::Rax, sf),
+                5 => {
+                    // CLS: y = x ^ sign_mask(x); result = lzcnt(y) - 1.
+                    let width = if sf { 64 } else { 32 };
+                    buf.mov_reg(Reg::Rcx, Operand::Reg(Reg::Rax), sz);
+                    buf.shift_imm(ShiftOp::Sar, Reg::Rcx, (width - 1) as u8, sz);
+                    buf.alu_reg(AluOp::Xor, Operand::Reg(Reg::Rax), Reg::Rcx, sz);
+                    buf.lzcnt_reg_sized(Reg::Rax, Reg::Rax, sf);
+                    buf.alu_imm(AluOp::Sub, Reg::Rax, 1, sz);
+                }
+                _ => return Err(unsupported("DP1-source opcode not in slice")),
+            }
+            ctx.cache.invalidate_host(Reg::Rcx);
+            ctx.cache.invalidate_host(Reg::Rdx);
+            store_guest(buf, Reg::Rax, rd, false);
+            if rd != 31 {
+                ctx.cache.note_store(rd, false, Reg::Rax);
+            } else {
+                ctx.cache.invalidate_host(Reg::Rax);
+            }
+            Ok(())
+        }
         Decoded::Dp2Source {
             sf,
             opcode,
@@ -2121,6 +2184,18 @@ fn emit_and_mask(buf: &mut CodeBuffer, reg: Reg, width: u32, sf: bool) {
     } else {
         buf.alu_imm(AluOp::And, reg, m as i64, OpSize::D);
     }
+}
+
+/// SWAR block swap on rax (rcx/rdx scratch): exchanges adjacent
+/// `sh`-bit blocks selected by `mask` (DP1-source RBIT/REV stages).
+fn swar_swap(buf: &mut CodeBuffer, mask: u64, sh: u32, sz: OpSize) {
+    buf.mov_reg(Reg::Rcx, Operand::Reg(Reg::Rax), sz);
+    buf.shift_imm(ShiftOp::Shr, Reg::Rcx, sh as u8, sz);
+    buf.mov_imm(Reg::Rdx, mask as i64, OpSize::Q);
+    buf.alu_reg(AluOp::And, Operand::Reg(Reg::Rax), Reg::Rdx, sz);
+    buf.shift_imm(ShiftOp::Shl, Reg::Rax, sh as u8, sz);
+    buf.alu_reg(AluOp::And, Operand::Reg(Reg::Rcx), Reg::Rdx, sz);
+    buf.alu_reg(AluOp::Or, Operand::Reg(Reg::Rax), Reg::Rcx, sz);
 }
 
 /// Bounds-check the guest address in rax against `[mem_va, mem_va+len)`:

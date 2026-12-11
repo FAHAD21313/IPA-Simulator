@@ -533,3 +533,102 @@ CHECK call site (guest 0x10a2054ec), dump this/key and the guest
 options map buckets, and compare the registered key bytes against the
 searched key to isolate insert-vs-find divergence.
 
+## Cycle 6 (PerProcessOptions CHECK resolved; native Stremio advances into didFinishLaunching)
+
+### The CHECK: root cause (libc++ SSO size encoding)
+Differential tracing (dispatcher traps at Implies entry/find-return,
+guest map walk) showed the options map held truncated keys
+(`--verify-base-objects` stored as `--verify-b`, flag byte 20 with
+10 content bytes) alongside correctly-encoded ones, so the find for
+`--verify-base-objects` missed and the guest CHECK aborted.
+Root cause: our libc++ std::string model used `size<<1` in the SSO
+size byte; guest ctors in NodeMobile store the RAW element count
+(e.g. `strb w21,[sp,#0x1f]` with w21 = strlen result, no shift, and
+find-side readers decode the raw byte). Modelled string copies
+therefore halved guest-built keys on write (mixed encodings in one
+map). Fix: `cpp_string_read_raw`/`cpp_string_write_raw` use the raw
+count (bit 7 = is_long) at +23 (char) / +20 (wchar). Regression test
+`cpp_string_model_uses_raw_size_byte` (guest-encoded fixture +
+modelled round-trips). Both backends share the model; interpreter
+trace mode now also passes the CHECK (clean `_exit(0)`).
+
+### Native continuation work (all general semantics, both backends)
+- Generic guest-callback stack in DynEngine (sentinel x30) replacing
+  per-import ad-hoc jumps: `pthread_once` (Darwin layout, state byte
+  at +8, host-side done set), `dispatch_once_f`, UIApplicationMain
+  delegate launch (Swift (ptr,len) name in x4/x5 or NSString in x3;
+  the interpreter's begin_ui_main was ported to the engine).
+  Regression fixture test `engine_pthread_once_runs_init_exactly_once`.
+- Engine import parity: ported the interpreter's modelled dispatch
+  surface (~90 symbols: ObjC/Swift bridges, CFRunLoop/CF/CG/CT,
+  dispatch queues, `objc_msgSend` incl. FP args and pointSize,
+  NSLocalizedString key fallback, Array->NSArray bridging with
+  count/objectAtIndex:, NSProcessInfo operatingSystemVersion sret
+  struct, `swift_getObjCClass*`, allocObject/initStaticObject/
+  getWitnessTable/getType*, allocateBufferUninitialized, TLV,
+  Locale, MainActor, task executor checks).
+- libSystem batch: `dlsym` (defined symbols -> slid VA, imports ->
+  island trampoline/data slot, else NULL; RTLD_DEFAULT search-all),
+  `mach_absolute_time`/`mach_continuous_time`, `gettimeofday`,
+  `clock_gettime`, `time`, `nanosleep`, `usleep`, `__cxa_guard_*`,
+  Mach semaphores (single-threaded counts), `pthread_rwlock_*`,
+  `__chkstk_darwin` probe no-op, `malloc_size`, `getenv/setenv/
+  unsetenv` (guest environ store), `os_log_create` + disabled
+  logging family, `swift_allocError`, `swift_willThrow`/
+  `swift_getErrorValue` (identity), `swift_release` (no-op),
+  `swift_isUniquelyReferenced` (modelled refcount word check),
+  `swift_instantiateGenericMetadata` (template -> record).
+- ISA completeness found by execution: BIC/BICS/ORN/EON logical
+  shifted-register forms (N bit) in decoder + translator (regression
+  `bics_flags_and_inverted_operand`), and integer DP1-source
+  RBIT/REV16/REV32/REV64/CLZ/CLS in decoder, interpreter (isa
+  reference `dp1_source`), and translator (SWAR + lzcnt lowering;
+  regression `dp1_source_ops_translate`).
+- Win64 callee-saved RSI preservation (found via crash capture:
+  FP-compare lowering clobbers GPR RSI with absolute-value masks;
+  the dispatcher resumed with RSI = FP bit pattern 0x8000... and
+  faulted). Prologue/epilogue now also save RSI/RDI (regression
+  `translated_block_preserves_callee_saved_rsi_rdi`). Same latent
+  class as the cycle-5 XMM bug.
+- Protocol witness tables: modelled tables now carry a synthetic
+  no-op trampoline in entries (real metadata IMP resolution is not
+  modelled; calls return 0 like other modelled no-ops).
+
+### Verification (Windows, rustc 1.98.1)
+- Chained native Stremio: deterministic stop at the new blocker
+  below (4260 blocks, fallback_count 0, ~1.2s), down from the
+  cycle-5 CHECK stop (3240 blocks).
+- Interpreter trace Stremio: clean exit 0 (56,429 calls) — passes
+  the CHECK and the delegate-launch path without the native fault.
+- GUI on Windows: `--native --gui --window-smoke` shows the host
+  window (title/subtitle splash "Stremio · com.stremio.pal ·
+  v2.1.4 (29)") during guest execution, screenshot-verified;
+  guest layer content is still empty at that point (see blocker).
+- `cargo test`: 83/83. fmt/clippy (-D warnings, all targets)/
+  unsafe (80 uses)/placeholders gates pass. Spec golden failures
+  remain the pre-existing approval set (CRLF recording + changed
+  approvals + stub-import order), unchanged by this cycle.
+- `bench-native`: PASS.
+
+### Next blocker (exact)
+Native-only divergence in AppDelegate's error-handling path during
+`application:didFinishLaunchingWithOptions:`: after a thrown error
+is caught, guest code calls `_swift_getErrorValue`, then formats the
+error (`String(describing:)` via protocol witness dispatch at
+main-app 0x491854). Our witness entries return 0 without writing
+the String sret result, and the subsequent
+`_swift_allocError`/`_swift_willThrow`/`_swift_getErrorValue` chain
+leaves the error object's metadata field unreadable as modelled, so
+guest code calls through `[metadata+0x10]` = 0x2ca000000063
+(packed Mach-O header fields of the image base mistaken for a
+metadata pointer) and faults loudly (`guest memory fault`,
+fallback_count 0). Interpreter trace mode exits 0 through the same
+region, so the divergence is in modelled return values along this
+path (witness/String sret and error-box layout), not in translated
+code. Next step: model Swift error-box layout faithfully
+(allocError payload copy + value/type pair in registers) and/or
+resolve witness entries for `CustomStringConvertible.description`
+to a modelled String-producing trampoline, then re-diff native vs
+interpreter register state at the _swift_getErrorValue site
+(main-app 0x238840).
+

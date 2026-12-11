@@ -795,6 +795,7 @@ pub struct LoadedImage {
     witness_tables: BTreeMap<(u64, u64), u64>,
     type_metadata_cache: BTreeMap<Vec<u8>, u64>,
     instantiate_trampoline: u64,
+    witness_noop_trampoline: u64,
     user_defaults_singleton: Option<u64>,
     tlv_storage: BTreeMap<u64, u64>,
     malloc_sizes: BTreeMap<u64, u64>,
@@ -821,6 +822,14 @@ pub struct LoadedImage {
     cf_timers: BTreeMap<u64, CfTimer>,
     displaylinks: BTreeMap<u64, CfDisplayLink>,
     cf_dictionaries: BTreeMap<u64, BTreeMap<u64, u64>>,
+    /// Mach semaphore counts by port id (single-threaded model).
+    semaphores: BTreeMap<u32, i64>,
+    next_semaphore: u32,
+    /// Bridged NSArray elements by token object address.
+    nsarray_store: BTreeMap<u64, Vec<u64>>,
+    processinfo_singleton: Option<u64>,
+    /// Guest environment variables: name -> (value, guest C-string ptr).
+    environ: BTreeMap<String, (String, u64)>,
     uifonts: BTreeMap<u64, (crate::font::FontKind, f64)>,
     main_queue: Option<u64>,
     global_queue: Option<u64>,
@@ -1171,6 +1180,7 @@ pub fn load_images(
         witness_tables: BTreeMap::new(),
         type_metadata_cache: BTreeMap::new(),
         instantiate_trampoline: 0,
+        witness_noop_trampoline: 0,
         user_defaults_singleton: None,
         tlv_storage: BTreeMap::new(),
         malloc_sizes: BTreeMap::new(),
@@ -1197,6 +1207,11 @@ pub fn load_images(
         cf_timers: BTreeMap::new(),
         displaylinks: BTreeMap::new(),
         cf_dictionaries: BTreeMap::new(),
+        semaphores: BTreeMap::new(),
+        next_semaphore: 1,
+        nsarray_store: BTreeMap::new(),
+        processinfo_singleton: None,
+        environ: BTreeMap::new(),
         uifonts: BTreeMap::new(),
         main_queue: None,
         global_queue: None,
@@ -1345,6 +1360,17 @@ pub fn load_images(
         },
     );
     next += 16;
+    // Synthetic trampoline for protocol-witness entries our model
+    // cannot resolve to guest IMPs (see swift_get_witness_table).
+    let witness_noop_trampoline = next;
+    trampoline_symbols.insert(
+        next,
+        BindInfo {
+            symbol: "_simulator_witness_noop".to_string(),
+            library: String::new(),
+        },
+    );
+    next += 16;
     {
         let need = (next - base) as usize;
         if need > image.memory.data.len() {
@@ -1355,6 +1381,7 @@ pub fn load_images(
     image.trampoline_symbols = trampoline_symbols;
     image.island_range = (island_base, next);
     image.instantiate_trampoline = instantiate_trampoline;
+    image.witness_noop_trampoline = witness_noop_trampoline;
     image.memory.protect_range(island_base, next);
     // Materialize function bind slots: write each trampoline address into
     // the slot's guest memory. Guest loads of function pointers then read
@@ -2138,12 +2165,16 @@ impl LoadedImage {
     }
 
     // -- libc++ std::string model -------------------------------------
-    // Layout (verified against guest inline string code): the flag
-    // byte at +23 is the top byte of the third qword. Short strings
-    // keep their bytes at +0 with the size byte (size<<1) at +23 for
-    // char (at +20 for wchar_t, 5 units at +0). Long strings store
-    // the data pointer at +0, the element size at +8 and the
-    // capacity at +16 with bit 63 set as the long flag.
+    // Layout (verified against guest inline string code in NodeMobile):
+    // the flag byte at +23 is the top byte of the third qword. Short
+    // strings keep their bytes at +0 with the RAW element count in the
+    // size byte at +23 for char (at +20 for wchar_t, 5 units at +0);
+    // bit 7 of that byte is the is_long flag (char short counts are
+    // <= 22, so the bit is clear). Long strings store the data pointer
+    // at +0, the element size at +8 and the capacity at +16 with bit
+    // 63 set as the long flag. (An earlier size<<1 model was wrong:
+    // guest ctors store the strlen result unshifted, e.g. Implies'
+    // `strb w21,[sp,#0x1f]` with w21 = strlen(value).)
 
     fn cpp_string_read_raw(&self, addr: u64, elem: usize) -> Vec<u8> {
         let flag = self
@@ -2164,7 +2195,7 @@ impl LoadedImage {
             } else {
                 flag
             };
-            let size = (size_byte >> 1) as usize;
+            let size = (size_byte & 0x7f) as usize;
             self.memory
                 .read_bytes(addr, size * elem)
                 .unwrap_or_default()
@@ -2179,7 +2210,7 @@ impl LoadedImage {
             self.memory.write_bytes(addr, bytes).ok();
             let size_pos = if elem == 4 { 20 } else { 23 } as u64;
             self.memory
-                .write_bytes(addr + size_pos, &[(count as u8) << 1])
+                .write_bytes(addr + size_pos, &[count as u8])
                 .ok();
         } else {
             let ptr = self.host_malloc(bytes.len() as u64 + elem as u64);
@@ -3024,6 +3055,167 @@ impl LoadedImage {
         self.start_instant.elapsed().as_secs_f64()
     }
 
+    /// Host monotonic time in nanoseconds since load; backs both
+    /// `mach_absolute_time` (timebase numer=denom=1 in this model) and
+    /// `mach_continuous_time` (continuous clock, nanoseconds).
+    pub fn mach_time_ns(&self) -> u64 {
+        self.start_instant.elapsed().as_nanos() as u64
+    }
+
+    /// Wall-clock time since the Unix epoch as (seconds, nanoseconds).
+    pub fn wall_clock(&self) -> (i64, u64) {
+        match std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH) {
+            Ok(d) => (d.as_secs() as i64, d.subsec_nanos() as u64),
+            Err(_) => (0, 0),
+        }
+    }
+
+    /// `gettimeofday(tv, tz)`: write {sec, usec} (and a zero timezone
+    /// record when `tz != 0`); returns 0.
+    pub fn write_timeval(&mut self, tv: u64, tz: u64) -> u64 {
+        let (sec, nsec) = self.wall_clock();
+        if tv != 0 {
+            self.memory.write_u64(tv, sec as u64).ok();
+            self.memory
+                .write_bytes(tv + 8, &((nsec / 1000) as u32).to_le_bytes())
+                .ok();
+        }
+        if tz != 0 {
+            self.memory.write_bytes(tz, &[0u8; 8]).ok();
+        }
+        0
+    }
+
+    /// `clock_gettime(clk, tp)`: write {sec, nsec}; returns 0, or -1
+    /// (as u64::MAX) for an unknown clock id. REALTIME (0) is wall
+    /// time; monotonic-family ids use the load-relative monotonic
+    /// clock (process/thread CPU clocks approximate with the same
+    /// elapsed base in this single-threaded model).
+    pub fn write_timespec(&mut self, clk: u64, tp: u64) -> u64 {
+        if tp == 0 {
+            return u64::MAX;
+        }
+        let (sec, nsec): (i64, u64) = match clk {
+            0 => self.wall_clock(),
+            1..=7 => {
+                let ns = self.mach_time_ns();
+                ((ns / 1_000_000_000) as i64, ns % 1_000_000_000)
+            }
+            _ => return u64::MAX,
+        };
+        self.memory.write_u64(tp, sec as u64).ok();
+        self.memory.write_u64(tp + 8, nsec).ok();
+        0
+    }
+
+    /// Sleep the host thread for a guest-requested duration
+    /// (`nanosleep`/`usleep` in the single-threaded model).
+    pub fn guest_sleep_ns(ns: u64) {
+        if ns > 0 {
+            std::thread::sleep(std::time::Duration::from_nanos(ns));
+        }
+    }
+
+    /// `__cxa_guard_acquire` (single-threaded): returns 1 (marking the
+    /// guard in-progress by setting its low byte) when initialization
+    /// must run, 0 when already initialized or in progress.
+    pub fn cxa_guard_acquire(&mut self, guard: u64) -> u64 {
+        if self.memory.read_u64(guard).unwrap_or(1) != 0 {
+            0
+        } else {
+            self.memory.write_u64(guard, 1).ok();
+            1
+        }
+    }
+
+    /// `__cxa_guard_release`: mark the guard initialized.
+    pub fn cxa_guard_release(&mut self, guard: u64) {
+        self.memory.write_u64(guard, 1).ok();
+    }
+
+    /// `__cxa_guard_abort`: reset the guard for a later retry.
+    pub fn cxa_guard_abort(&mut self, guard: u64) {
+        self.memory.write_u64(guard, 0).ok();
+    }
+
+    /// Mach `semaphore_create(task, out, policy, value)`: allocate a
+    /// port id with the given initial count, store it at `out`,
+    /// return KERN_SUCCESS (0).
+    pub fn semaphore_create(&mut self, out: u64, value: u64) -> u64 {
+        let id = self.next_semaphore;
+        self.next_semaphore = self.next_semaphore.wrapping_add(1).max(1);
+        self.semaphores.insert(id, value as i64);
+        if out != 0 {
+            self.memory.write_bytes(out, &id.to_le_bytes()).ok();
+        }
+        0
+    }
+
+    /// `semaphore_signal`: increment the count.
+    pub fn semaphore_signal(&mut self, sem: u64) -> u64 {
+        if let Some(c) = self.semaphores.get_mut(&(sem as u32)) {
+            *c += 1;
+        }
+        0
+    }
+
+    /// `semaphore_signal_all`: wake every waiter (count bump in the
+    /// single-threaded model, where waits never block).
+    pub fn semaphore_signal_all(&mut self, sem: u64) -> u64 {
+        if let Some(c) = self.semaphores.get_mut(&(sem as u32)) {
+            *c += 1024;
+        }
+        0
+    }
+
+    /// `semaphore_wait`: decrement when positive; in the
+    /// single-threaded model a zero count returns success without
+    /// blocking (no other guest thread exists to signal, the same
+    /// documented deviation as the pthread mutex no-ops).
+    pub fn semaphore_wait(&mut self, sem: u64) -> u64 {
+        if let Some(c) = self.semaphores.get_mut(&(sem as u32))
+            && *c > 0
+        {
+            *c -= 1;
+        }
+        0
+    }
+
+    /// `semaphore_destroy`: drop the semaphore.
+    pub fn semaphore_destroy(&mut self, sem: u64) -> u64 {
+        self.semaphores.remove(&(sem as u32));
+        0
+    }
+
+    /// Swift `Array._bridgeToObjectiveC()` -> `NSArray`: snapshot the
+    /// modelled _ArrayBuffer elements (count at +16, elements at +32;
+    /// guest-bridged buffers carry the count at +24 with an owner
+    /// pointer at +16) into a token NSArray object.
+    pub fn array_bridge_to_nsarray(&mut self, buffer: u64) -> Option<u64> {
+        if buffer == 0 {
+            return None;
+        }
+        let at16 = self.memory.read_u64(buffer + 16).unwrap_or(0);
+        let at24 = self.memory.read_u64(buffer + 24).unwrap_or(0);
+        let count = if at16 > 0x10_0000 && at24 <= 0x10_0000 {
+            at24
+        } else {
+            at16
+        }
+        .min(1 << 20) as usize;
+        let mut elems = Vec::with_capacity(count);
+        for i in 0..count {
+            elems.push(
+                self.memory
+                    .read_u64(buffer + 32 + (i as u64) * 8)
+                    .unwrap_or(0),
+            );
+        }
+        let object = self.token_object("NSArray", 16)?;
+        self.nsarray_store.insert(object, elems);
+        Some(object)
+    }
+
     /// Allocate a token object of the given external class, used as
     /// the identity for CF/CG objects whose state lives host-side.
     fn token_object(&mut self, class_name: &str, size: u64) -> Option<u64> {
@@ -3382,6 +3574,36 @@ impl LoadedImage {
             return 0;
         }
         match selector.as_str() {
+            "count" if self.nsarray_store.contains_key(&receiver) => {
+                self.nsarray_store[&receiver].len() as u64
+            }
+            "objectAtIndex:" if self.nsarray_store.contains_key(&receiver) => self.nsarray_store
+                [&receiver]
+                .get(arg2 as usize)
+                .copied()
+                .unwrap_or(0),
+            "firstObject" if self.nsarray_store.contains_key(&receiver) => {
+                self.nsarray_store[&receiver].first().copied().unwrap_or(0)
+            }
+            "lastObject" if self.nsarray_store.contains_key(&receiver) => {
+                self.nsarray_store[&receiver].last().copied().unwrap_or(0)
+            }
+            "operatingSystemVersion" if self.processinfo_singleton == Some(receiver) => {
+                // NSOperatingSystemVersion {major, minor, patch} via
+                // the sret pointer; emulated OS is iOS 17.0.0.
+                if sret != 0 {
+                    self.memory.write_u64(sret, 17).ok();
+                    self.memory.write_u64(sret + 8, 0).ok();
+                    self.memory.write_u64(sret + 16, 0).ok();
+                }
+                sret
+            }
+            "processInfo" if self.class_name(receiver).as_deref() == Some("NSProcessInfo") => {
+                if self.processinfo_singleton.is_none() {
+                    self.processinfo_singleton = self.token_object("NSProcessInfo", 16);
+                }
+                self.processinfo_singleton.unwrap_or(0)
+            }
             "alloc" => self.alloc_object(receiver).unwrap_or(0),
             "init" | "retain" | "autorelease" => receiver,
             "release" => 0,
@@ -3678,6 +3900,36 @@ impl LoadedImage {
             .map(|bind| (bind.symbol.clone(), bind.library.clone()))
     }
 
+    /// `dlsym` lookup over the loaded guest namespace: symbols defined
+    /// in any loaded image resolve to their slid VA; imported function
+    /// symbols resolve to their island trampoline; imported data
+    /// symbols to their fabricated slot value. Unknown names yield 0
+    /// (NULL), matching dlsym failure semantics (callers probe for
+    /// optional symbols such as `mach_continuous_time` and fall back).
+    /// `name` is the C name without the Mach-O leading underscore.
+    pub fn resolve_dlsym(&self, name: &str) -> u64 {
+        let underscored = format!("_{name}");
+        for cand in [name, underscored.as_str()] {
+            if let Some(&va) = self.defined_symbols.get(cand) {
+                return va;
+            }
+        }
+        for (addr, info) in &self.trampoline_symbols {
+            if info.symbol == name || info.symbol == underscored {
+                return *addr;
+            }
+        }
+        for (slot, info) in &self.binds {
+            if info.symbol == name || info.symbol == underscored {
+                if let Some(&v) = self.data_bindings.get(slot) {
+                    return v;
+                }
+                return *slot;
+            }
+        }
+        0
+    }
+
     /// `__availability_version_check`: `count` entries of
     /// `{platform, packedVersion}` pairs at `versions_ptr`
     /// (`packedVersion = major<<16 | minor<<8 | patch`). Returns 1 when
@@ -3818,6 +4070,98 @@ impl LoadedImage {
         va
     }
 
+    /// `malloc_size(ptr)`: usable size from the modelled allocation
+    /// table (0 for NULL or pointers we did not allocate).
+    pub fn malloc_size(&self, ptr: u64) -> u64 {
+        if ptr == 0 {
+            0
+        } else {
+            self.malloc_sizes.get(&ptr).copied().unwrap_or(0)
+        }
+    }
+
+    /// `getenv(name)`: pointer to the modelled value string, or NULL
+    /// when unset (the guest environment starts empty).
+    pub fn guest_getenv(&mut self, name_ptr: u64) -> u64 {
+        let name = self.memory.read_cstring(name_ptr).unwrap_or_default();
+        match self.environ.get(&name) {
+            Some((_, ptr)) => *ptr,
+            None => 0,
+        }
+    }
+
+    /// `setenv(name, value, overwrite)`: record the variable and
+    /// (re)materialize its C string in guest memory.
+    pub fn guest_setenv(&mut self, name_ptr: u64, value_ptr: u64, overwrite: u64) -> u64 {
+        let name = self.memory.read_cstring(name_ptr).unwrap_or_default();
+        if name.is_empty() || name.contains('=') {
+            return u64::MAX; // -1 EINVAL
+        }
+        if self.environ.contains_key(&name) && overwrite == 0 {
+            return 0;
+        }
+        let value = self.memory.read_cstring(value_ptr).unwrap_or_default();
+        let ptr = self.host_malloc(value.len() as u64 + 1);
+        if ptr == 0 {
+            return u64::MAX;
+        }
+        let mut bytes = value.as_bytes().to_vec();
+        bytes.push(0);
+        self.memory.write_bytes(ptr, &bytes).ok();
+        self.environ.insert(name, (value, ptr));
+        0
+    }
+
+    /// `unsetenv(name)`: remove the variable; returns 0.
+    pub fn guest_unsetenv(&mut self, name_ptr: u64) -> u64 {
+        let name = self.memory.read_cstring(name_ptr).unwrap_or_default();
+        self.environ.remove(&name);
+        0
+    }
+
+    /// `os_log_create(subsystem, category)`: an opaque log handle
+    /// token; logging itself is discarded in this model.
+    pub fn os_log_create(&mut self) -> u64 {
+        self.token_object("os_log", 16).unwrap_or(0)
+    }
+
+    /// `_swift_isUniquelyReferenced_nonNull_native(obj)`: 1 when the
+    /// modelled strong refcount word is exactly 1 (our fabricated
+    /// objects carry 1<<32), else 0 (conservative copy-on-write).
+    pub fn swift_is_uniquely_referenced(&self, obj: u64) -> u64 {
+        if obj != 0 && self.memory.read_u64(obj + 8).unwrap_or(0) == (1u64 << 32) {
+            1
+        } else {
+            0
+        }
+    }
+
+    /// `_swift_allocError(type)`: allocate a modelled Swift error
+    /// object (metadata word from the type argument, static refcount).
+    pub fn swift_alloc_error(&mut self, type_va: u64) -> u64 {
+        let Some(obj) = self.alloc(64, 8) else {
+            return 0;
+        };
+        self.memory.write_u64(obj, type_va).ok();
+        self.memory.write_u64(obj + 8, 1u64 << 32).ok();
+        obj
+    }
+
+    /// `_swift_instantiateGenericMetadata(template)`: our fabricated
+    /// type records are `template` (16 bytes, trampoline at +8)
+    /// followed by the record at `template + 8` pointing back, so
+    /// instantiation is the identity-plus-8 map on our templates and
+    /// the identity on anything else.
+    pub fn swift_instantiate_generic_metadata(&mut self, template: u64) -> u64 {
+        if template != 0
+            && self.memory.read_u64(template + 8).unwrap_or(0) == self.instantiate_trampoline
+        {
+            template + 8
+        } else {
+            template
+        }
+    }
+
     /// `_swift_getWitnessTable`: cached 32-byte witness-table allocation
     /// keyed by (protocol, type); null/unmapped arguments return 0.
     pub fn swift_get_witness_table(&mut self, protocol_va: u64, type_va: u64) -> u64 {
@@ -3831,9 +4175,24 @@ impl LoadedImage {
         if let Some(&table) = self.witness_tables.get(&(protocol_va, type_va)) {
             return table;
         }
-        let Some(table) = self.alloc(32, 8) else {
+        // Modelled witness table: 256 bytes; header qword at +8 holds
+        // the protocol descriptor, entries from +0x10 point at the
+        // synthetic no-op trampoline (resolving real protocol IMPs
+        // from guest metadata is not modelled; calls return 0 like
+        // other modelled no-op imports).
+        let Some(table) = self.alloc(256, 8) else {
             return 0;
         };
+        self.memory.write_u64(table + 8, protocol_va).ok();
+        if self.witness_noop_trampoline != 0 {
+            let mut off = 0x10u64;
+            while off < 256 {
+                self.memory
+                    .write_u64(table + off, self.witness_noop_trampoline)
+                    .ok();
+                off += 8;
+            }
+        }
         self.witness_tables.insert((protocol_va, type_va), table);
         table
     }

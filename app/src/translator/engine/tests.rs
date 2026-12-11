@@ -481,3 +481,228 @@ fn fixture_ipa_end_to_end_native() {
     );
     let _ = std::fs::remove_file(&path);
 }
+
+/// Regression: libc++ SSO size byte holds the RAW element count
+/// (bit 7 = is_long), not size<<1. A size<<1 model truncated
+/// guest-built option keys on modelled copies
+/// ("--verify-base-objects" stored as "--verify-b"), so NodeMobile's
+/// OptionsParser::Implies find missed and the guest CHECK aborted.
+#[test]
+fn cpp_string_model_uses_raw_size_byte() {
+    let (mut image, _entry) = image_from_words(&[synth::ret()]);
+    // Guest-encoded fixture: content plus raw size byte 21 at +23.
+    let s = b"--verify-base-objects";
+    assert_eq!(s.len(), 21);
+    let addr = image.host_malloc(64);
+    assert_ne!(addr, 0);
+    image
+        .memory
+        .write_bytes(addr, s)
+        .expect("guest fixture write");
+    image.memory.write_bytes(addr + 21, &[0]).expect("nul");
+    image
+        .memory
+        .write_bytes(addr + 23, &[21])
+        .expect("raw size");
+    assert_eq!(
+        image.cpp_string_read(addr),
+        s,
+        "guest-encoded SSO must read in full"
+    );
+    // Modelled write: raw count byte at +23, round-trips.
+    let addr2 = image.host_malloc(64);
+    image.cpp_string_write(addr2, b"--inspect");
+    assert_eq!(
+        image.memory.read_bytes(addr2 + 23, 1).expect("flag"),
+        vec![9],
+        "short size byte must be the raw count"
+    );
+    assert_eq!(image.cpp_string_read(addr2), b"--inspect");
+    // Wide short string: raw unit count at +20.
+    let addr3 = image.host_malloc(64);
+    image.cpp_wstring_write(addr3, &[0x41, 0x42, 0x43]);
+    assert_eq!(
+        image.memory.read_bytes(addr3 + 20, 1).expect("wide flag"),
+        vec![3],
+        "wide short size byte must be the raw unit count"
+    );
+    assert_eq!(image.cpp_wstring_read(addr3), vec![0x41, 0x42, 0x43]);
+}
+
+/// Regression: `pthread_once` must execute the guest init routine
+/// exactly once (sentinel callback stack), mark the control __state
+/// byte at +8, and return 0 on both calls.
+#[test]
+fn engine_pthread_once_runs_init_exactly_once() {
+    fn put32(b: &mut [u8], off: usize, v: u32) {
+        b[off..off + 4].copy_from_slice(&v.to_le_bytes());
+    }
+    fn put64(b: &mut [u8], off: usize, v: u64) {
+        b[off..off + 8].copy_from_slice(&v.to_le_bytes());
+    }
+    let base = FIXTURE_BASE;
+    let mut b = vec![0u8; 0x1000];
+    put32(&mut b, 0, 0xFEED_FACF);
+    put32(&mut b, 4, 0x0100_000C);
+    put32(&mut b, 12, 2);
+    put32(&mut b, 16, 3);
+    put32(&mut b, 20, 152 + 24 + 48);
+    // LC_SEGMENT_64 __TEXT with one __stubs section.
+    put32(&mut b, 32, 0x19);
+    put32(&mut b, 36, 152);
+    b[40..46].copy_from_slice(b"__TEXT");
+    put64(&mut b, 32 + 24, base);
+    put64(&mut b, 32 + 32, 0x4000);
+    put64(&mut b, 32 + 48, 0x1000);
+    put32(&mut b, 32 + 56, 7);
+    put32(&mut b, 32 + 60, 7);
+    put32(&mut b, 32 + 64, 1);
+    let sect = 32 + 72;
+    b[sect..sect + 7].copy_from_slice(b"__stubs");
+    b[sect + 16..sect + 22].copy_from_slice(b"__TEXT");
+    put64(&mut b, sect + 32, base + 0x400);
+    put64(&mut b, sect + 40, 24);
+    put32(&mut b, sect + 48, 0x400);
+    put32(&mut b, sect + 72, 12);
+    // LC_MAIN at 184.
+    put32(&mut b, 184, 0x8000_0028);
+    put32(&mut b, 188, 24);
+    put64(&mut b, 184 + 8, 0x100);
+    // LC_DYLD_INFO_ONLY at 208 (filled below).
+    let stub_once = base + 0x400;
+    let stub_exit = base + 0x40C;
+    let pc_of = |idx: usize| base + 0x100 + (idx as u64) * 4;
+    let bl_to = |idx: usize, target: u64| -> u32 {
+        synth::branch(true, ((target as i64 - pc_of(idx) as i64) / 4) as i32)
+    };
+    // Guest code: call pthread_once twice, then exit(counter).
+    // control at base+0x3000, counter at base+0x3100, both zero-filled.
+    let mut words: Vec<u32> = Vec::new();
+    let emit = |w: &mut Vec<u32>, word: u32| w.push(word);
+    // idx0: adrp x0, 3 ; idx1: add x0,x0,#0   (control)
+    // idx2: adrp x1, 3 ; idx3: add x1,x1,#0x100 (init routine, patched)
+    // idx4: bl stub_once
+    // idx5: adrp x0, 3 ; idx6: add x0,x0,#0
+    // idx7: adrp x1, 3 ; idx8: add x1,x1,#0x100
+    // idx9: bl stub_once
+    // idx10: adrp x2, 3 ; idx11: add x2,x2,#0x100 (counter is at +0x100
+    //        from control page? control+0x3000 page=3, counter at
+    //        control+0x100 = page 3 offset 0x100) -> use +0x100 for both
+    //        counter and init slot shares page; init routine placed at
+    //        idx12 below in code stream instead (see init_idx).
+    emit(&mut words, synth::adrp(0, 3));
+    emit(
+        &mut words,
+        synth::add_sub_imm(true, false, false, 0, false, 0, 0),
+    );
+    emit(&mut words, synth::adrp(1, 3));
+    emit(
+        &mut words,
+        synth::add_sub_imm(true, false, false, 0x100, false, 1, 1),
+    );
+    emit(&mut words, bl_to(4, stub_once));
+    emit(&mut words, synth::adrp(0, 3));
+    emit(
+        &mut words,
+        synth::add_sub_imm(true, false, false, 0, false, 0, 0),
+    );
+    emit(&mut words, synth::adrp(1, 3));
+    emit(
+        &mut words,
+        synth::add_sub_imm(true, false, false, 0x100, false, 1, 1),
+    );
+    emit(&mut words, bl_to(9, stub_once));
+    emit(&mut words, synth::adrp(2, 3));
+    emit(
+        &mut words,
+        synth::add_sub_imm(true, false, false, 256, false, 2, 2),
+    );
+    // ldr w0,[x2]
+    emit(&mut words, synth::ldst_unsigned(2, 1, 0, 2, 0));
+    emit(&mut words, bl_to(13, stub_exit));
+    // init routine entry (idx14): counter++ ; ret. But x1 arg above
+    // points at control+0x100 (page3+0x100) which equals counter slot,
+    // NOT code. Fix: point x1 at code instead via adrp+add to entry.
+    // (Patched below after layout known.)
+    let init_idx = words.len();
+    emit(&mut words, synth::adrp(1, 3));
+    emit(
+        &mut words,
+        synth::add_sub_imm(true, false, false, 256, false, 1, 1),
+    );
+    emit(&mut words, synth::ldst_unsigned(2, 1, 0, 1, 2)); // ldr w2,[x1]
+    emit(
+        &mut words,
+        synth::add_sub_imm(false, false, false, 1, false, 2, 2),
+    );
+    emit(&mut words, synth::ldst_unsigned(2, 0, 0, 1, 2)); // str w2,[x1]
+    emit(&mut words, synth::ret());
+    // Patch x1 setup at idx2/idx3 and idx7/idx8 to adrp/add targeting
+    // the init routine in the code page (page 0, offset 0x100+init*4).
+    let init_off = 0x100 + (init_idx as u64) * 4;
+    let init_page = (init_off >> 12) as u32;
+    let init_lo = (init_off & 0xFFF) as u32;
+    for base_idx in [2usize, 7] {
+        words[base_idx] = synth::adrp(1, init_page);
+        words[base_idx + 1] = synth::add_sub_imm(true, false, false, init_lo, false, 1, 1);
+    }
+    for (i, w) in words.iter().enumerate() {
+        put32(&mut b, 0x100 + i * 4, *w);
+    }
+    // Stubs at 0x400 (pthread_once, GOT 0x800) and 0x40C (exit, GOT 0x808).
+    let stub = |imm12: u32| -> [u32; 3] {
+        [
+            synth::adrp(16, 0),
+            synth::ldst_unsigned(3, 1, imm12, 16, 16),
+            0xD61F_0200,
+        ]
+    };
+    for (i, w) in stub(0x800 / 8).iter().enumerate() {
+        put32(&mut b, 0x400 + i * 4, *w);
+    }
+    for (i, w) in stub(0x808 / 8).iter().enumerate() {
+        put32(&mut b, 0x40C + i * 4, *w);
+    }
+    // Legacy bind stream at 0x900.
+    let mut binds: Vec<u8> = Vec::new();
+    for (sym, off) in [
+        (b"_pthread_once".as_slice(), 0x800u64),
+        (b"_exit".as_slice(), 0x808u64),
+    ] {
+        binds.push(0x40);
+        binds.extend_from_slice(sym);
+        binds.push(0);
+        binds.push(0x51);
+        binds.push(0x70);
+        binds.extend(uleb(off));
+        binds.push(0x90);
+    }
+    binds.push(0x00);
+    let bind_len = binds.len() as u32;
+    b[0x900..0x900 + binds.len()].copy_from_slice(&binds);
+    put32(&mut b, 208, 0x8000_0022);
+    put32(&mut b, 212, 48);
+    put32(&mut b, 208 + 16, 0x900);
+    put32(&mut b, 208 + 20, bind_len);
+
+    let macho = MachO::parse(b, "once").expect("parse");
+    let entry = macho.entry_point();
+    let image = loader::load_images(&macho, "once", &[]).expect("load");
+    let mut engine = DynEngine::new(image).expect("engine");
+    let mut st = GuestState::default();
+    let outcome = engine.run(entry, &mut st);
+    assert!(
+        matches!(outcome, EngineOutcome::GuestExit(1)),
+        "init routine must run exactly once (counter==1), got {outcome}"
+    );
+    assert_eq!(
+        engine
+            .ctx()
+            .image
+            .memory
+            .read_bytes(base + 0x3000 + 8, 1)
+            .expect("state byte"),
+        vec![1],
+        "pthread_once __state byte must be marked done"
+    );
+}

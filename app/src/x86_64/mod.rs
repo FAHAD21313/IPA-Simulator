@@ -543,6 +543,10 @@ impl CodeBuffer {
     pub fn lzcnt_reg(&mut self, dst: Reg, src: Reg) {
         self.emit_sse(0xF3, 0xBD, dst.idx(), Operand::Reg(src), true);
     }
+    /// `lzcnt dst, src` at the given operand width (REX.W iff `sf`).
+    pub fn lzcnt_reg_sized(&mut self, dst: Reg, src: Reg, sf: bool) {
+        self.emit_sse(0xF3, 0xBD, dst.idx(), Operand::Reg(src), sf);
+    }
     pub fn andps(&mut self, dst: Reg, src: Operand) {
         self.emit_sse(0x00, 0x54, dst.idx(), src, false);
     }

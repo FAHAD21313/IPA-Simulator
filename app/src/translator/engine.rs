@@ -16,7 +16,7 @@
 
 use super::state::PC_DISP;
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 use crate::arm64::{Decoded, decode};
 use crate::loader::LoadedImage;
@@ -38,6 +38,12 @@ const ARENA_CAP: usize = 8 * 1024 * 1024;
 /// `pop r13; pop r12; pop rbx; ret` — mirrors the prologue pushes).
 /// The stub bytes are generated with `CodeBuffer` in `DynEngine::new`.
 const EPI_OFF: usize = 0;
+
+/// Sentinel guest PC used as x30 for host-initiated guest callbacks
+/// (e.g. a `pthread_once` init routine): when guest execution returns
+/// to it, the dispatcher pops the callback stack and resumes the
+/// import caller. Far outside every loaded guest VA range.
+const GUEST_CALLBACK_SENTINEL: u64 = 0xFFFF_FFFF_FFFF_FFF8;
 
 /// Shared guest-process context: one loaded image plus its memory facts.
 /// Per-thread architectural state lives in `GuestState` (caller-owned).
@@ -260,6 +266,13 @@ pub struct DynEngine {
     /// guest target -> linkage slot indices awaiting that block.
     pending: HashMap<u64, Vec<usize>>,
     next_slot: usize,
+    /// (return PC, result-for-x0) of host-initiated guest callbacks
+    /// in flight (innermost last); completed when execution reaches
+    /// `GUEST_CALLBACK_SENTINEL`.
+    callback_stack: Vec<(u64, u64)>,
+    /// pthread_once control addresses already fired (host-side mirror
+    /// of the guest __state byte, in case it lives in protected memory).
+    once_done: HashSet<u64>,
     pub config: EngineConfig,
     pub stats: EngineStats,
 }
@@ -281,6 +294,8 @@ impl DynEngine {
         // Publish the shared epilogue stub at offset 0, then go RX.
         let mut epi = crate::x86_64::CodeBuffer::new();
         crate::translator::state::emit_xmm_restores(&mut epi);
+        epi.pop_reg(crate::x86_64::Reg::Rsi);
+        epi.pop_reg(crate::x86_64::Reg::Rdi);
         epi.pop_reg(crate::x86_64::Reg::R13);
         epi.pop_reg(crate::x86_64::Reg::R12);
         epi.pop_reg(crate::x86_64::Reg::Rbx);
@@ -296,6 +311,8 @@ impl DynEngine {
             blocks: Vec::new(),
             pending: HashMap::new(),
             next_slot: 0,
+            callback_stack: Vec::new(),
+            once_done: HashSet::new(),
             config: EngineConfig::default(),
             stats: EngineStats::default(),
         })
@@ -553,6 +570,507 @@ impl DynEngine {
             // unsupported), so every key reads as NULL in this
             // single-threaded engine.
             "_pthread_getspecific" => 0,
+            "_pthread_once" => {
+                // Darwin pthread_once_t: { long __sig; volatile uchar
+                // __state; ... } zero-initialized. Run the init routine
+                // (guest callback) exactly once via the sentinel stack.
+                let done = img.memory.read_bytes(a + 8, 1).map(|v| v[0]).unwrap_or(1);
+                if done != 0 || b == 0 || self.once_done.contains(&a) {
+                    0
+                } else {
+                    img.memory.write_bytes(a + 8, &[1]).ok();
+                    self.once_done.insert(a);
+                    self.callback_stack.push((state.x[30], 0));
+                    state.x[30] = GUEST_CALLBACK_SENTINEL;
+                    state.pc = b;
+                    return ImportAction::Continue;
+                }
+            }
+            "_dlsym" => {
+                let name = img.memory.read_cstring(b).unwrap_or_default();
+                img.resolve_dlsym(&name)
+            }
+            "_$s10Foundation17NSLocalizedString_9tableName6bundle5value7commentS2S_SSSgSo8NSBundleCS2StF" =>
+            {
+                // No localization tables in this model: Foundation
+                // falls back to `value`, or to the key itself when the
+                // value string is empty. Swift String args are
+                // (buffer, countAndFlags) register pairs (value at x5/x6).
+                let value_empty = state.x[6] == 0
+                    || (state.x[6] >> 60 == 0xE && state.x[6] & 0x0FFF_FFFF_FFFF_FFFF == 0);
+                if value_empty {
+                    a
+                } else {
+                    state.x[1] = state.x[6];
+                    state.x[5]
+                }
+            }
+            "_NSLocalizedString" => {
+                // C API: (key, table, bundle, value, comment) NSString*.
+                match img.cfstring_text(c) {
+                    Some(v) if !v.is_empty() => c,
+                    _ => a,
+                }
+            }
+            "_dispatch_once_f" => {
+                // libdispatch once token: ~0 = done. Run the routine
+                // (x2) with the context (x1) exactly once; mark the
+                // token before the jump (single-threaded model).
+                if img.memory.read_u64(a).unwrap_or(u64::MAX) == u64::MAX || c == 0 {
+                    0
+                } else {
+                    img.memory.write_u64(a, u64::MAX).ok();
+                    self.callback_stack.push((state.x[30], 0));
+                    state.x[0] = b;
+                    state.x[30] = GUEST_CALLBACK_SENTINEL;
+                    state.pc = c;
+                    return ImportAction::Continue;
+                }
+            }
+            "_UIApplicationMain"
+            | "_$s5UIKit17UIApplicationMainys5Int32VAD_SpySpys4Int8VGGSgSSSgAJtF" => {
+                // Launch the app delegate's didFinishLaunching IMP via
+                // the sentinel callback stack (interpreter parity with
+                // begin_ui_main): Swift passes the delegate class name
+                // as a (ptr,len) String in x4/x5; the C API passes an
+                // NSString* in x3.
+                let name = (|| {
+                    if state.x[5] <= 4096 {
+                        let bytes = img
+                            .memory
+                            .read_bytes(state.x[4], state.x[5] as usize)
+                            .ok()?;
+                        String::from_utf8(bytes).ok()
+                    } else {
+                        None
+                    }
+                })()
+                .or_else(|| img.cfstring_text(state.x[3]).map(str::to_owned))
+                .or_else(|| img.memory.read_cstring(state.x[3]));
+                let launched = name
+                    .and_then(|n| img.lookup_class(&n))
+                    .and_then(|class_va| {
+                        let (imp, sel_va) =
+                            img.find_imp(class_va, "application:didFinishLaunchingWithOptions:")?;
+                        let app_class = img.external_class("UIApplication")?;
+                        let app = img.alloc_object(app_class)?;
+                        let delegate = img.alloc_object(class_va)?;
+                        Some((imp, sel_va, app, delegate))
+                    });
+                match launched {
+                    Some((imp, sel_va, app, delegate)) => {
+                        self.callback_stack.push((state.x[30], 0));
+                        state.x[0] = delegate;
+                        state.x[1] = sel_va;
+                        state.x[2] = app;
+                        state.x[3] = 0;
+                        state.x[30] = GUEST_CALLBACK_SENTINEL;
+                        state.pc = imp;
+                        return ImportAction::Continue;
+                    }
+                    None => 0,
+                }
+            }
+            "_objc_allocWithZone" | "_objc_alloc" => img.alloc_object(a).unwrap_or(0),
+            "_$sSa10FoundationE19_bridgeToObjectiveCSo7NSArrayCyF" => {
+                img.array_bridge_to_nsarray(a).unwrap_or(0)
+            }
+            "_objc_opt_self" => img.objc_opt_self(a).unwrap_or(0),
+            "_objc_release" => 0,
+            "_CFRunLoopGetMain" | "_CFRunLoopGetCurrent" => img.main_runloop().unwrap_or(0),
+            "_CFRunLoopAddSource" | "_CFRunLoopAddTimer" => {
+                img.cf_timer_activate(b);
+                img.runloop_add_source()
+            }
+            "_CFRunLoopTimerCreate" => img
+                .cf_timer_create(
+                    f64::from_bits(state.v[0] as u64),
+                    f64::from_bits(state.v[1] as u64),
+                    state.x[3],
+                    state.x[4],
+                )
+                .unwrap_or(0),
+            "_CADisplayLinkCreateWithTarget" => img.displaylink_create(a, b).unwrap_or(0),
+            "_CFRunLoopRemoveSource" => img.runloop_remove_source(),
+            "_CFRunLoopStop" => {
+                img.runloop_stop();
+                0
+            }
+            "_CFRunLoopWakeUp" => {
+                img.runloop_wake_up();
+                0
+            }
+            "_CFRunLoopRunInMode" => {
+                let timeout = f64::from_bits(state.v[0] as u64);
+                let now = img.ca_current_media_time();
+                if let Some((callback, info)) = img.due_timer(now) {
+                    self.callback_stack.push((state.x[30], 4));
+                    state.x[0] = info;
+                    state.x[30] = GUEST_CALLBACK_SENTINEL;
+                    state.pc = callback;
+                    return ImportAction::Continue;
+                }
+                if let Some(block) = img.dispatch_pop_main_block()
+                    && let Some(invoke) = img.block_invoke(block)
+                {
+                    self.callback_stack.push((state.x[30], 4));
+                    state.x[0] = block;
+                    state.x[30] = GUEST_CALLBACK_SENTINEL;
+                    state.pc = invoke;
+                    return ImportAction::Continue;
+                }
+                if let Some(block) = img.dispatch_pop_due_after(now)
+                    && let Some(invoke) = img.block_invoke(block)
+                {
+                    self.callback_stack.push((state.x[30], 4));
+                    state.x[0] = block;
+                    state.x[30] = GUEST_CALLBACK_SENTINEL;
+                    state.pc = invoke;
+                    return ImportAction::Continue;
+                }
+                if img.runloop_take_stopped() {
+                    2
+                } else if img.runloop_take_wakeup() || crate::window::take_pending_events() > 0 {
+                    4
+                } else {
+                    let secs = if timeout.is_finite() && timeout > 0.0 {
+                        timeout.min(0.05)
+                    } else {
+                        0.0
+                    };
+                    if crate::window::pump_slice(secs) {
+                        1
+                    } else {
+                        3
+                    }
+                }
+            }
+            "_CFRunLoopRun" => {
+                let mut result = 3;
+                for _ in 0..3 {
+                    result = if img.runloop_take_stopped() {
+                        2
+                    } else if img.runloop_take_wakeup() || crate::window::take_pending_events() > 0
+                    {
+                        4
+                    } else if crate::window::pump_slice(0.05) {
+                        1
+                    } else {
+                        3
+                    };
+                    if result != 3 {
+                        break;
+                    }
+                }
+                result
+            }
+            "_dispatch_queue_create" => img.dispatch_queue_create(b).unwrap_or(0),
+            "_dispatch_get_main_queue" => img
+                .dispatch_queue(crate::loader::DispatchQueueKind::Main)
+                .unwrap_or(0),
+            "_dispatch_get_global_queue" => img
+                .dispatch_queue(crate::loader::DispatchQueueKind::Global)
+                .unwrap_or(0),
+            "_dispatch_time" => {
+                let base = if a == 0 { img.dispatch_now_ns() } else { a };
+                base.wrapping_add(b)
+            }
+            "_dispatch_release" => 0,
+            "_CFDataCreate" => img.cfdata_create(b, c).unwrap_or(0),
+            "_CFDataGetLength" => img
+                .cfdata_bytes(a)
+                .map(|bytes| bytes.len() as u64)
+                .unwrap_or(0),
+            "_CFDataGetBytePtr" => img.cfdata_get_byte_ptr(a).unwrap_or(0),
+            "_CFStringCreateWithCString" => img.cfstring_create_with_cstring(b).unwrap_or(0),
+            "_CFStringGetLength" => img
+                .cfstring_text(a)
+                .map(|s| s.chars().count() as u64)
+                .unwrap_or(0),
+            "_CFAttributedStringCreate" => img.cf_attributed_string_create(b, c).unwrap_or(0),
+            "_CFDictionaryCreateMutable" => img.cf_dictionary_create().unwrap_or(0),
+            "_CFDictionarySetValue" => {
+                img.cf_dictionary_set(a, b, c);
+                0
+            }
+            "_CFRelease" => 0,
+            "_CGColorCreateDeviceRGB" | "_CGColorCreateGenericRGB" | "_CGColorCreateSRGB" => img
+                .cgcolor_create(
+                    f64::from_bits(state.v[0] as u64),
+                    f64::from_bits(state.v[1] as u64),
+                    f64::from_bits(state.v[2] as u64),
+                    f64::from_bits(state.v[3] as u64),
+                )
+                .unwrap_or(0),
+            "_CGColorGetComponents" => {
+                if let Some(cs) = img.cgcolor_components(a) {
+                    for (i, v) in cs.iter().enumerate() {
+                        img.memory.write_u64(b + (i as u64) * 8, v.to_bits()).ok();
+                    }
+                }
+                0
+            }
+            "_CGColorGetRed" | "_CGColorGetGreen" | "_CGColorGetBlue" | "_CGColorGetAlpha" => {
+                let idx = match symbol {
+                    "_CGColorGetRed" => 0,
+                    "_CGColorGetGreen" => 1,
+                    "_CGColorGetBlue" => 2,
+                    _ => 3,
+                };
+                let v = img
+                    .cgcolor_components(a)
+                    .map(|cs| cs[idx].to_bits())
+                    .unwrap_or(0);
+                state.v[0] = u128::from(v);
+                v
+            }
+            "_CATransactionBegin" => {
+                img.ca_transaction_begin();
+                0
+            }
+            "_CATransactionCommit" => {
+                img.ca_transaction_commit();
+                0
+            }
+            "_CATransactionFlush" => {
+                img.ca_transaction_flush();
+                0
+            }
+            "_CGDataProviderCreateWithData" => img.cg_provider_create_with_data(b, c).unwrap_or(0),
+            "_CGDataProviderCreateWithCFData" => img.cg_provider_create_with_cfdata(a).unwrap_or(0),
+            "_CGDataProviderCopyData" => img.cg_provider_copy_cfdata(a).unwrap_or(0),
+            "_CGImageCreate" => img
+                .cgimage_create(a, b, c, state.x[3], state.x[4], state.x[6])
+                .unwrap_or(0),
+            "_CGImageCreateWithImageInRect" => {
+                let rect = [
+                    f64::from_bits(state.v[0] as u64),
+                    f64::from_bits(state.v[1] as u64),
+                    f64::from_bits(state.v[2] as u64),
+                    f64::from_bits(state.v[3] as u64),
+                ];
+                img.cgimage_create_with_rect(a, rect).unwrap_or(0)
+            }
+            "_CGImageGetWidth" => img.cgimage(a).map(|i| i.width).unwrap_or(0),
+            "_CGImageGetHeight" => img.cgimage(a).map(|i| i.height).unwrap_or(0),
+            "_CGImageGetBitsPerComponent" => {
+                img.cgimage(a).map(|i| i.bits_per_component).unwrap_or(0)
+            }
+            "_CGImageGetBitsPerPixel" => img.cgimage(a).map(|i| i.bits_per_pixel).unwrap_or(0),
+            "_CGImageGetBytesPerRow" => img.cgimage(a).map(|i| i.bytes_per_row).unwrap_or(0),
+            "_CGBitmapContextCreate" => img.bitmap_context_create(b, c).unwrap_or(0),
+            "_CGBitmapContextCreateImage" => img.bitmap_context_create_image(a).unwrap_or(0),
+            "_CGContextSetFillColorWithColor" => {
+                let rgba = img.cgcolor_components(b).unwrap_or([0.0, 0.0, 0.0, 1.0]);
+                img.cg_context_set_fill_color(a, rgba);
+                0
+            }
+            "_CGContextSetRGBFillColor" => {
+                let rgba = [
+                    f64::from_bits(state.v[0] as u64),
+                    f64::from_bits(state.v[1] as u64),
+                    f64::from_bits(state.v[2] as u64),
+                    f64::from_bits(state.v[3] as u64),
+                ];
+                img.cg_context_set_fill_color(a, rgba);
+                0
+            }
+            "_CGContextFillRect" | "_CGContextClearRect" => {
+                let rect = [
+                    f64::from_bits(state.v[0] as u64),
+                    f64::from_bits(state.v[1] as u64),
+                    f64::from_bits(state.v[2] as u64),
+                    f64::from_bits(state.v[3] as u64),
+                ];
+                if symbol == "_CGContextFillRect" {
+                    img.cg_context_fill_rect(a, rect);
+                } else {
+                    img.cg_context_clear_rect(a, rect);
+                }
+                0
+            }
+            "_CGContextDrawImage" => {
+                let rect = [
+                    f64::from_bits(state.v[0] as u64),
+                    f64::from_bits(state.v[1] as u64),
+                    f64::from_bits(state.v[2] as u64),
+                    f64::from_bits(state.v[3] as u64),
+                ];
+                img.cg_context_draw_image(a, rect, b);
+                0
+            }
+            "_CGContextSaveGState" => {
+                img.cg_context_save_gstate(a);
+                0
+            }
+            "_CGContextRestoreGState" => {
+                img.cg_context_restore_gstate(a);
+                0
+            }
+            "_CGContextTranslateCTM" => {
+                let m = [
+                    1.0,
+                    0.0,
+                    0.0,
+                    1.0,
+                    f64::from_bits(state.v[0] as u64),
+                    f64::from_bits(state.v[1] as u64),
+                ];
+                img.cg_context_concat_transform(a, m);
+                0
+            }
+            "_CGContextScaleCTM" => {
+                let m = [
+                    f64::from_bits(state.v[0] as u64),
+                    0.0,
+                    0.0,
+                    f64::from_bits(state.v[1] as u64),
+                    0.0,
+                    0.0,
+                ];
+                img.cg_context_concat_transform(a, m);
+                0
+            }
+            "_CGContextRotateCTM" => {
+                let ang = f64::from_bits(state.v[0] as u64);
+                let m = [ang.cos(), ang.sin(), -ang.sin(), ang.cos(), 0.0, 0.0];
+                img.cg_context_concat_transform(a, m);
+                0
+            }
+            "_CGContextConcatCTM" => {
+                let m = [
+                    f64::from_bits(state.v[0] as u64),
+                    f64::from_bits(state.v[1] as u64),
+                    f64::from_bits(state.v[2] as u64),
+                    f64::from_bits(state.v[3] as u64),
+                    f64::from_bits(state.v[4] as u64),
+                    f64::from_bits(state.v[5] as u64),
+                ];
+                img.cg_context_concat_transform(a, m);
+                0
+            }
+            "_CTFontCreateWithName" => img
+                .ct_font_create(a, f64::from_bits(state.v[0] as u64))
+                .unwrap_or(0),
+            "_CTLineCreateWithAttributedString" => img.ct_line_create(a).unwrap_or(0),
+            "_CTLineDraw" => {
+                img.ct_line_draw(a, b);
+                0
+            }
+            "_CGAffineTransformMakeTranslation"
+            | "_CGAffineTransformMakeScale"
+            | "_CGAffineTransformMakeRotation"
+            | "_CGAffineTransformConcat" => {
+                let d = |i: usize| f64::from_bits(state.v[i] as u64);
+                let m: [f64; 6] = match symbol {
+                    "_CGAffineTransformMakeTranslation" => [1.0, 0.0, 0.0, 1.0, d(0), d(1)],
+                    "_CGAffineTransformMakeScale" => [d(0), 0.0, 0.0, d(1), 0.0, 0.0],
+                    "_CGAffineTransformMakeRotation" => {
+                        let ang = d(0);
+                        [ang.cos(), ang.sin(), -ang.sin(), ang.cos(), 0.0, 0.0]
+                    }
+                    _ => {
+                        let m1 = [d(0), d(1), d(2), d(3), d(4), d(5)];
+                        let m2 = [d(6), d(7), d(8), d(9), d(10), d(11)];
+                        crate::loader::affine_concat(&m1, &m2)
+                    }
+                };
+                let sret = state.x[8];
+                if sret != 0 {
+                    for (i, v) in m.iter().enumerate() {
+                        img.memory
+                            .write_u64(sret + (i as u64) * 8, v.to_bits())
+                            .ok();
+                    }
+                }
+                sret
+            }
+            "_swift_getObjCClassFromMetadata" | "_swift_getObjCClassMetadata" => {
+                img.swift_get_objc_class(a).unwrap_or(0)
+            }
+            "_NSStringFromClass" => img.ns_string_from_class(a).unwrap_or(0),
+            "_objc_msgSend" => {
+                let fp = [
+                    f64::from_bits(state.v[0] as u64),
+                    f64::from_bits(state.v[1] as u64),
+                    f64::from_bits(state.v[2] as u64),
+                    f64::from_bits(state.v[3] as u64),
+                ];
+                let r = img.objc_msg_send(a, b, false, fp, state.x[8], c);
+                if img.memory.read_cstring(b).as_deref() == Some("pointSize") {
+                    state.v[0] = u128::from(r);
+                }
+                r
+            }
+            "_objc_msgSendSuper2" | "_objc_msgSendSuper" => {
+                let fp = [
+                    f64::from_bits(state.v[0] as u64),
+                    f64::from_bits(state.v[1] as u64),
+                    f64::from_bits(state.v[2] as u64),
+                    f64::from_bits(state.v[3] as u64),
+                ];
+                let r = img.objc_msg_send(a, b, true, fp, state.x[8], c);
+                if img.memory.read_cstring(b).as_deref() == Some("pointSize") {
+                    state.v[0] = u128::from(r);
+                }
+                r
+            }
+            crate::cpu::BRIDGE_TO_OBJECTIVE_C => img.bridge_to_objective_c(a, b).unwrap_or(0),
+            "_$s10Foundation6LocaleV18preferredLanguagesSaySSGvgZ" => {
+                img.locale_preferred_languages().unwrap_or(0)
+            }
+            "__tlv_bootstrap" => img.tlv_bootstrap(a).unwrap_or(0),
+            "_CCRandomGenerateBytes" => img.cc_random_generate_bytes(a, b),
+            "_CACurrentMediaTime" => {
+                let t = img.ca_current_media_time();
+                state.v[0] = u128::from(t.to_bits());
+                t.to_bits()
+            }
+            "_$sSS18_fromUTF8RepairingySS6result_Sb11repairsMadetSRys5UInt8VGFZ" => {
+                match img.string_from_utf8_repairing(a, b) {
+                    Some((buffer, len, repairs)) => {
+                        state.x[1] = len;
+                        state.x[2] = repairs;
+                        buffer
+                    }
+                    None => 0,
+                }
+            }
+            crate::cpu::BRIDGE_FROM_OBJECTIVE_C => match img.bridge_string(a) {
+                Some((ptr, len)) => {
+                    state.x[1] = len;
+                    ptr
+                }
+                None => 0,
+            },
+            "_$sScMMa" => img.main_actor_metadata(),
+            "_$sScM6sharedScMvgZ" | "_$sScA15unownedExecutorScevgTj" => {
+                img.main_actor().unwrap_or(0)
+            }
+            "_swift_task_isCurrentExecutor" => u64::from(img.is_main_actor(a)),
+            "_swift_task_reportUnexpectedExecutor" => 0,
+            "_swift_allocObject" => img.swift_alloc_object(a, b, c),
+            "_swift_initStaticObject" => img.swift_init_static_object(a),
+            "_swift_getWitnessTable" => img.swift_get_witness_table(a, b),
+            "_$sSa28_allocateBufferUninitialized15minimumCapacitys06_ArrayB0VyxGSi_tFZ" => {
+                img.swift_allocate_buffer_uninitialized(a, b)
+            }
+            "_swift_getTypeByMangledNameInContext" | "_swift_getTypeByMangledName" => {
+                img.type_by_mangled_name(a, b)
+            }
+            crate::cpu::COMMANDLINE_UNSAFE_ARGV => img.commandline_argv().unwrap_or(0),
+            crate::cpu::COMMANDLINE_ARGC => img.commandline_argc(),
+            "_os_log_create" => img.os_log_create(),
+            "_os_log_enabled"
+            | "_os_log_type_enabled"
+            | "_os_log"
+            | "_os_logv"
+            | "_os_log_fallback"
+            | "_os_log_with_type" => 0,
+            "_getenv" => img.guest_getenv(a),
+            "_setenv" => img.guest_setenv(a, b, c),
+            "_unsetenv" => img.guest_unsetenv(a),
+            "_malloc_size" => img.malloc_size(a),
             "_malloc" => img.host_malloc(a),
             "_calloc" => img.host_calloc(a, b),
             "_realloc" => img.host_realloc(a, b),
@@ -586,6 +1104,7 @@ impl DynEngine {
                     .collect();
                 img.guest_sscanf(a, b, &args) as u64
             }
+            "_mach_absolute_time" | "_mach_continuous_time" => img.mach_time_ns(),
             "_mach_timebase_info" => {
                 // x86 mach_absolute_time is nanoseconds: numer=denom=1.
                 img.memory.write_bytes(a, &1u32.to_le_bytes()).ok();
@@ -604,6 +1123,22 @@ impl DynEngine {
                 img.mem_set(a, 0, 8);
                 0
             }
+            "_pthread_rwlock_init" => {
+                img.mem_set(a, 0, 72);
+                0
+            }
+            "_pthread_rwlockattr_init" => {
+                img.mem_set(a, 0, 24);
+                0
+            }
+            "_pthread_rwlock_rdlock"
+            | "_pthread_rwlock_wrlock"
+            | "_pthread_rwlock_unlock"
+            | "_pthread_rwlock_tryrdlock"
+            | "_pthread_rwlock_trywrlock"
+            | "_pthread_rwlock_destroy"
+            | "_pthread_rwlockattr_destroy"
+            | "_pthread_rwlockattr_setkind_np" => 0,
             "_pthread_mutex_lock"
             | "_pthread_mutex_unlock"
             | "_pthread_mutex_trylock"
@@ -713,7 +1248,41 @@ impl DynEngine {
                 }
             }
             "_getpagesize" => 4096,
+            "___chkstk_darwin" | "__chkstk_darwin" => 0,
             "_getpid" => u64::from(std::process::id()),
+            "___cxa_guard_acquire" | "__cxa_guard_acquire" => img.cxa_guard_acquire(a),
+            "___cxa_guard_release" | "__cxa_guard_release" => {
+                img.cxa_guard_release(a);
+                0
+            }
+            "___cxa_guard_abort" | "__cxa_guard_abort" => {
+                img.cxa_guard_abort(a);
+                0
+            }
+            "_gettimeofday" => img.write_timeval(a, b),
+            "_semaphore_create" => img.semaphore_create(b, state.x[3]),
+            "_semaphore_signal" => img.semaphore_signal(a),
+            "_semaphore_signal_all" => img.semaphore_signal_all(a),
+            "_semaphore_wait" => img.semaphore_wait(a),
+            "_semaphore_destroy" => img.semaphore_destroy(a),
+            "_clock_gettime" => img.write_timespec(a, b),
+            "_time" => {
+                let secs = img.wall_clock().0 as u64;
+                if a != 0 {
+                    img.memory.write_u64(a, secs).ok();
+                }
+                secs
+            }
+            "_nanosleep" => {
+                let sec = img.memory.read_u64(a).unwrap_or(0);
+                let nsec = img.memory.read_u64(a + 8).unwrap_or(0);
+                LoadedImage::guest_sleep_ns(sec.saturating_mul(1_000_000_000).saturating_add(nsec));
+                0
+            }
+            "_usleep" => {
+                LoadedImage::guest_sleep_ns(a.saturating_mul(1000));
+                0
+            }
             "_sysctlbyname" => img.sysctlbyname(a, b, c),
             "__availability_version_check" => img.availability_check(a, b),
             "__ZNSt3__112__next_primeEm" => crate::isa::next_prime_u64(a),
@@ -830,6 +1399,14 @@ impl DynEngine {
             | "_swift_retain"
             | "_swift_retain_n"
             | "_swift_bridgeObjectRetain" => a,
+            "_swift_bridgeObjectRelease" => 0,
+            "_swift_instantiateGenericMetadata" => img.swift_instantiate_generic_metadata(a),
+            "_swift_willThrow" | "_swift_getErrorValue" => a,
+            "_swift_allocError" => img.swift_alloc_error(a),
+            "_simulator_witness_noop" => 0,
+            "_swift_release" => 0,
+            "_swift_isUniquelyReferenced_nonNull_native"
+            | "_swift_isUniquelyReferenced_nonNull" => img.swift_is_uniquely_referenced(a),
             "__Znwm" | "__Znam" | "__ZnwmRKSt9nothrow_t" => img.host_malloc(a),
             // libc++ __shared_weak_count refcount ops. Layout: vptr
             // at +0, shared_owners at +8, weak_owners at +16 (atomic
@@ -887,6 +1464,22 @@ impl DynEngine {
         state.pc = entry;
         let mut pc = entry;
         loop {
+            if pc == GUEST_CALLBACK_SENTINEL {
+                match self.callback_stack.pop() {
+                    Some((0, _)) => return EngineOutcome::MainReturned,
+                    Some((ret_pc, ret_val)) => {
+                        state.x[0] = ret_val;
+                        state.pc = ret_pc;
+                        pc = ret_pc;
+                        continue;
+                    }
+                    None => {
+                        return EngineOutcome::InternalError(
+                            "guest callback sentinel reached with empty callback stack".into(),
+                        );
+                    }
+                }
+            }
             if debug {
                 eprintln!(
                     "engine dispatch pc={pc:#x} sp={:#x} x30={:#x}",
@@ -899,6 +1492,9 @@ impl DynEngine {
                 && (self.stats.dispatcher_entries as u64).is_multiple_of(self.config.pump_interval)
             {
                 pump();
+                if self.ctx.image.ca_take_dirty_snapshot() {
+                    crate::window::set_render_layers(self.ctx.image.flatten_visible());
+                }
             }
             if self.stats.block_entries as u64 > self.config.max_block_entries {
                 return EngineOutcome::BudgetExceeded;
