@@ -1085,4 +1085,75 @@ impl LoadedImage {
         self.memory.write_u64(base + 24, (capacity << 1) | 1).ok();
         base
     }
+
+    /// `_swift_dynamicCastObjCClass(object, metatype)`: return the
+    /// object when its ObjC class is the metatype's class (or a
+    /// known mutable subclass of it), else 0.
+    pub fn swift_dynamic_cast_objc_class(&mut self, object: u64, metatype: u64) -> u64 {
+        if object == 0 || metatype == 0 {
+            return 0;
+        }
+        // Target class name from the metatype.
+        let target = self
+            .external_classes
+            .iter()
+            .find(|(_, va)| **va == metatype)
+            .map(|(name, _)| name.clone())
+            .or_else(|| {
+                self.type_metadata_cache
+                    .iter()
+                    .find(|(_, va)| **va == metatype)
+                    .and_then(|(key, _)| {
+                        // ObjC type encoding `So<length><name>C`.
+                        let s = std::str::from_utf8(key).ok()?;
+                        let rest = s.strip_prefix("So")?;
+                        let digits: usize = rest.chars().take_while(|c| c.is_ascii_digit()).count();
+                        let len: usize = rest[..digits].parse().ok()?;
+                        let name = &rest[digits..digits + len];
+                        if rest[digits + len..].starts_with('C') {
+                            Some(name.to_string())
+                        } else {
+                            None
+                        }
+                    })
+            })
+            .or_else(|| self.class_name(metatype))
+            .filter(|n| !n.is_empty() && n.len() <= 128);
+        let Some(target) = target else {
+            return 0;
+        };
+        let Some(isa) = self.memory.read_u64(object).ok().filter(|&v| v != 0) else {
+            return 0;
+        };
+        let Some(object_class) = self.class_name(isa) else {
+            return 0;
+        };
+        let mutable_subclass = matches!(
+            (target.as_str(), object_class.as_str()),
+            ("NSString", "NSMutableString")
+                | ("NSData", "NSMutableData")
+                | ("NSArray", "NSMutableArray")
+                | ("NSDictionary", "NSMutableDictionary")
+                | ("NSSet", "NSMutableSet")
+                | ("NSNumber", "NSDecimalNumber")
+        );
+        if object_class == target || mutable_subclass {
+            object
+        } else {
+            0
+        }
+    }
+
+    /// `_swift_dynamicCastClassUnconditional(object, metatype)`:
+    /// like `swift_dynamicCastObjCClass`, but traps on failure in
+    /// the real runtime. The modelled runtime cannot prove
+    /// failure for classes without hierarchy info, so it returns
+    /// the object (the guest's force-cast precondition).
+    pub fn swift_dynamic_cast_class_unconditional(&mut self, object: u64, metatype: u64) -> u64 {
+        if object == 0 {
+            return 0;
+        }
+        let _ = self.swift_dynamic_cast_objc_class(object, metatype);
+        object
+    }
 }
