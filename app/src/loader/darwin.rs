@@ -17,6 +17,8 @@
 //! calls, and guest-memory layout constants live in
 //! loader/guest_memory.rs.
 
+use std::collections::BTreeMap;
+
 use super::{
     CfDisplayLink, CfTimer, DispatchQueueKind, LoadedImage, displaylink_due, timer_next_fire,
 };
@@ -511,5 +513,51 @@ impl LoadedImage {
             return u64::MAX;
         }
         0
+    }
+
+    pub fn cfdata_create(&mut self, bytes_ptr: u64, len: u64) -> Option<u64> {
+        let len = usize::try_from(len).ok()?;
+        if len > 16 * 1024 * 1024 {
+            return None;
+        }
+        let bytes = self.memory.read_bytes(bytes_ptr, len).ok()?;
+        let object = self.token_object("CFData", 16)?;
+        self.cfdata_store.insert(object, bytes);
+        Some(object)
+    }
+
+    pub fn cfdata_bytes(&self, object: u64) -> Option<&Vec<u8>> {
+        self.cfdata_store.get(&object)
+    }
+
+    pub fn cfstring_create_with_cstring(&mut self, cstr_ptr: u64) -> Option<u64> {
+        let text = self.memory.read_cstring(cstr_ptr)?;
+        let object = self.token_object("CFString", 16)?;
+        self.cfstring_store.insert(object, text);
+        Some(object)
+    }
+
+    pub fn cfstring_text(&self, object: u64) -> Option<&str> {
+        self.cfstring_store.get(&object).map(String::as_str)
+    }
+
+    /// Stable guest pointer to a copy of a CFData's bytes.
+    pub fn cfdata_get_byte_ptr(&mut self, object: u64) -> Option<u64> {
+        let bytes = self.cfdata_store.get(&object)?.clone();
+        let ptr = self.alloc(bytes.len().max(1) as u64, 8)?;
+        self.memory.write_bytes(ptr, &bytes).ok()?;
+        Some(ptr)
+    }
+
+    pub fn cf_dictionary_create(&mut self) -> Option<u64> {
+        let object = self.token_object("CFDictionary", 16)?;
+        self.cf_dictionaries.insert(object, BTreeMap::new());
+        Some(object)
+    }
+
+    pub fn cf_dictionary_set(&mut self, dict: u64, key: u64, value: u64) {
+        if let Some(d) = self.cf_dictionaries.get_mut(&dict) {
+            d.insert(key, value);
+        }
     }
 }

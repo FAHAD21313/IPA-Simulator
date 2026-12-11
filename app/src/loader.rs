@@ -3,8 +3,13 @@ use std::collections::BTreeMap;
 use crate::error::{AppError, AppResult};
 use crate::macho::{LinkeditRange, MachO};
 
+pub mod core_graphics;
+pub mod core_text;
 pub mod darwin;
 pub mod foundation;
+pub mod graphics;
+pub mod quartz_core;
+pub use graphics::{FlatOp, FlatRect, affine_concat};
 pub mod guest_memory;
 pub mod objc;
 pub mod swift_meta;
@@ -558,190 +563,6 @@ pub fn repair_utf8(bytes: &[u8]) -> (Vec<u8>, bool) {
     (out, repairs)
 }
 
-/// Flatten a captured node tree into drawable rects (see
-/// `LoadedImage::flatten_visible`).
-pub fn flatten_nodes(
-    nodes: &BTreeMap<u64, CaNode>,
-    colors: &BTreeMap<u64, [f64; 4]>,
-    view_for_layer: &BTreeMap<u64, u64>,
-    images: &BTreeMap<u64, CgImage>,
-) -> Vec<FlatRect> {
-    #[allow(clippy::too_many_arguments)]
-    fn expand_ops(
-        ops: &[DrawOp],
-        images: &BTreeMap<u64, CgImage>,
-        off_x: f64,
-        off_y: f64,
-        scale_x: f64,
-        scale_y: f64,
-        alpha: f64,
-        depth: u32,
-        out: &mut Vec<FlatOp>,
-    ) {
-        if depth > 8 {
-            return;
-        }
-        for op in ops {
-            match op {
-                DrawOp::Fill { rect, rgba } => out.push(FlatOp::Fill {
-                    rect: [
-                        off_x + rect[0] * scale_x,
-                        off_y + rect[1] * scale_y,
-                        rect[2] * scale_x,
-                        rect[3] * scale_y,
-                    ],
-                    rgba: [rgba[0], rgba[1], rgba[2], rgba[3] * alpha],
-                }),
-                DrawOp::Clear { rect } => out.push(FlatOp::Fill {
-                    rect: [
-                        off_x + rect[0] * scale_x,
-                        off_y + rect[1] * scale_y,
-                        rect[2] * scale_x,
-                        rect[3] * scale_y,
-                    ],
-                    rgba: [0.0, 0.0, 0.0, 0.0],
-                }),
-                DrawOp::Text {
-                    text,
-                    size,
-                    rgba,
-                    x,
-                    y,
-                    font,
-                } => out.push(FlatOp::Text {
-                    text: text.clone(),
-                    size: size * scale_y,
-                    rgba: [rgba[0], rgba[1], rgba[2], rgba[3] * alpha],
-                    x: off_x + x * scale_x,
-                    y: off_y + y * scale_y,
-                    font: *font,
-                }),
-                DrawOp::Image { rect, image } => {
-                    if let Some(img) = images.get(image) {
-                        let sx = if img.width > 0 {
-                            rect[2] / img.width as f64
-                        } else {
-                            1.0
-                        };
-                        let sy = if img.height > 0 {
-                            rect[3] / img.height as f64
-                        } else {
-                            1.0
-                        };
-                        expand_ops(
-                            &img.ops,
-                            images,
-                            off_x + rect[0] * scale_x,
-                            off_y + rect[1] * scale_y,
-                            scale_x * sx,
-                            scale_y * sy,
-                            alpha,
-                            depth + 1,
-                            out,
-                        );
-                    }
-                }
-            }
-        }
-    }
-    #[allow(clippy::too_many_arguments)]
-    fn walk(
-        nodes: &BTreeMap<u64, CaNode>,
-        colors: &BTreeMap<u64, [f64; 4]>,
-        view_for_layer: &BTreeMap<u64, u64>,
-        images: &BTreeMap<u64, CgImage>,
-        key: u64,
-        off_x: f64,
-        off_y: f64,
-        alpha: f64,
-        depth: u32,
-        out: &mut Vec<FlatRect>,
-    ) {
-        if depth > 64 {
-            return;
-        }
-        let Some(node) = nodes.get(&key) else {
-            return;
-        };
-        if node.hidden {
-            return;
-        }
-        let alpha = alpha * node.opacity;
-        let x = off_x + node.frame[0];
-        let y = off_y + node.frame[1];
-        let is_view_layer = node.is_layer && view_for_layer.contains_key(&key);
-        if !is_view_layer {
-            let rgba = node
-                .background_color
-                .and_then(|c| colors.get(&c).copied())
-                .map(|c| [c[0], c[1], c[2], c[3] * alpha]);
-            let mut ops: Vec<FlatOp> = Vec::new();
-            if let Some(img_id) = node.contents
-                && let Some(img) = images.get(&img_id)
-            {
-                let sx = if img.width > 0 {
-                    node.frame[2] / img.width as f64
-                } else {
-                    1.0
-                };
-                let sy = if img.height > 0 {
-                    node.frame[3] / img.height as f64
-                } else {
-                    1.0
-                };
-                expand_ops(&img.ops, images, x, y, sx, sy, alpha, 0, &mut ops);
-            }
-            let rgba = rgba.unwrap_or([0.85, 0.85, 0.85, alpha]);
-            if node.background_color.is_some() || node.contents.is_some() {
-                out.push(FlatRect {
-                    x,
-                    y,
-                    w: node.frame[2],
-                    h: node.frame[3],
-                    rgba,
-                    ops,
-                });
-            }
-        }
-        for child in &node.children {
-            walk(
-                nodes,
-                colors,
-                view_for_layer,
-                images,
-                *child,
-                x,
-                y,
-                alpha,
-                depth + 1,
-                out,
-            );
-        }
-    }
-    let mut out = Vec::new();
-    let mut roots: Vec<u64> = nodes
-        .iter()
-        .filter(|(_, n)| n.parent.is_none())
-        .map(|(k, _)| *k)
-        .collect();
-    roots.sort_unstable();
-    for root in roots {
-        walk(
-            nodes,
-            colors,
-            view_for_layer,
-            images,
-            root,
-            0.0,
-            0.0,
-            1.0,
-            0,
-            &mut out,
-        );
-    }
-    out
-}
-
 /// Parse the nominal type name out of a Swift descriptor symbol such
 /// as `_$ss23_ContiguousArrayStorageCMn` or `_$ss6UInt32VMn`:
 /// strip the `_$s`/`_$S` prefix, skip the module (known-module
@@ -822,6 +643,9 @@ pub struct LoadedImage {
     /// Loaded images in dyld order: (header VA, slide, name).
     /// Element 0 is the main executable (slide 0).
     dyld_images: Vec<(u64, u64, String)>,
+    /// Graphics subsystem state (owned component; see
+    /// `loader::graphics::GraphicsState`).
+    graphics: graphics::GraphicsState,
     /// Guest threading subsystem state (owned component; see
     /// `loader::threads::ThreadState`).
     threading: threads::ThreadState,
@@ -856,20 +680,8 @@ pub struct LoadedImage {
     runloop_stopped: bool,
     runloop_wakeups: u64,
     runloop_sources: i64,
-    cgcolors: BTreeMap<u64, [f64; 4]>,
-    ca_nodes: BTreeMap<u64, CaNode>,
-    layer_for_view: BTreeMap<u64, u64>,
-    view_for_layer: BTreeMap<u64, u64>,
-    ca_transaction_depth: u32,
-    ca_dirty: bool,
     cfdata_store: BTreeMap<u64, Vec<u8>>,
     cfstring_store: BTreeMap<u64, String>,
-    cgproviders: BTreeMap<u64, Vec<u8>>,
-    cgimages: BTreeMap<u64, CgImage>,
-    cgcontexts: BTreeMap<u64, CgContext>,
-    ct_fonts: BTreeMap<u64, (crate::font::FontKind, f64)>,
-    ct_attrstrings: BTreeMap<u64, (String, crate::font::FontKind, f64)>,
-    ct_lines: BTreeMap<u64, u64>,
     start_instant: std::time::Instant,
     /// Virtual media-clock advance applied on top of host elapsed
     /// time (run-loop idle turns jump to the next due timer).
@@ -882,7 +694,6 @@ pub struct LoadedImage {
     processinfo_singleton: Option<u64>,
     /// Guest environment variables: name -> (value, guest C-string ptr).
     environ: BTreeMap<String, (String, u64)>,
-    uifonts: BTreeMap<u64, (crate::font::FontKind, f64)>,
     main_queue: Option<u64>,
     global_queue: Option<u64>,
     main_queue_blocks: std::collections::VecDeque<u64>,
@@ -969,153 +780,6 @@ pub fn timer_next_fire(fire_at: f64, interval: f64, now: f64) -> Option<f64> {
 /// Whether a 60 Hz display link is due.
 pub fn displaylink_due(last_tick: f64, now: f64) -> bool {
     now - last_tick >= 1.0 / 60.0
-}
-
-/// One recorded drawing operation inside a bitmap context / image.
-#[derive(Debug, Clone, PartialEq)]
-pub enum DrawOp {
-    Fill {
-        rect: [f64; 4],
-        rgba: [f64; 4],
-    },
-    Clear {
-        rect: [f64; 4],
-    },
-    Text {
-        text: String,
-        size: f64,
-        rgba: [f64; 4],
-        x: f64,
-        y: f64,
-        font: crate::font::FontKind,
-    },
-    Image {
-        rect: [f64; 4],
-        image: u64,
-    },
-}
-
-/// Captured CGImage: dimensions plus either pixel bytes (provider
-/// images) or recorded draw operations (context images).
-#[derive(Debug, Clone)]
-pub struct CgImage {
-    pub width: u64,
-    pub height: u64,
-    pub bits_per_component: u64,
-    pub bits_per_pixel: u64,
-    pub bytes_per_row: u64,
-    pub ops: Vec<DrawOp>,
-}
-
-/// Captured bitmap graphics context with its current transform,
-/// fill color, and recorded operations.
-#[derive(Debug, Clone)]
-pub struct CgContext {
-    pub width: u64,
-    pub height: u64,
-    pub fill: [f64; 4],
-    pub transform: [f64; 6],
-    pub ops: Vec<DrawOp>,
-    pub gstate_stack: Vec<([f64; 4], [f64; 6])>,
-}
-
-/// Captured state for one view/layer object in the render tree.
-#[derive(Debug, Clone)]
-pub struct CaNode {
-    pub frame: [f64; 4],
-    pub background_color: Option<u64>,
-    pub opacity: f64,
-    pub hidden: bool,
-    pub corner_radius: f64,
-    pub border_width: f64,
-    pub border_color: Option<u64>,
-    pub contents: Option<u64>,
-    pub parent: Option<u64>,
-    pub children: Vec<u64>,
-    pub is_layer: bool,
-}
-
-impl Default for CaNode {
-    fn default() -> Self {
-        CaNode {
-            frame: [0.0, 0.0, 0.0, 0.0],
-            background_color: None,
-            opacity: 1.0,
-            hidden: false,
-            corner_radius: 0.0,
-            border_width: 0.0,
-            border_color: None,
-            contents: None,
-            parent: None,
-            children: Vec::new(),
-            is_layer: false,
-        }
-    }
-}
-
-/// One flattened, drawable rectangle (points, CoreAnimation
-/// top-left origin) with effective (premultiplied) alpha.
-#[derive(Debug, Clone, PartialEq)]
-pub struct FlatRect {
-    pub x: f64,
-    pub y: f64,
-    pub w: f64,
-    pub h: f64,
-    pub rgba: [f64; 4],
-    pub ops: Vec<FlatOp>,
-}
-
-/// A fully-resolved draw operation in window coordinates.
-#[derive(Debug, Clone, PartialEq)]
-pub enum FlatOp {
-    Fill {
-        rect: [f64; 4],
-        rgba: [f64; 4],
-    },
-    Text {
-        text: String,
-        size: f64,
-        rgba: [f64; 4],
-        x: f64,
-        y: f64,
-        font: crate::font::FontKind,
-    },
-}
-
-/// Affine transform [a, b, c, d, tx, ty]:
-/// x' = a*x + c*y + tx, y' = b*x + d*y + ty.
-pub fn affine_concat(t: &[f64; 6], m: &[f64; 6]) -> [f64; 6] {
-    [
-        t[0] * m[0] + t[1] * m[2],
-        t[0] * m[1] + t[1] * m[3],
-        t[2] * m[0] + t[3] * m[2],
-        t[2] * m[1] + t[3] * m[3],
-        t[4] * m[0] + t[5] * m[2] + m[4],
-        t[4] * m[1] + t[5] * m[3] + m[5],
-    ]
-}
-
-/// Transform an axis-aligned rect by an affine and return its bounds.
-pub fn transform_rect(rect: [f64; 4], t: &[f64; 6]) -> [f64; 4] {
-    let corners = [
-        (rect[0], rect[1]),
-        (rect[0] + rect[2], rect[1]),
-        (rect[0], rect[1] + rect[3]),
-        (rect[0] + rect[2], rect[1] + rect[3]),
-    ];
-    let mut min_x = f64::INFINITY;
-    let mut min_y = f64::INFINITY;
-    let mut max_x = f64::NEG_INFINITY;
-    let mut max_y = f64::NEG_INFINITY;
-    for (x, y) in corners {
-        let tx = t[0] * x + t[2] * y + t[4];
-        let ty = t[1] * x + t[3] * y + t[5];
-        min_x = min_x.min(tx);
-        min_y = min_y.min(ty);
-        max_x = max_x.max(tx);
-        max_y = max_y.max(ty);
-    }
-    [min_x, min_y, max_x - min_x, max_y - min_y]
 }
 
 fn malformed(exe: &str) -> AppError {
@@ -1299,20 +963,9 @@ pub fn load_images(
         runloop_stopped: false,
         runloop_wakeups: 0,
         runloop_sources: 0,
-        cgcolors: BTreeMap::new(),
-        ca_nodes: BTreeMap::new(),
-        layer_for_view: BTreeMap::new(),
-        view_for_layer: BTreeMap::new(),
-        ca_transaction_depth: 0,
-        ca_dirty: false,
+        graphics: graphics::GraphicsState::default(),
         cfdata_store: BTreeMap::new(),
         cfstring_store: BTreeMap::new(),
-        cgproviders: BTreeMap::new(),
-        cgimages: BTreeMap::new(),
-        cgcontexts: BTreeMap::new(),
-        ct_fonts: BTreeMap::new(),
-        ct_attrstrings: BTreeMap::new(),
-        ct_lines: BTreeMap::new(),
         start_instant: std::time::Instant::now(),
         media_time_offset: 0.0,
         cf_timers: BTreeMap::new(),
@@ -1321,7 +974,6 @@ pub fn load_images(
         nsarray_store: BTreeMap::new(),
         processinfo_singleton: None,
         environ: BTreeMap::new(),
-        uifonts: BTreeMap::new(),
         main_queue: None,
         global_queue: None,
         main_queue_blocks: std::collections::VecDeque::new(),
@@ -2914,97 +2566,6 @@ impl LoadedImage {
         Some((word0, word1, u64::from(repairs)))
     }
 
-    /// `CGColorCreateDeviceRGB` (and Generic/SRGB variants):
-    /// allocate a color object carrying the four components.
-    pub fn cgcolor_create(&mut self, r: f64, g: f64, b: f64, a: f64) -> Option<u64> {
-        let isa = self.external_class("CGColor")?;
-        let object = self.alloc(32, 8)?;
-        self.memory.write_u64(object, isa).ok()?;
-        self.memory.write_u64(object + 8, 1u64 << 32).ok()?;
-        self.cgcolors.insert(object, [r, g, b, a]);
-        Some(object)
-    }
-
-    pub fn cgcolor_components(&self, object: u64) -> Option<[f64; 4]> {
-        self.cgcolors.get(&object).copied()
-    }
-
-    pub fn ca_transaction_begin(&mut self) {
-        self.ca_transaction_depth += 1;
-    }
-
-    pub fn ca_transaction_commit(&mut self) {
-        self.ca_transaction_depth = self.ca_transaction_depth.saturating_sub(1);
-        if self.ca_transaction_depth == 0 {
-            self.ca_dirty = true;
-        }
-    }
-
-    pub fn ca_transaction_flush(&mut self) {
-        self.ca_dirty = true;
-    }
-
-    fn ca_node(&mut self, object: u64) -> &mut CaNode {
-        self.ca_nodes.entry(object).or_default()
-    }
-
-    /// The `CALayer` associated with a view object (allocated once),
-    /// mirroring the view's frame/background at creation time.
-    pub fn layer_for_view(&mut self, view: u64) -> Option<u64> {
-        if let Some(&layer) = self.layer_for_view.get(&view) {
-            return Some(layer);
-        }
-        let class = self.external_class("CALayer")?;
-        let layer = self.alloc_object(class)?;
-        self.layer_for_view.insert(view, layer);
-        self.view_for_layer.insert(layer, view);
-        let frame = self
-            .ca_nodes
-            .get(&view)
-            .map(|n| n.frame)
-            .unwrap_or([0.0; 4]);
-        let bg = self.ca_nodes.get(&view).and_then(|n| n.background_color);
-        let node = self.ca_node(layer);
-        node.is_layer = true;
-        node.frame = frame;
-        node.background_color = bg;
-        Some(layer)
-    }
-
-    fn ca_sync_layer(&mut self, view: u64) {
-        if let Some(&layer) = self.layer_for_view.get(&view) {
-            let (frame, bg) = match self.ca_nodes.get(&view) {
-                Some(n) => (n.frame, n.background_color),
-                None => return,
-            };
-            let node = self.ca_node(layer);
-            node.frame = frame;
-            if bg.is_some() {
-                node.background_color = bg;
-            }
-        }
-    }
-
-    /// Flatten the captured view/layer tree into drawable rects:
-    /// roots are nodes never added as a child (layer objects that
-    /// belong to a view are skipped — the view draws itself);
-    /// frames accumulate parent offsets; opacity multiplies down.
-    pub fn ca_take_dirty_snapshot(&mut self) -> bool {
-        let dirty = self.ca_dirty;
-        self.ca_dirty = false;
-        dirty
-    }
-
-    pub fn flatten_visible(&mut self) -> Vec<FlatRect> {
-        self.ca_dirty = false;
-        flatten_nodes(
-            &self.ca_nodes,
-            &self.cgcolors,
-            &self.view_for_layer,
-            &self.cgimages,
-        )
-    }
-
     pub fn main_actor_metadata(&mut self) -> u64 {
         self.metadata_record(b"MainActor")
     }
@@ -3186,320 +2747,6 @@ impl LoadedImage {
         self.memory.write_u64(object, isa).ok()?;
         self.memory.write_u64(object + 8, 1u64 << 32).ok();
         Some(object)
-    }
-
-    pub fn cfdata_create(&mut self, bytes_ptr: u64, len: u64) -> Option<u64> {
-        let len = usize::try_from(len).ok()?;
-        if len > 16 * 1024 * 1024 {
-            return None;
-        }
-        let bytes = self.memory.read_bytes(bytes_ptr, len).ok()?;
-        let object = self.token_object("CFData", 16)?;
-        self.cfdata_store.insert(object, bytes);
-        Some(object)
-    }
-
-    pub fn cfdata_bytes(&self, object: u64) -> Option<&Vec<u8>> {
-        self.cfdata_store.get(&object)
-    }
-
-    pub fn cfstring_create_with_cstring(&mut self, cstr_ptr: u64) -> Option<u64> {
-        let text = self.memory.read_cstring(cstr_ptr)?;
-        let object = self.token_object("CFString", 16)?;
-        self.cfstring_store.insert(object, text);
-        Some(object)
-    }
-
-    pub fn cfstring_text(&self, object: u64) -> Option<&str> {
-        self.cfstring_store.get(&object).map(String::as_str)
-    }
-
-    /// Stable guest pointer to a copy of a CFData's bytes.
-    pub fn cfdata_get_byte_ptr(&mut self, object: u64) -> Option<u64> {
-        let bytes = self.cfdata_store.get(&object)?.clone();
-        let ptr = self.alloc(bytes.len().max(1) as u64, 8)?;
-        self.memory.write_bytes(ptr, &bytes).ok()?;
-        Some(ptr)
-    }
-
-    pub fn cg_provider_create_with_data(&mut self, data_ptr: u64, len: u64) -> Option<u64> {
-        let len = usize::try_from(len).ok()?;
-        if len > 64 * 1024 * 1024 {
-            return None;
-        }
-        let bytes = self.memory.read_bytes(data_ptr, len).ok()?;
-        let object = self.token_object("CGDataProvider", 16)?;
-        self.cgproviders.insert(object, bytes);
-        Some(object)
-    }
-
-    pub fn cg_provider_create_with_cfdata(&mut self, cfdata: u64) -> Option<u64> {
-        let bytes = self.cfdata_store.get(&cfdata)?.clone();
-        let object = self.token_object("CGDataProvider", 16)?;
-        self.cgproviders.insert(object, bytes);
-        Some(object)
-    }
-
-    /// `CGDataProviderCopyData`: a fresh CFData holding the bytes.
-    pub fn cg_provider_copy_cfdata(&mut self, provider: u64) -> Option<u64> {
-        let bytes = self.cgproviders.get(&provider)?.clone();
-        let object = self.token_object("CFData", 16)?;
-        self.cfdata_store.insert(object, bytes);
-        Some(object)
-    }
-
-    #[allow(clippy::too_many_arguments)]
-    pub fn cgimage_create(
-        &mut self,
-        width: u64,
-        height: u64,
-        bpc: u64,
-        bytes_per_row: u64,
-        spp: u64,
-        provider: u64,
-    ) -> Option<u64> {
-        let object = self.token_object("CGImage", 16)?;
-        self.cgimages.insert(
-            object,
-            CgImage {
-                width,
-                height,
-                bits_per_component: bpc,
-                bits_per_pixel: bpc.saturating_mul(spp),
-                bytes_per_row,
-                ops: Vec::new(),
-            },
-        );
-        let _ = provider;
-        Some(object)
-    }
-
-    pub fn cgimage_create_with_rect(&mut self, image: u64, rect: [f64; 4]) -> Option<u64> {
-        let (ops, bpc, bpp, bpr) = {
-            let src = self.cgimages.get(&image)?;
-            (
-                src.ops.clone(),
-                src.bits_per_component,
-                src.bits_per_pixel,
-                src.bytes_per_row,
-            )
-        };
-        let object = self.token_object("CGImage", 16)?;
-        self.cgimages.insert(
-            object,
-            CgImage {
-                width: rect[2].max(0.0) as u64,
-                height: rect[3].max(0.0) as u64,
-                bits_per_component: bpc,
-                bits_per_pixel: bpp,
-                bytes_per_row: bpr,
-                ops,
-            },
-        );
-        Some(object)
-    }
-
-    pub fn cgimage(&self, object: u64) -> Option<&CgImage> {
-        self.cgimages.get(&object)
-    }
-
-    pub fn bitmap_context_create(&mut self, width: u64, height: u64) -> Option<u64> {
-        let object = self.token_object("CGContext", 16)?;
-        self.cgcontexts.insert(
-            object,
-            CgContext {
-                width,
-                height,
-                fill: [0.0, 0.0, 0.0, 1.0],
-                transform: [1.0, 0.0, 0.0, 1.0, 0.0, 0.0],
-                ops: Vec::new(),
-                gstate_stack: Vec::new(),
-            },
-        );
-        Some(object)
-    }
-
-    pub fn bitmap_context_create_image(&mut self, ctx: u64) -> Option<u64> {
-        let (w, h, ops) = {
-            let c = self.cgcontexts.get(&ctx)?;
-            (c.width, c.height, c.ops.clone())
-        };
-        let object = self.token_object("CGImage", 16)?;
-        self.cgimages.insert(
-            object,
-            CgImage {
-                width: w,
-                height: h,
-                bits_per_component: 8,
-                bits_per_pixel: 32,
-                bytes_per_row: w.saturating_mul(4),
-                ops,
-            },
-        );
-        Some(object)
-    }
-
-    fn ctx_transform_rect(&self, ctx: u64, rect: [f64; 4]) -> Option<[f64; 4]> {
-        let t = self.cgcontexts.get(&ctx)?.transform;
-        Some(transform_rect(rect, &t))
-    }
-
-    pub fn cg_context_set_fill_color(&mut self, ctx: u64, rgba: [f64; 4]) {
-        if let Some(c) = self.cgcontexts.get_mut(&ctx) {
-            c.fill = rgba;
-        }
-    }
-
-    pub fn cg_context_fill_rect(&mut self, ctx: u64, rect: [f64; 4]) {
-        let (rect, fill) = match (
-            self.ctx_transform_rect(ctx, rect),
-            self.cgcontexts.get(&ctx),
-        ) {
-            (Some(r), Some(c)) => (r, c.fill),
-            _ => return,
-        };
-        if let Some(c) = self.cgcontexts.get_mut(&ctx) {
-            c.ops.push(DrawOp::Fill { rect, rgba: fill });
-        }
-        self.ca_dirty = true;
-    }
-
-    pub fn cg_context_clear_rect(&mut self, ctx: u64, rect: [f64; 4]) {
-        let Some(rect) = self.ctx_transform_rect(ctx, rect) else {
-            return;
-        };
-        if let Some(c) = self.cgcontexts.get_mut(&ctx) {
-            c.ops.push(DrawOp::Clear { rect });
-        }
-        self.ca_dirty = true;
-    }
-
-    pub fn cg_context_draw_image(&mut self, ctx: u64, rect: [f64; 4], image: u64) {
-        let Some(rect) = self.ctx_transform_rect(ctx, rect) else {
-            return;
-        };
-        if let Some(c) = self.cgcontexts.get_mut(&ctx) {
-            c.ops.push(DrawOp::Image { rect, image });
-        }
-        self.ca_dirty = true;
-    }
-
-    pub fn cg_context_save_gstate(&mut self, ctx: u64) {
-        if let Some(c) = self.cgcontexts.get_mut(&ctx) {
-            c.gstate_stack.push((c.fill, c.transform));
-        }
-    }
-
-    pub fn cg_context_restore_gstate(&mut self, ctx: u64) {
-        if let Some(c) = self.cgcontexts.get_mut(&ctx)
-            && let Some((fill, transform)) = c.gstate_stack.pop()
-        {
-            c.fill = fill;
-            c.transform = transform;
-        }
-    }
-
-    pub fn cg_context_concat_transform(&mut self, ctx: u64, m: [f64; 6]) {
-        if let Some(c) = self.cgcontexts.get_mut(&ctx) {
-            c.transform = affine_concat(&c.transform, &m);
-        }
-    }
-
-    pub fn ct_font_create(&mut self, name_obj: u64, size: f64) -> Option<u64> {
-        let name = self
-            .cfstring_store
-            .get(&name_obj)
-            .cloned()
-            .unwrap_or_default();
-        let kind = crate::font::FontKind::from_name(&name);
-        let object = self.token_object("CTFont", 16)?;
-        self.ct_fonts.insert(object, (kind, size));
-        Some(object)
-    }
-
-    pub fn cf_dictionary_create(&mut self) -> Option<u64> {
-        let object = self.token_object("CFDictionary", 16)?;
-        self.cf_dictionaries.insert(object, BTreeMap::new());
-        Some(object)
-    }
-
-    pub fn cf_dictionary_set(&mut self, dict: u64, key: u64, value: u64) {
-        if let Some(d) = self.cf_dictionaries.get_mut(&dict) {
-            d.insert(key, value);
-        }
-    }
-
-    pub fn cf_attributed_string_create(&mut self, string_obj: u64, attrs: u64) -> Option<u64> {
-        let text = self.cfstring_store.get(&string_obj)?.clone();
-        // Resolve font (kind+size) from the attributes dictionary:
-        // any value that is a known CTFont supplies both.
-        let mut found = (crate::font::FontKind::SfPro, 0.0f64);
-        if let Some(dict) = self.cf_dictionaries.get(&attrs) {
-            for value in dict.values() {
-                if let Some(f) = self.ct_fonts.get(value) {
-                    found = *f;
-                    break;
-                }
-            }
-        }
-        let object = self.token_object("CFAttributedString", 16)?;
-        self.ct_attrstrings.insert(object, (text, found.0, found.1));
-        Some(object)
-    }
-
-    pub fn ct_line_create(&mut self, attr_string: u64) -> Option<u64> {
-        if !self.ct_attrstrings.contains_key(&attr_string) {
-            return None;
-        }
-        let object = self.token_object("CTLine", 16)?;
-        self.ct_lines.insert(object, attr_string);
-        Some(object)
-    }
-
-    pub fn ct_line_draw(&mut self, line: u64, ctx: u64) {
-        let attr = match self.ct_lines.get(&line) {
-            Some(a) => *a,
-            None => return,
-        };
-        let (text, font, size) = match self.ct_attrstrings.get(&attr) {
-            Some(v) => v.clone(),
-            None => return,
-        };
-        let Some(c) = self.cgcontexts.get_mut(&ctx) else {
-            return;
-        };
-        let (x, y) = (c.transform[4], c.transform[5]);
-        let rgba = c.fill;
-        c.ops.push(DrawOp::Text {
-            text,
-            size: if size > 0.0 { size } else { 12.0 },
-            rgba,
-            x,
-            y,
-            font,
-        });
-        self.ca_dirty = true;
-    }
-
-    /// Text of a CFString/NSString object (cfstring store first,
-    /// then the canonical NSString layout {isa, refcount, bytes*, len}).
-    pub fn string_object_text(&self, object: u64) -> String {
-        if let Some(s) = self.cfstring_store.get(&object) {
-            return s.clone();
-        }
-        let Ok(buf) = self.memory.read_u64(object + 16) else {
-            return String::new();
-        };
-        let Ok(len) = self.memory.read_u64(object + 24) else {
-            return String::new();
-        };
-        let Ok(len) = usize::try_from(len) else {
-            return String::new();
-        };
-        match self.memory.read_bytes(buf, len) {
-            Ok(bytes) => String::from_utf8_lossy(&bytes).into_owned(),
-            Err(_) => String::new(),
-        }
     }
 
     /// Value a guest 8-byte load from a bind slot should observe: the
@@ -3686,8 +2933,8 @@ impl LoadedImage {
 #[cfg(test)]
 mod tests {
     use super::{
-        CaNode, displaylink_due, flatten_nodes, format_guest_printf, parse_nominal_name,
-        repair_utf8, timer_next_fire,
+        displaylink_due, format_guest_printf, graphics::CaNode, parse_nominal_name,
+        quartz_core::flatten_nodes, repair_utf8, timer_next_fire,
     };
     use std::collections::BTreeMap;
 

@@ -195,7 +195,7 @@ impl LoadedImage {
     ) -> u64 {
         match self.alloc_object(class_va) {
             Some(object) => {
-                self.uifonts.insert(object, (kind, size));
+                self.graphics.uifonts.insert(object, (kind, size));
                 object
             }
             None => 0,

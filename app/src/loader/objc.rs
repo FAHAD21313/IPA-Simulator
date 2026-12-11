@@ -166,6 +166,7 @@ impl LoadedImage {
                 self.make_uifont(receiver, kind, fp_args[0])
             }
             "pointSize" => self
+                .graphics
                 .uifonts
                 .get(&receiver)
                 .map(|(_, size)| size.to_bits())
@@ -220,7 +221,7 @@ impl LoadedImage {
                 receiver
             }
             "setNeedsDisplay" | "setNeedsDisplayInRect:" => {
-                self.ca_dirty = true;
+                self.graphics.ca_dirty = true;
                 receiver
             }
             "addSublayer:"
@@ -406,13 +407,13 @@ impl LoadedImage {
             }
             "setRootViewController:" => {
                 self.window_root.insert(receiver, arg2);
-                self.ca_dirty = true;
+                self.graphics.ca_dirty = true;
                 receiver
             }
             "rootViewController" => self.window_root.get(&receiver).copied().unwrap_or(0),
             "makeKeyAndVisible" => {
                 self.key_window = Some(receiver);
-                self.ca_dirty = true;
+                self.graphics.ca_dirty = true;
                 receiver
             }
             "initWithName:sessionRole:" => {
@@ -438,6 +439,7 @@ impl LoadedImage {
                     0
                 } else {
                     let frame = self
+                        .graphics
                         .ca_nodes
                         .get(&receiver)
                         .map(|n| n.frame)
