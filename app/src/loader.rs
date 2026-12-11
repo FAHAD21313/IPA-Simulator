@@ -819,6 +819,27 @@ pub struct LoadedImage {
     /// Loaded images in dyld order: (header VA, slide, name).
     /// Element 0 is the main executable (slide 0).
     dyld_images: Vec<(u64, u64, String)>,
+    /// Virtual device/OS profile (single source of truth for
+    /// guest identity/geometry; see `crate::profile`).
+    pub profile: crate::profile::DeviceProfile,
+    /// Scene-manifest facts from the bundle Info.plist (set by
+    /// the host after loading): whether scene configurations
+    /// exist, and the default configuration's delegate class.
+    pub has_scene_configurations: bool,
+    pub scene_delegate_class_name: Option<String>,
+    /// Modelled singletons/process objects (set at launch).
+    uiscreen_singleton: Option<u64>,
+    uidevice_singleton: Option<u64>,
+    trait_singleton: Option<u64>,
+    pub uiapplication_singleton: Option<u64>,
+    pub app_delegate: Option<u64>,
+    /// Key window + per-window root view controllers / scenes.
+    pub key_window: Option<u64>,
+    window_root: BTreeMap<u64, u64>,
+    window_scene: BTreeMap<u64, u64>,
+    /// UISceneConfiguration objects -> delegate class VA recorded
+    /// at initWithName:sessionRole: time.
+    config_delegate_class: BTreeMap<u64, u64>,
     user_defaults_singleton: Option<u64>,
     tlv_storage: BTreeMap<u64, u64>,
     malloc_sizes: BTreeMap<u64, u64>,
@@ -842,6 +863,9 @@ pub struct LoadedImage {
     ct_attrstrings: BTreeMap<u64, (String, crate::font::FontKind, f64)>,
     ct_lines: BTreeMap<u64, u64>,
     start_instant: std::time::Instant,
+    /// Virtual media-clock advance applied on top of host elapsed
+    /// time (run-loop idle turns jump to the next due timer).
+    media_time_offset: f64,
     cf_timers: BTreeMap<u64, CfTimer>,
     displaylinks: BTreeMap<u64, CfDisplayLink>,
     cf_dictionaries: BTreeMap<u64, BTreeMap<u64, u64>>,
@@ -1250,6 +1274,18 @@ pub fn load_images(
         existential_metadata: BTreeMap::new(),
         tlv_fast_thunk: 0,
         dyld_images: Vec::new(),
+        profile: crate::profile::DeviceProfile::iphone_18_pro_max(),
+        has_scene_configurations: false,
+        scene_delegate_class_name: None,
+        uiscreen_singleton: None,
+        uidevice_singleton: None,
+        trait_singleton: None,
+        uiapplication_singleton: None,
+        app_delegate: None,
+        key_window: None,
+        window_root: BTreeMap::new(),
+        window_scene: BTreeMap::new(),
+        config_delegate_class: BTreeMap::new(),
         user_defaults_singleton: None,
         tlv_storage: BTreeMap::new(),
         malloc_sizes: BTreeMap::new(),
@@ -1273,6 +1309,7 @@ pub fn load_images(
         ct_attrstrings: BTreeMap::new(),
         ct_lines: BTreeMap::new(),
         start_instant: std::time::Instant::now(),
+        media_time_offset: 0.0,
         cf_timers: BTreeMap::new(),
         displaylinks: BTreeMap::new(),
         cf_dictionaries: BTreeMap::new(),
@@ -3242,6 +3279,86 @@ impl LoadedImage {
         va
     }
 
+    /// Modelled NSString object for `text` ({isa, refcount,
+    /// bytes*, len}, the same layout `bridge_to_objective_c`
+    /// produces).
+    pub fn modelled_nsstring(&mut self, text: &str) -> u64 {
+        let Some(isa) = self.external_class("NSString") else {
+            return 0;
+        };
+        let bytes = text.as_bytes();
+        let Some(buffer) = self.alloc(bytes.len().max(1) as u64, 8) else {
+            return 0;
+        };
+        self.memory.write_bytes(buffer, bytes).ok();
+        let Some(object) = self.alloc(32, 8) else {
+            return 0;
+        };
+        self.memory.write_u64(object, isa).ok();
+        self.memory.write_u64(object + 8, 1u64 << 32).ok();
+        self.memory.write_u64(object + 16, buffer).ok();
+        self.memory.write_u64(object + 24, bytes.len() as u64).ok();
+        object
+    }
+
+    /// Cached UIScreen singleton object.
+    pub fn uiscreen(&mut self) -> u64 {
+        if let Some(s) = self.uiscreen_singleton {
+            return s;
+        }
+        let Some(cls) = self.external_class("UIScreen") else {
+            return 0;
+        };
+        let obj = self.alloc_object(cls).unwrap_or(0);
+        self.uiscreen_singleton = Some(obj);
+        obj
+    }
+
+    /// Cached UIDevice singleton object.
+    pub fn uidevice(&mut self) -> u64 {
+        if let Some(s) = self.uidevice_singleton {
+            return s;
+        }
+        let Some(cls) = self.external_class("UIDevice") else {
+            return 0;
+        };
+        let obj = self.alloc_object(cls).unwrap_or(0);
+        self.uidevice_singleton = Some(obj);
+        obj
+    }
+
+    /// Cached UITraitCollection singleton (main-screen traits).
+    pub fn trait_collection(&mut self) -> u64 {
+        if let Some(s) = self.trait_singleton {
+            return s;
+        }
+        let Some(cls) = self.external_class("UITraitCollection") else {
+            return 0;
+        };
+        let obj = self.alloc_object(cls).unwrap_or(0);
+        self.trait_singleton = Some(obj);
+        obj
+    }
+
+    /// Record the UIApplication + delegate pair at launch so
+    /// modelled `delegate`/`windows`/`keyWindow` queries answer.
+    pub fn note_uiapplication(&mut self, app: u64, delegate: u64) {
+        self.uiapplication_singleton = Some(app);
+        self.app_delegate = Some(delegate);
+    }
+
+    /// Key window object, if the guest made one key.
+    #[allow(dead_code)] // used by tests; lifecycle reads via key_window_root
+    pub fn key_window(&self) -> Option<u64> {
+        self.key_window
+    }
+
+    /// Root view controller of the key window, if set.
+    pub fn key_window_root(&self) -> Option<u64> {
+        self.key_window
+            .and_then(|w| self.window_root.get(&w).copied())
+    }
+
     /// `_objc_getClass(name)`: class pointer by name — modelled
     /// external classes first, then guest-defined classes via
     /// their `_OBJC_CLASS_$_<name>` bind slots, then system classes
@@ -3251,17 +3368,22 @@ impl LoadedImage {
         let Some(name) = self.memory.read_cstring(name_ptr) else {
             return 0;
         };
-        if let Some(&va) = self.external_classes.get(&name) {
+        self.objc_class_by_name(&name)
+    }
+
+    /// Class pointer by name (see `objc_get_class`).
+    pub fn objc_class_by_name(&mut self, name: &str) -> u64 {
+        if let Some(&va) = self.external_classes.get(name) {
             return va;
         }
         let symbol = format!("_OBJC_CLASS_$_{name}");
         for (slot, bind) in &self.binds {
             if bind.symbol == symbol {
                 if let Some(&va) = self.data_bindings.get(slot) {
-                    self.external_classes.insert(name, va);
+                    self.external_classes.insert(name.to_string(), va);
                     return va;
                 }
-                return self.external_class(&name).unwrap_or(0);
+                return self.external_class(name).unwrap_or(0);
             }
         }
         0
@@ -3424,16 +3546,43 @@ impl LoadedImage {
         Some(object)
     }
 
-    /// Elapsed host time in seconds (`CACurrentMediaTime`).
+    /// Elapsed host time in seconds (`CACurrentMediaTime`), plus
+    /// any virtual advance applied while the run loop was idle.
     pub fn ca_current_media_time(&self) -> f64 {
-        self.start_instant.elapsed().as_secs_f64()
+        self.start_instant.elapsed().as_secs_f64() + self.media_time_offset
+    }
+
+    /// Earliest future due time among active CF timers and
+    /// dispatch_after main-queue blocks, if any.
+    pub fn next_due_media_time(&self) -> Option<f64> {
+        let timer = self
+            .cf_timers
+            .values()
+            .filter(|t| t.active)
+            .map(|t| t.fire_at)
+            .reduce(f64::min);
+        let after = self.after_blocks.iter().map(|(d, _)| *d).reduce(f64::min);
+        match (timer, after) {
+            (Some(a), Some(b)) => Some(a.min(b)),
+            (Some(a), None) => Some(a),
+            (None, Some(b)) => Some(b),
+            (None, None) => None,
+        }
+    }
+
+    /// Advance the virtual media clock to at least `to` seconds.
+    pub fn advance_media_clock(&mut self, to: f64) {
+        let elapsed = self.start_instant.elapsed().as_secs_f64();
+        if to > elapsed + self.media_time_offset {
+            self.media_time_offset = to - elapsed;
+        }
     }
 
     /// Host monotonic time in nanoseconds since load; backs both
     /// `mach_absolute_time` (timebase numer=denom=1 in this model) and
     /// `mach_continuous_time` (continuous clock, nanoseconds).
     pub fn mach_time_ns(&self) -> u64 {
-        self.start_instant.elapsed().as_nanos() as u64
+        (self.ca_current_media_time() * 1e9) as u64
     }
 
     /// Wall-clock time since the Unix epoch as (seconds, nanoseconds).
@@ -3987,13 +4136,22 @@ impl LoadedImage {
             }
             "operatingSystemVersion" if self.processinfo_singleton == Some(receiver) => {
                 // NSOperatingSystemVersion {major, minor, patch} via
-                // the sret pointer; emulated OS is iOS 17.0.0.
+                // the sret pointer, from the device profile.
+                let (major, minor, patch) = self.profile.os_version;
                 if sret != 0 {
-                    self.memory.write_u64(sret, 17).ok();
-                    self.memory.write_u64(sret + 8, 0).ok();
-                    self.memory.write_u64(sret + 16, 0).ok();
+                    self.memory.write_u64(sret, major).ok();
+                    self.memory.write_u64(sret + 8, minor).ok();
+                    self.memory.write_u64(sret + 16, patch).ok();
                 }
                 sret
+            }
+            "operatingSystemVersionString" if self.processinfo_singleton == Some(receiver) => {
+                let text = format!(
+                    "Version {} (Build {})",
+                    self.profile.os_version_string(),
+                    self.profile.os_build
+                );
+                self.modelled_nsstring(&text)
             }
             "processInfo" if self.class_name(receiver).as_deref() == Some("NSProcessInfo") => {
                 if self.processinfo_singleton.is_none() {
@@ -4141,6 +4299,151 @@ impl LoadedImage {
                 self.displaylink_set_active(receiver, arg2 & 1 == 0);
                 receiver
             }
+            "mainScreen" if self.class_name(receiver).as_deref() == Some("UIScreen") => {
+                self.uiscreen()
+            }
+            "bounds" if self.uiscreen_singleton == Some(receiver) => {
+                if sret == 0 {
+                    0
+                } else {
+                    let b = self.profile.bounds_points();
+                    for (i, v) in [b.0, b.1, b.2, b.3].iter().enumerate() {
+                        self.memory
+                            .write_u64(sret + (i as u64) * 8, v.to_bits())
+                            .ok();
+                    }
+                    sret
+                }
+            }
+            "nativeBounds" if self.uiscreen_singleton == Some(receiver) => {
+                if sret == 0 {
+                    0
+                } else {
+                    let b = self.profile.native_bounds_pixels();
+                    for (i, v) in [b.0, b.1, b.2, b.3].iter().enumerate() {
+                        self.memory
+                            .write_u64(sret + (i as u64) * 8, f64::from(*v).to_bits())
+                            .ok();
+                    }
+                    sret
+                }
+            }
+            "scale" | "nativeScale" if self.uiscreen_singleton == Some(receiver) => {
+                self.profile.scale.to_bits()
+            }
+            "maximumFramesPerSecond" if self.uiscreen_singleton == Some(receiver) => {
+                self.profile.max_refresh_hz
+            }
+            "traitCollection" if self.uiscreen_singleton == Some(receiver) => {
+                self.trait_collection()
+            }
+            "horizontalSizeClass" if self.trait_singleton == Some(receiver) => {
+                if self.profile.orientation.is_landscape() {
+                    2
+                } else {
+                    1
+                }
+            }
+            "verticalSizeClass" if self.trait_singleton == Some(receiver) => {
+                if self.profile.orientation.is_landscape() {
+                    1
+                } else {
+                    2
+                }
+            }
+            "userInterfaceIdiom" if self.trait_singleton == Some(receiver) => 0,
+            "displayScale" if self.trait_singleton == Some(receiver) => {
+                self.profile.scale.to_bits()
+            }
+            "safeAreaInsets" => {
+                if sret == 0 {
+                    0
+                } else {
+                    let ins = self.profile.safe_area_insets();
+                    for (i, v) in [ins.0, ins.1, ins.2, ins.3].iter().enumerate() {
+                        self.memory
+                            .write_u64(sret + (i as u64) * 8, v.to_bits())
+                            .ok();
+                    }
+                    sret
+                }
+            }
+            "currentDevice" if self.class_name(receiver).as_deref() == Some("UIDevice") => {
+                self.uidevice()
+            }
+            "name" if self.uidevice_singleton == Some(receiver) => {
+                let n = self.profile.device_name.clone();
+                self.modelled_nsstring(&n)
+            }
+            "model" | "localizedModel" if self.uidevice_singleton == Some(receiver) => {
+                let n = self.profile.device_family.clone();
+                self.modelled_nsstring(&n)
+            }
+            "systemName" if self.uidevice_singleton == Some(receiver) => {
+                let n = self.profile.os_name.clone();
+                self.modelled_nsstring(&n)
+            }
+            "systemVersion" if self.uidevice_singleton == Some(receiver) => {
+                let n = self.profile.os_version_string();
+                self.modelled_nsstring(&n)
+            }
+            "userInterfaceIdiom" if self.uidevice_singleton == Some(receiver) => 0,
+            "orientation" if self.uidevice_singleton == Some(receiver) => {
+                self.profile.orientation.ui_device_value()
+            }
+            "delegate" if self.uiapplication_singleton == Some(receiver) => {
+                self.app_delegate.unwrap_or(0)
+            }
+            "keyWindow" if self.uiapplication_singleton == Some(receiver) => {
+                self.key_window.unwrap_or(0)
+            }
+            "windows" if self.uiapplication_singleton == Some(receiver) => {
+                match self.external_class("NSArray") {
+                    Some(cls) => match self.alloc_object(cls) {
+                        Some(obj) => {
+                            let elems = self.key_window.into_iter().collect();
+                            self.nsarray_store.insert(obj, elems);
+                            obj
+                        }
+                        None => 0,
+                    },
+                    None => 0,
+                }
+            }
+            "initWithFrame:" => {
+                let node = self.ca_node(receiver);
+                node.frame = [fp_args[0], fp_args[1], fp_args[2], fp_args[3]];
+                receiver
+            }
+            "initWithWindowScene:" => {
+                self.window_scene.insert(receiver, arg2);
+                receiver
+            }
+            "setRootViewController:" => {
+                self.window_root.insert(receiver, arg2);
+                self.ca_dirty = true;
+                receiver
+            }
+            "rootViewController" => self.window_root.get(&receiver).copied().unwrap_or(0),
+            "makeKeyAndVisible" => {
+                self.key_window = Some(receiver);
+                self.ca_dirty = true;
+                receiver
+            }
+            "initWithName:sessionRole:" => {
+                if let Some(name) = self.scene_delegate_class_name.clone()
+                    && let cls = self.objc_class_by_name(&name)
+                    && cls != 0
+                {
+                    self.config_delegate_class.insert(receiver, cls);
+                }
+                receiver
+            }
+            "delegateClass" => self
+                .config_delegate_class
+                .get(&receiver)
+                .copied()
+                .unwrap_or(0),
             "frame" | "bounds" => {
                 if sret == 0 {
                     0
@@ -4330,7 +4633,7 @@ impl LoadedImage {
     /// `__availability_version_check`: `count` entries of
     /// `{platform, packedVersion}` pairs at `versions_ptr`
     /// (`packedVersion = major<<16 | minor<<8 | patch`). Returns 1 when
-    /// every iOS (platform 2) entry is at most the emulated iOS 17.0.0.
+    /// every iOS (platform 2) entry is at most the profile OS version.
     pub fn availability_check(&self, count: u64, versions_ptr: u64) -> u64 {
         if count == 0 || count > 16 {
             return 0;
@@ -4343,7 +4646,7 @@ impl LoadedImage {
             let Ok(version) = self.memory.read_u32(base + 4) else {
                 return 0;
             };
-            if platform == 2 && version > (17 << 16) {
+            if platform == 2 && u64::from(version) > self.profile.os_version_packed() {
                 return 0;
             }
         }
@@ -5400,12 +5703,18 @@ impl LoadedImage {
         let Some(name) = self.memory.read_cstring(name_ptr) else {
             return u64::MAX;
         };
+        let mut cpu_arch = self.profile.cpu_arch.as_bytes().to_vec();
+        cpu_arch.push(0);
+        let mut model = self.profile.product_identifier.as_bytes().to_vec();
+        model.push(0);
+        let mut osversion = self.profile.os_build.as_bytes().to_vec();
+        osversion.push(0);
         let data: Vec<u8> = match name.as_str() {
-            "hw.machine" => b"arm64\0".to_vec(),
-            "hw.model" => b"iPhone15,2\0".to_vec(),
+            "hw.machine" => cpu_arch,
+            "hw.model" => model,
             "hw.ncpu" => 8u32.to_le_bytes().to_vec(),
             "hw.memsize" => (8u64 << 30).to_le_bytes().to_vec(),
-            "kern.osversion" => b"21A320\0".to_vec(),
+            "kern.osversion" => osversion,
             _ => return u64::MAX,
         };
         let needed = data.len() as u64;

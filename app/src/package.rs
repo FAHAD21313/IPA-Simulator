@@ -20,6 +20,10 @@ pub struct Package {
     pub executable_bytes: Vec<u8>,
     pub embedded_frameworks: Vec<EmbeddedFramework>,
     pub framework_binaries: Vec<(String, Vec<u8>)>,
+    /// UIApplicationSceneManifest has UISceneConfigurations.
+    pub has_scene_configurations: bool,
+    /// Default scene configuration's delegate class name, if any.
+    pub scene_delegate_class: Option<String>,
 }
 
 fn plist_string(dict: &plist::Dictionary, key: &str) -> Option<String> {
@@ -116,6 +120,21 @@ pub fn load_package(path: &str) -> AppResult<Package> {
         plist_string(dict, "CFBundleExecutable").ok_or_else(|| AppError::NoBundle {
             path: path.to_string(),
         })?;
+    // Scene manifest: UIApplicationSceneManifest.UISceneConfigurations
+    // maps configuration names to dicts with UISceneDelegateClassName.
+    let (has_scene_configurations, scene_delegate_class) = dict
+        .get("UIApplicationSceneManifest")
+        .and_then(Value::as_dictionary)
+        .and_then(|m| m.get("UISceneConfigurations"))
+        .and_then(Value::as_dictionary)
+        .map(|configs| {
+            let delegate = configs
+                .values()
+                .filter_map(Value::as_dictionary)
+                .find_map(|c| plist_string(c, "UISceneDelegateClassName"));
+            (!configs.is_empty(), delegate)
+        })
+        .unwrap_or((false, None));
     let mut pkg = Package {
         bundle_id: plist_string(dict, "CFBundleIdentifier").unwrap_or_default(),
         version: plist_string(dict, "CFBundleShortVersionString").unwrap_or_default(),
@@ -125,6 +144,8 @@ pub fn load_package(path: &str) -> AppResult<Package> {
         embedded_frameworks: embedded,
         framework_binaries: Vec::new(),
         executable: executable.clone(),
+        has_scene_configurations,
+        scene_delegate_class,
     };
     pkg.executable_bytes = read_entry(&mut archive, &format!("{app_dir}/{executable}"))?;
     let mut binaries = Vec::new();

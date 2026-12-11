@@ -10,6 +10,7 @@ mod isa_tables;
 mod loader;
 mod macho;
 mod package;
+mod profile;
 mod report;
 mod translator;
 mod x86_64;
@@ -47,6 +48,7 @@ struct Cli {
     window_smoke: bool,
     native: bool,
     max_instructions: Option<u64>,
+    device_profile: String,
     path: String,
 }
 
@@ -79,7 +81,12 @@ fn real_main() -> AppResult<(String, Option<AppError>, Option<i32>)> {
                 .iter()
                 .map(|(name, bytes)| Ok((name.clone(), macho::MachO::parse(bytes.clone(), name)?)))
                 .collect::<AppResult<_>>()?;
-            let image = loader::load_images(&macho, &exe, &frameworks)?;
+            let mut image = loader::load_images(&macho, &exe, &frameworks)?;
+            let device_profile =
+                profile::DeviceProfile::by_name(&cli.device_profile).ok_or(AppError::Usage)?;
+            image.profile = device_profile.clone();
+            image.has_scene_configurations = pkg.has_scene_configurations;
+            image.scene_delegate_class_name = pkg.scene_delegate_class.clone();
             if cli.native {
                 let native_window = cli.gui.then(|| window::WindowConfig {
                     title: pkg.executable.clone(),
@@ -88,6 +95,7 @@ fn real_main() -> AppResult<(String, Option<AppError>, Option<i32>)> {
                         pkg.bundle_id, pkg.version, pkg.build
                     ),
                     smoke: cli.window_smoke,
+                    profile: device_profile.clone(),
                 });
                 return run_native(
                     image,
@@ -105,6 +113,7 @@ fn real_main() -> AppResult<(String, Option<AppError>, Option<i32>)> {
                         pkg.bundle_id, pkg.version, pkg.build
                     ),
                     smoke: cli.window_smoke,
+                    profile: device_profile.clone(),
                 })
             } else {
                 None
@@ -280,6 +289,7 @@ fn parse_args(args: &[String]) -> AppResult<Cli> {
                 window_smoke: false,
                 native: false,
                 max_instructions: None,
+                device_profile: String::new(),
                 path,
             })
         }
@@ -291,6 +301,7 @@ fn parse_args(args: &[String]) -> AppResult<Cli> {
             let mut native = false;
             let mut max_instructions: Option<u64> = None;
             let mut max_calls: Option<usize> = None;
+            let mut device_profile_name: Option<String> = None;
             let mut i = 0;
             while i < rest.len() {
                 match rest[i].as_str() {
@@ -343,6 +354,16 @@ fn parse_args(args: &[String]) -> AppResult<Cli> {
                         max_instructions = Some(parsed);
                         i += 2;
                     }
+                    "--device-profile" => {
+                        if device_profile_name.is_some() {
+                            return Err(AppError::Usage);
+                        }
+                        let Some(value) = rest.get(i + 1) else {
+                            return Err(AppError::Usage);
+                        };
+                        device_profile_name = Some(value.clone());
+                        i += 2;
+                    }
                     "--max-calls" => {
                         if max_calls.is_some() {
                             return Err(AppError::Usage);
@@ -385,6 +406,7 @@ fn parse_args(args: &[String]) -> AppResult<Cli> {
                 window_smoke,
                 native,
                 max_instructions,
+                device_profile: device_profile_name.unwrap_or_else(|| "iphone18promax".to_string()),
                 path: path.clone(),
             })
         }
@@ -397,6 +419,7 @@ fn parse_args(args: &[String]) -> AppResult<Cli> {
             window_smoke: false,
             native: false,
             max_instructions: None,
+            device_profile: String::new(),
             path: String::new(),
         }),
         _ => Err(AppError::Usage),

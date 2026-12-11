@@ -98,6 +98,41 @@ source of truth.
   resolution in `withUnsafeBytes`, and the guest `Data(count:)`
   allocation sequence.
 
+## Virtual device profile (cycle 9)
+
+Default profile: iPhone 18 Pro Max, identifier `iPhone19,7`,
+iOS 27.2 (build 24B119), 440x956 points, 1320x2868 pixels,
+scale 3.0, ProMotion up to 120 Hz. Verified against:
+
+- Apple, "iPhone 18 Pro and 18 Pro Max — Technical Specifications"
+  <https://www.apple.com/iphone-18-pro/specs/>: 6.9-inch display,
+  2868-by-1320-pixel resolution at 460 ppi, ProMotion adaptive
+  refresh up to 120 Hz, iOS 27.
+- Model identifier `iPhone19,7` = iPhone 18 Pro Max (global/C2
+  variant): EveryMac iPhone 18 Pro Max (A3473) specs; DeviceAtlas
+  iOS hardware identification table; The Apple Wiki firmware
+  identifiers (iPhone19,3 US / iPhone19,7 elsewhere).
+- iOS 27.2 RTM build 24B119 (26 Oct 2026): BetaWiki
+  "iOS 27.2 build 24B119"; Apple Developer releases feed
+  (developer.apple.com/news/releases). 24B119 is the public
+  device build (a second same-day build 24B91020 is unlisted).
+- Apple Developer Documentation (JSON endpoints):
+  `uikit/uiscreen/bounds` (points, orientation-aware),
+  `uikit/uiscreen/scale` / `nativebounds` / `nativescale`,
+  `uikit/uiwindowscene` ("A scene that manages one or more
+  windows"), `uikit/uiview/safeareainsets`,
+  `dispatch/dispatchqueue/main`, `corefoundation/cfrunloop`,
+  `uikit/about-the-app-launch-sequence` (main → UIApplicationMain
+  → willFinishLaunching → didFinishLaunching → scene connect →
+  run loop), `uikit/uiapplicationdelegate` (incl.
+  `application(_:configurationForConnectingScene:session:)`).
+
+Safe-area inset values (portrait 59/0/34/0, landscape
+0/59/21/59) follow the Dynamic Island iPhone class values
+documented for `UIView.safeAreaInsets` on current Pro Max
+hardware; they are reported-identity values in the profile,
+not simulated capabilities.
+
 ## Earlier cycles (still load-bearing)
 
 - Swift 6.0.3 `Metadata.h`/`ProtocolConformance.cpp` (witness

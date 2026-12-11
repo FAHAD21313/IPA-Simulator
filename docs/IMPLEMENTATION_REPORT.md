@@ -843,3 +843,80 @@ StringObject, Apple UIKit launch sequence).
   audit (81 occurrences, all with `// SAFETY:`), zero
   `todo!`/`unimplemented!`, all TEMP trap diagnostics stripped.
 
+## Cycle 9 (virtual iOS environment + application lifecycle)
+
+Official references consulted this cycle are recorded in
+`docs/TECHNICAL_REFERENCES.md` (Apple iPhone 18 Pro tech specs,
+identifier/build verification sources, UIScreen/UIWindowScene/
+CFRunLoop/DispatchQueue.main/safeAreaInsets documentation).
+
+- Centralized `DeviceProfile` (`app/src/profile.rs`), independent
+  of translator and host: product name/identifier
+  (`iPhone19,7`, verified), OS (iOS 27.2 build 24B119, verified),
+  logical points 440x956, native pixels 1320x2868, scale 3.0,
+  120 Hz, orientation, safe-area insets. Selectable via
+  `--device-profile iphone18promax` (unknown names are a usage
+  error); stored on `LoadedImage` as the single source of truth.
+  Reported identity is distinguished from implemented
+  capabilities throughout (profile describes; loader implements).
+- Profile wired into every modelled identity surface:
+  `sysctlbyname` (`hw.model` = identifier, `hw.machine` = arch,
+  `kern.osversion` = build), `NSProcessInfo`
+  `operatingSystemVersion` {27,2,0} + `...VersionString`,
+  `__availability_version_check` against the profile version,
+  `UIScreen` (`mainScreen` singleton, `bounds`/`nativeBounds`
+  sret geometry, `scale`/`nativeScale` FP returns,
+  `maximumFramesPerSecond`, `traitCollection` size classes),
+  `UIDevice` (`currentDevice`, name/model/systemName/
+  systemVersion/idiom/orientation), and `UIView.safeAreaInsets`
+  from the profile. Regressions:
+  `device_profile_identity_and_window`, profile unit tests.
+- `Info.plist` scene manifest parsed in `package.rs`
+  (`has_scene_configurations`, default delegate class) and
+  threaded into the loaded image. No speculative hardware
+  simulation added.
+- Real modelled lifecycle in both backends (engine stage
+  machine + interpreter `UiStage` frames, behaviour-identical):
+  `application:willFinishLaunchingWithOptions:` (Bool-gated) →
+  `application:didFinishLaunchingWithOptions:` (Bool-gated) →
+  scene configuration/connect when the manifest declares
+  configurations (`application:configurationForConnectingScene:session:`,
+  `scene:willConnectToSession:options:` with modelled
+  window-scene/session/options objects) → root-view-controller
+  appearance (`viewDidLoad`/`viewWillAppear:`/`viewDidAppear:`)
+  when a key window with a root exists → bounded main-run-loop
+  pumping (due CF timers, main-queue blocks, dispatch_after,
+  with a virtual media clock advanced to the next due time when
+  idle; GUI mode polls the host window and finishes on close).
+  Legacy apps (no scene configurations, like the sample)
+  follow the delegate-only path per Apple's launch sequence.
+- Window creation tracking in the modelled ObjC layer:
+  `initWithFrame:` (frame from FP args), `initWithWindowScene:`,
+  `setRootViewController:`/`rootViewController`,
+  `makeKeyAndVisible` (+ `UIApplication.keyWindow`/`windows`/
+  `delegate`), `UISceneConfiguration initWithName:sessionRole:`
+  (+ modelled `delegateClass`).
+- Host viewports derive from the profile on both backends:
+  Win32 initial client size fits the profile aspect (via
+  `AdjustWindowRectEx`), X11 initial size likewise; painting
+  maps guest points → host pixels through
+  `DeviceProfile::host_transform` (uniform scale, centered
+  letterbox), independent of host DPI/zoom/resize. The sample
+  window now opens at the profile's portrait aspect.
+- Result: native and interpreter executions are behaviourally
+  identical again (56,729 stub calls and clean
+  `guest _exit(0)` in both; native 4,815 blocks, 743,117
+  instructions, `fallback_count 0`). The host window shows the
+  correct profile aspect with guest-point coordinate mapping,
+  but still renders only the host splash: the guest delegate
+  returns without committing visible CALayer content in this
+  run, so the first genuine guest frame remains the next
+  milestone (root-view hierarchy construction inside the guest
+  IMP / SwiftUI hosting path). `__Unwind_RaiseException` remains
+  an explicit loud failure.
+- Gates: `cargo fmt --check`, `cargo clippy --all-targets -- -D
+  warnings`, `cargo test` 95/95 (profile unit tests +
+  identity/window regression), unsafe audit (81, all
+  `// SAFETY:`), zero `todo!`/`unimplemented!`, all TEMP trap
+  diagnostics stripped.
+

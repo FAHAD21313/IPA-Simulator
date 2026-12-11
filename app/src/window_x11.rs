@@ -16,6 +16,7 @@ pub struct WindowConfig {
     pub title: String,
     pub subtitle: String,
     pub smoke: bool,
+    pub profile: crate::profile::DeviceProfile,
 }
 
 pub const UIAPPLICATION_MAIN_SYMBOL: &str =
@@ -69,6 +70,8 @@ unsafe extern "C" {
     fn XPending(display: *mut Display) -> c_int;
     fn XNextEvent(display: *mut Display, event: *mut c_void) -> c_int;
     fn XConnectionNumber(display: *mut Display) -> c_int;
+    fn XDisplayWidth(display: *mut Display, screen: c_int) -> c_int;
+    fn XDisplayHeight(display: *mut Display, screen: c_int) -> c_int;
     fn XDefaultColormap(display: *mut Display, screen: c_int) -> Colormap;
     fn XAllocColor(display: *mut Display, colormap: Colormap, color: *mut XColor) -> c_int;
     fn XCreateGC(
@@ -102,6 +105,7 @@ struct X11State {
     colormap: Colormap,
     width: i32,
     height: i32,
+    profile: crate::profile::DeviceProfile,
     #[allow(dead_code)] // retained for future title-bar updates via XStoreName
     title: String,
 }
@@ -183,6 +187,9 @@ fn redraw_locked(st: &X11State) {
         .lock()
         .map(|g| g.clone())
         .unwrap_or_else(|e| e.into_inner().clone());
+    // Guest points -> host pixels via the profile viewport
+    // transform (aspect preserved, centered), as in window.rs.
+    let (tscale, tox, toy) = st.profile.host_transform(st.width as f64, st.height as f64);
     let fill = |x: f64, y: f64, w: f64, h: f64, rgba: [f64; 4]| {
         if w <= 0.0 || h <= 0.0 {
             return;
@@ -196,10 +203,10 @@ fn redraw_locked(st: &X11State) {
                 st.display,
                 st.window,
                 st.gc,
-                x.round() as c_int,
-                y.round() as c_int,
-                w.round().max(0.0) as u32,
-                h.round().max(0.0) as u32,
+                (tox + x * tscale).round() as c_int,
+                (toy + y * tscale).round() as c_int,
+                (w * tscale).round().max(0.0) as u32,
+                (h * tscale).round().max(0.0) as u32,
             );
         }
     };
@@ -357,7 +364,15 @@ pub fn show_window(config: &WindowConfig) -> bool {
             XDefaultColormap(display, screen),
         )
     };
-    let (width, height) = (800i32, 600i32);
+    // SAFETY: display just opened successfully.
+    let (disp_w, disp_h) = unsafe {
+        (
+            XDisplayWidth(display, screen).max(0) as u32,
+            XDisplayHeight(display, screen).max(0) as u32,
+        )
+    };
+    let (cw, ch) = config.profile.initial_client_size(disp_w, disp_h);
+    let (width, height) = (cw as i32, ch as i32);
     let bg = alloc_pixel(display, colormap, 23.0 / 255.0, 23.0 / 255.0, 31.0 / 255.0);
     // SAFETY: display/root valid.
     let window = unsafe {
@@ -417,6 +432,7 @@ pub fn show_window(config: &WindowConfig) -> bool {
         colormap,
         width,
         height,
+        profile: config.profile.clone(),
         title,
     };
     redraw_locked(&st);

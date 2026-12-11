@@ -13,6 +13,7 @@ pub struct WindowConfig {
     pub title: String,
     pub subtitle: String,
     pub smoke: bool,
+    pub profile: crate::profile::DeviceProfile,
 }
 
 type Hwnd = *mut c_void;
@@ -143,6 +144,7 @@ unsafe extern "system" {
         usage: u32,
     ) -> i32;
     fn GetSystemMetrics(index: i32) -> i32;
+    fn AdjustWindowRectEx(rect: *mut Rect, style: u32, menu: i32, ex_style: u32) -> i32;
     fn Sleep(ms: u32);
 }
 
@@ -168,11 +170,21 @@ const COLOR_BACKGROUND: u32 = 0x001F_1717; // RGB(23, 23, 31)
 const COLOR_ACCENT: u32 = 0x00D9_5570; // RGB(112, 85, 217)
 const COLOR_WHITE: u32 = 0x00FF_FFFF;
 const COLOR_GRAY: u32 = 0x00B8_B8B8;
-const WINDOW_W: i32 = 440;
-const WINDOW_H: i32 = 800;
 const CLASS_NAME: &str = "IpaSimulatorHostWindow";
 
 static TEXTS: OnceLock<Mutex<(String, String)>> = OnceLock::new();
+static PROFILE: OnceLock<Mutex<crate::profile::DeviceProfile>> = OnceLock::new();
+
+fn profile_slot() -> &'static Mutex<crate::profile::DeviceProfile> {
+    PROFILE.get_or_init(|| Mutex::new(crate::profile::DeviceProfile::iphone_18_pro_max()))
+}
+
+fn current_profile() -> crate::profile::DeviceProfile {
+    match profile_slot().lock() {
+        Ok(guard) => guard.clone(),
+        Err(poisoned) => poisoned.into_inner().clone(),
+    }
+}
 static CLASS_REGISTERED: AtomicBool = AtomicBool::new(false);
 static RENDER_LAYERS: OnceLock<Mutex<Vec<crate::loader::FlatRect>>> = OnceLock::new();
 static WINDOW_HWND: OnceLock<Mutex<Option<usize>>> = OnceLock::new();
@@ -441,18 +453,30 @@ fn paint(hwnd: Hwnd) {
         if w > 0 && h > 0 {
             let mut fb =
                 vec![pack_pixel([23.0 / 255.0, 23.0 / 255.0, 31.0 / 255.0, 1.0]); (w * h) as usize];
+            // Guest points -> host pixels via the device profile
+            // viewport transform (aspect preserved, centered).
+            let profile = current_profile();
+            let (tscale, tox, toy) = profile.host_transform(w as f64, h as f64);
+            let tx = |r: [f64; 4]| {
+                [
+                    tox + r[0] * tscale,
+                    toy + r[1] * tscale,
+                    r[2] * tscale,
+                    r[3] * tscale,
+                ]
+            };
             for layer in &layers {
                 blend_rect(
                     &mut fb,
                     w,
                     h,
-                    [layer.x, layer.y, layer.w, layer.h],
+                    tx([layer.x, layer.y, layer.w, layer.h]),
                     layer.rgba,
                 );
                 for op in &layer.ops {
                     match op {
                         crate::loader::FlatOp::Fill { rect, rgba } => {
-                            blend_rect(&mut fb, w, h, *rect, *rgba);
+                            blend_rect(&mut fb, w, h, tx(*rect), *rgba);
                         }
                         crate::loader::FlatOp::Text {
                             text,
@@ -462,11 +486,12 @@ fn paint(hwnd: Hwnd) {
                             y,
                             font,
                         } => {
-                            let mut pen_x = *x;
+                            let mut pen_x = tox + *x * tscale;
+                            let tsize = (*size * tscale) as f32;
                             for ch in text.chars() {
                                 let (eff_font, gid) = crate::font::glyph_for(*font, ch);
                                 if let Some(bmp) =
-                                    crate::font::rasterize_cached(eff_font, gid, *size as f32)
+                                    crate::font::rasterize_cached(eff_font, gid, tsize)
                                 {
                                     for py in 0..bmp.height {
                                         for px in 0..bmp.width {
@@ -479,7 +504,9 @@ fn paint(hwnd: Hwnd) {
                                                     w,
                                                     h,
                                                     pen_x.round() as i32 + bmp.left + px as i32,
-                                                    (*y).round() as i32 + bmp.top + py as i32,
+                                                    (toy + *y * tscale).round() as i32
+                                                        + bmp.top
+                                                        + py as i32,
                                                     *rgba,
                                                     cov,
                                                 );
@@ -487,8 +514,7 @@ fn paint(hwnd: Hwnd) {
                                         }
                                     }
                                 }
-                                pen_x +=
-                                    crate::font::glyph_advance(eff_font, gid, *size as f32) as f64;
+                                pen_x += crate::font::glyph_advance(eff_font, gid, tsize) as f64;
                             }
                         }
                     }
@@ -669,6 +695,10 @@ pub fn show_window(config: &WindowConfig) -> bool {
     if window_shown() {
         return true;
     }
+    match profile_slot().lock() {
+        Ok(mut guard) => guard.clone_from(&config.profile),
+        Err(poisoned) => poisoned.into_inner().clone_from(&config.profile),
+    }
     match texts().lock() {
         Ok(mut guard) => {
             guard.0.clone_from(&config.title);
@@ -724,8 +754,25 @@ pub fn show_window(config: &WindowConfig) -> bool {
     let screen_w = unsafe { GetSystemMetrics(SM_CXSCREEN) };
     // SAFETY: GetSystemMetrics takes a plain integer index.
     let screen_h = unsafe { GetSystemMetrics(SM_CYSCREEN) };
-    let x = ((screen_w - WINDOW_W) / 2).max(0);
-    let y = ((screen_h - WINDOW_H) / 4).max(0);
+    // Client size from the device profile (aspect preserved);
+    // outer window size via AdjustWindowRectEx so the client
+    // area matches the profile viewport at any host DPI.
+    let (cw, ch) = config
+        .profile
+        .initial_client_size(screen_w.max(0) as u32, screen_h.max(0) as u32);
+    let mut rect = Rect {
+        left: 0,
+        top: 0,
+        right: cw as i32,
+        bottom: ch as i32,
+    };
+    // SAFETY: rect is a valid RECT; style is the window style used below.
+    unsafe {
+        AdjustWindowRectEx(&mut rect, WS_OVERLAPPED_WINDOW | WS_VISIBLE, 0, 0);
+    }
+    let (ow, oh) = (rect.right - rect.left, rect.bottom - rect.top);
+    let x = ((screen_w - ow) / 2).max(0);
+    let y = ((screen_h - oh) / 4).max(0);
     // SAFETY: strings outlive the call (the OS copies them); parent/menu are
     // null and the instance is this executable's module.
     let hwnd = unsafe {
@@ -736,8 +783,8 @@ pub fn show_window(config: &WindowConfig) -> bool {
             WS_OVERLAPPED_WINDOW | WS_VISIBLE,
             x,
             y,
-            WINDOW_W,
-            WINDOW_H,
+            ow,
+            oh,
             std::ptr::null_mut(),
             std::ptr::null_mut(),
             instance,

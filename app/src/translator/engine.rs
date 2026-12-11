@@ -50,6 +50,40 @@ const GUEST_CALLBACK_SENTINEL: u64 = 0xFFFF_FFFF_FFFF_FFF8;
 /// instead of overwriting it with a stored value.
 const PRESERVE_X0: u64 = u64::MAX;
 
+/// UI-launch callback marker: on sentinel return, advance the
+/// modelled UIApplicationMain lifecycle stage machine instead of
+/// resuming the guest caller.
+const UI_PRESERVE_X0: u64 = u64::MAX - 1;
+
+/// UIApplicationMain launch stages (legacy delegate path plus the
+/// scene path when the bundle declares scene configurations).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum UiStage {
+    WillFinish,
+    DidFinish,
+    SceneConfig,
+    SceneConnect,
+    Appearance(u8),
+    Pump,
+}
+
+/// In-flight modelled launch state (host-side; guest registers
+/// are not relied on across callback jumps except callee-saved).
+#[derive(Debug, Clone, Copy)]
+struct UiLaunch {
+    stage: UiStage,
+    app: u64,
+    delegate: u64,
+    delegate_class: u64,
+    scene: u64,
+    session: u64,
+    scene_delegate: u64,
+    scene_delegate_class: u64,
+    caller_lr: u64,
+    idle_turns: u32,
+    appeared: bool,
+}
+
 /// Shared guest-process context: one loaded image plus its memory facts.
 /// Per-thread architectural state lives in `GuestState` (caller-owned).
 pub struct GuestProcessCtx {
@@ -274,6 +308,8 @@ pub struct DynEngine {
     /// Length of the shared epilogue stub at arena offset 0; arena
     /// flushes reset the cursor here.
     epi_len: usize,
+    /// In-flight modelled UIApplicationMain launch, if any.
+    ui_launch: Option<UiLaunch>,
     /// (return PC, result-for-x0) of host-initiated guest callbacks
     /// in flight (innermost last); completed when execution reaches
     /// `GUEST_CALLBACK_SENTINEL`.
@@ -321,6 +357,7 @@ impl DynEngine {
             pending: HashMap::new(),
             next_slot: 0,
             epi_len,
+            ui_launch: None,
             callback_stack: Vec::new(),
             once_done: HashSet::new(),
             config: EngineConfig::default(),
@@ -342,6 +379,244 @@ impl DynEngine {
         } else {
             self.ctx.image.trampoline_info(pc)
         }
+    }
+
+    /// Jump to a guest lifecycle IMP through the sentinel callback
+    /// stack, marking the return for `ui_advance`.
+    #[allow(clippy::too_many_arguments)] // register-shaped ObjC call
+    fn ui_jump(
+        &mut self,
+        state: &mut GuestState,
+        imp: u64,
+        self_obj: u64,
+        sel_va: u64,
+        arg2: u64,
+        arg3: u64,
+        arg4: u64,
+    ) {
+        let caller_lr = self.ui_launch.as_ref().map_or(0, |u| u.caller_lr);
+        self.callback_stack.push((caller_lr, UI_PRESERVE_X0));
+        state.x[0] = self_obj;
+        state.x[1] = sel_va;
+        state.x[2] = arg2;
+        state.x[3] = arg3;
+        state.x[4] = arg4;
+        state.x[30] = GUEST_CALLBACK_SENTINEL;
+        state.pc = imp;
+    }
+
+    /// Finish the modelled launch: resume the UIApplicationMain
+    /// caller with result 0 in x0.
+    fn ui_finish(&mut self, state: &mut GuestState, ret_pc: u64) {
+        self.ui_launch = None;
+        state.x[0] = 0;
+        state.pc = ret_pc;
+    }
+
+    /// Execute one due run-loop unit of work (CF timer, main-queue
+    /// block, or due dispatch_after block) as a UI-stage callback.
+    /// Returns true when a jump was staged.
+    fn ui_pump_once(&mut self, state: &mut GuestState) -> bool {
+        let caller_lr = self.ui_launch.as_ref().map_or(0, |u| u.caller_lr);
+        let now = self.ctx.image.ca_current_media_time();
+        if let Some((callback, info)) = self.ctx.image.due_timer(now) {
+            self.callback_stack.push((caller_lr, UI_PRESERVE_X0));
+            state.x[0] = info;
+            state.x[30] = GUEST_CALLBACK_SENTINEL;
+            state.pc = callback;
+            return true;
+        }
+        if let Some(block) = self.ctx.image.dispatch_pop_main_block()
+            && let Some(invoke) = self.ctx.image.block_invoke(block)
+        {
+            self.callback_stack.push((caller_lr, UI_PRESERVE_X0));
+            state.x[0] = block;
+            state.x[30] = GUEST_CALLBACK_SENTINEL;
+            state.pc = invoke;
+            return true;
+        }
+        if let Some(block) = self.ctx.image.dispatch_pop_due_after(now)
+            && let Some(invoke) = self.ctx.image.block_invoke(block)
+        {
+            self.callback_stack.push((caller_lr, UI_PRESERVE_X0));
+            state.x[0] = block;
+            state.x[30] = GUEST_CALLBACK_SENTINEL;
+            state.pc = invoke;
+            return true;
+        }
+        false
+    }
+
+    /// Advance the modelled UIApplicationMain lifecycle.
+    /// `result` is the just-completed callback's Bool result
+    /// (Some) or None when entering a stage for the first time.
+    /// Sets `state.pc` to the next guest IMP to run, or finishes
+    /// (pc = caller return address, x0 = 0).
+    fn ui_advance(&mut self, state: &mut GuestState, ret_pc: u64, mut result: Option<bool>) {
+        for _ in 0..128 {
+            let Some(mut launch) = self.ui_launch.take() else {
+                return;
+            };
+            match launch.stage {
+                UiStage::WillFinish => {
+                    if result.is_none() {
+                        if let Some((imp, sel)) = self.ctx.image.find_imp(
+                            launch.delegate_class,
+                            "application:willFinishLaunchingWithOptions:",
+                        ) {
+                            self.ui_launch = Some(launch);
+                            self.ui_jump(state, imp, launch.delegate, sel, launch.app, 0, 0);
+                            return;
+                        }
+                        result = Some(true);
+                    }
+                    if result == Some(false) {
+                        self.ui_finish(state, ret_pc);
+                        return;
+                    }
+                    launch.stage = UiStage::DidFinish;
+                    self.ui_launch = Some(launch);
+                    result = None;
+                }
+                UiStage::DidFinish => {
+                    if result.is_none() {
+                        if let Some((imp, sel)) = self.ctx.image.find_imp(
+                            launch.delegate_class,
+                            "application:didFinishLaunchingWithOptions:",
+                        ) {
+                            self.ui_launch = Some(launch);
+                            self.ui_jump(state, imp, launch.delegate, sel, launch.app, 0, 0);
+                            return;
+                        }
+                        result = Some(true);
+                    }
+                    if result == Some(false) {
+                        self.ui_finish(state, ret_pc);
+                        return;
+                    }
+                    launch.stage = if self.ctx.image.has_scene_configurations {
+                        UiStage::SceneConfig
+                    } else {
+                        UiStage::Appearance(0)
+                    };
+                    self.ui_launch = Some(launch);
+                    result = None;
+                }
+                UiStage::SceneConfig => {
+                    if launch.scene == 0 {
+                        if let Some(cls) = self.ctx.image.external_class("UIWindowScene") {
+                            launch.scene = self.ctx.image.alloc_object(cls).unwrap_or(0);
+                        }
+                        if let Some(cls) = self.ctx.image.external_class("UISceneSession") {
+                            launch.session = self.ctx.image.alloc_object(cls).unwrap_or(0);
+                        }
+                    }
+                    if result.is_none()
+                        && let Some((imp, sel)) = self.ctx.image.find_imp(
+                            launch.delegate_class,
+                            "application:configurationForConnectingScene:session:",
+                        )
+                    {
+                        self.ui_launch = Some(launch);
+                        let (scene, session) = (
+                            self.ui_launch.as_ref().map_or(0, |u| u.scene),
+                            self.ui_launch.as_ref().map_or(0, |u| u.session),
+                        );
+                        self.ui_jump(state, imp, launch.delegate, sel, scene, session, 0);
+                        return;
+                    }
+                    launch.stage = UiStage::SceneConnect;
+                    self.ui_launch = Some(launch);
+                    result = None;
+                }
+                UiStage::SceneConnect => {
+                    if result.is_none() {
+                        if launch.scene_delegate == 0 {
+                            let cls = self
+                                .ctx
+                                .image
+                                .scene_delegate_class_name
+                                .clone()
+                                .map(|n| self.ctx.image.objc_class_by_name(&n))
+                                .unwrap_or(0);
+                            if cls != 0 {
+                                launch.scene_delegate_class = cls;
+                                launch.scene_delegate =
+                                    self.ctx.image.alloc_object(cls).unwrap_or(0);
+                            }
+                        }
+                        if launch.scene_delegate != 0
+                            && let Some((imp, sel)) = self.ctx.image.find_imp(
+                                launch.scene_delegate_class,
+                                "scene:willConnectToSession:options:",
+                            )
+                        {
+                            let (dlg, scene, session) =
+                                (launch.scene_delegate, launch.scene, launch.session);
+                            self.ui_launch = Some(launch);
+                            self.ui_jump(state, imp, dlg, sel, scene, session, 0);
+                            return;
+                        }
+                    }
+                    launch.stage = UiStage::Appearance(0);
+                    self.ui_launch = Some(launch);
+                    result = None;
+                }
+                UiStage::Appearance(step) => {
+                    if result.is_some() {
+                        launch.stage = UiStage::Appearance(step + 1);
+                        self.ui_launch = Some(launch);
+                        result = None;
+                        continue;
+                    }
+                    if launch.appeared || step >= 3 {
+                        launch.stage = UiStage::Pump;
+                        self.ui_launch = Some(launch);
+                        continue;
+                    }
+                    let Some(root) = self.ctx.image.key_window_root() else {
+                        launch.stage = UiStage::Pump;
+                        self.ui_launch = Some(launch);
+                        continue;
+                    };
+                    let selname =
+                        ["viewDidLoad", "viewWillAppear:", "viewDidAppear:"][step as usize];
+                    if let Some((imp, sel)) = self.ctx.image.find_imp(root, selname) {
+                        self.ui_launch = Some(launch);
+                        self.ui_jump(state, imp, root, sel, 0, 0, 0);
+                        return;
+                    }
+                    launch.stage = UiStage::Appearance(step + 1);
+                    self.ui_launch = Some(launch);
+                }
+                UiStage::Pump => {
+                    if self.ui_pump_once(state) {
+                        return;
+                    }
+                    if let Some(next) = self.ctx.image.next_due_media_time() {
+                        self.ctx.image.advance_media_clock(next);
+                        self.ui_launch = Some(launch);
+                        continue;
+                    }
+                    launch.idle_turns += 1;
+                    let idle = launch.idle_turns;
+                    self.ui_launch = Some(launch);
+                    if self.config.pump.is_some() {
+                        if let Some(pump) = self.config.pump {
+                            pump();
+                        }
+                        if !crate::window::window_shown() || idle > 40 {
+                            self.ui_finish(state, ret_pc);
+                            return;
+                        }
+                        continue;
+                    }
+                    self.ui_finish(state, ret_pc);
+                    return;
+                }
+            }
+        }
+        self.ui_finish(state, ret_pc);
     }
 
     /// Discard every compiled block and reset the arena to just the
@@ -681,22 +956,29 @@ impl DynEngine {
                 let launched = name
                     .and_then(|n| img.lookup_class(&n))
                     .and_then(|class_va| {
-                        let (imp, sel_va) =
-                            img.find_imp(class_va, "application:didFinishLaunchingWithOptions:")?;
                         let app_class = img.external_class("UIApplication")?;
                         let app = img.alloc_object(app_class)?;
                         let delegate = img.alloc_object(class_va)?;
-                        Some((imp, sel_va, app, delegate))
+                        Some((app, delegate, class_va))
                     });
                 match launched {
-                    Some((imp, sel_va, app, delegate)) => {
-                        self.callback_stack.push((state.x[30], 0));
-                        state.x[0] = delegate;
-                        state.x[1] = sel_va;
-                        state.x[2] = app;
-                        state.x[3] = 0;
-                        state.x[30] = GUEST_CALLBACK_SENTINEL;
-                        state.pc = imp;
+                    Some((app, delegate, delegate_class)) => {
+                        img.note_uiapplication(app, delegate);
+                        self.ui_launch = Some(UiLaunch {
+                            stage: UiStage::WillFinish,
+                            app,
+                            delegate,
+                            delegate_class,
+                            scene: 0,
+                            session: 0,
+                            scene_delegate: 0,
+                            scene_delegate_class: 0,
+                            caller_lr: state.x[30],
+                            idle_turns: 0,
+                            appeared: false,
+                        });
+                        let caller_lr = state.x[30];
+                        self.ui_advance(state, caller_lr, None);
                         return ImportAction::Continue;
                     }
                     None => 0,
@@ -1028,7 +1310,10 @@ impl DynEngine {
                     f64::from_bits(state.v[3] as u64),
                 ];
                 let r = img.objc_msg_send(a, b, false, fp, state.x[8], c, state.x[3], state.x[4]);
-                if img.memory.read_cstring(b).as_deref() == Some("pointSize") {
+                if matches!(
+                    img.memory.read_cstring(b).as_deref(),
+                    Some("pointSize" | "scale" | "nativeScale")
+                ) {
                     state.v[0] = u128::from(r);
                 }
                 r
@@ -1041,7 +1326,10 @@ impl DynEngine {
                     f64::from_bits(state.v[3] as u64),
                 ];
                 let r = img.objc_msg_send(a, b, true, fp, state.x[8], c, state.x[3], state.x[4]);
-                if img.memory.read_cstring(b).as_deref() == Some("pointSize") {
+                if matches!(
+                    img.memory.read_cstring(b).as_deref(),
+                    Some("pointSize" | "scale" | "nativeScale")
+                ) {
                     state.v[0] = u128::from(r);
                 }
                 r
@@ -1586,13 +1874,19 @@ impl DynEngine {
                 match self.callback_stack.pop() {
                     Some((0, _)) => return EngineOutcome::MainReturned,
                     Some((ret_pc, ret_val)) => {
-                        if ret_val == PRESERVE_X0 {
+                        if ret_val == UI_PRESERVE_X0 {
+                            let result = state.x[0] & 1 == 1;
+                            self.ui_advance(state, ret_pc, Some(result));
+                            pc = state.pc;
+                        } else if ret_val == PRESERVE_X0 {
                             state.x[0] = self.ctx.image.complete_pending_access(state.x[0]);
+                            state.pc = ret_pc;
+                            pc = ret_pc;
                         } else {
                             state.x[0] = ret_val;
+                            state.pc = ret_pc;
+                            pc = ret_pc;
                         }
-                        state.pc = ret_pc;
-                        pc = ret_pc;
                         continue;
                     }
                     None => {

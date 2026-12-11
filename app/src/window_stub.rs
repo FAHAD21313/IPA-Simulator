@@ -17,6 +17,8 @@ pub struct WindowConfig {
     pub title: String,
     pub subtitle: String,
     pub smoke: bool,
+    #[allow(dead_code)]
+    pub profile: crate::profile::DeviceProfile,
 }
 
 pub const UIAPPLICATION_MAIN_SYMBOL: &str =

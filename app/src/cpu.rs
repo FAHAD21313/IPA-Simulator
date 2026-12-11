@@ -51,9 +51,26 @@ struct HostCallFrame {
     completion: FrameCompletion,
 }
 
+/// Modelled UIApplicationMain launch state (interpreter mirror of
+/// the engine's UiLaunch; stage: 0 willFinish, 1 didFinish,
+/// 2 sceneConfig, 3 sceneConnect, 4 appearance, 5 pump).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct UiLaunchState {
+    stage: u8,
+    appearance_step: u8,
+    app: u64,
+    delegate: u64,
+    delegate_class: u64,
+    scene: u64,
+    session: u64,
+    scene_delegate: u64,
+    scene_delegate_class: u64,
+    caller_lr: u64,
+    idle_turns: u32,
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum FrameCompletion {
-    ShowWindow,
     DispatchOnceToken(u64),
     PthreadOnce,
     WitnessReady(u64),
@@ -61,6 +78,13 @@ enum FrameCompletion {
     UiTick,
     RunInMode,
     InitDone,
+    UiStage(UiLaunchState),
+}
+
+enum UiAdvanceResult {
+    Jumped,
+    Finished,
+    WindowFailed,
 }
 
 enum CoopStep {
@@ -275,12 +299,6 @@ impl Interpreter {
         let Some(class_va) = self.image.lookup_class(&name) else {
             return UiBegin::ShowNow;
         };
-        let Some((imp, sel_va)) = self
-            .image
-            .find_imp(class_va, "application:didFinishLaunchingWithOptions:")
-        else {
-            return UiBegin::ShowNow;
-        };
         let Some(app_class) = self.image.external_class("UIApplication") else {
             return UiBegin::Failed;
         };
@@ -290,6 +308,40 @@ impl Interpreter {
         let Some(delegate) = self.image.alloc_object(class_va) else {
             return UiBegin::Failed;
         };
+        self.image.note_uiapplication(app, delegate);
+        let launch = UiLaunchState {
+            stage: 0,
+            appearance_step: 0,
+            app,
+            delegate,
+            delegate_class: class_va,
+            scene: 0,
+            session: 0,
+            scene_delegate: 0,
+            scene_delegate_class: 0,
+            caller_lr: self.x[30],
+            idle_turns: 0,
+        };
+        match self.ui_advance_interp(launch, None) {
+            UiAdvanceResult::Jumped => UiBegin::Jumped,
+            UiAdvanceResult::Finished => UiBegin::ShowNow,
+            UiAdvanceResult::WindowFailed => UiBegin::Failed,
+        }
+    }
+
+    /// Push a lifecycle callback frame and jump to `imp` with the
+    /// given argument registers (x2..x4 after self/sel).
+    #[allow(clippy::too_many_arguments)] // register-shaped ObjC call
+    fn ui_jump_interp(
+        &mut self,
+        launch: UiLaunchState,
+        imp: u64,
+        self_obj: u64,
+        sel_va: u64,
+        arg2: u64,
+        arg3: u64,
+        arg4: u64,
+    ) {
         self.host_frames.push(HostCallFrame {
             saved_x: self.x,
             saved_sp: self.sp,
@@ -297,17 +349,239 @@ impl Interpreter {
             saved_z: self.z,
             saved_c: self.c,
             saved_v: self.v,
-            saved_pc: self.x[30],
+            saved_pc: launch.caller_lr,
             sentinel: 0,
-            completion: FrameCompletion::ShowWindow,
+            completion: FrameCompletion::UiStage(launch),
         });
-        self.x[0] = delegate;
+        self.x[0] = self_obj;
         self.x[1] = sel_va;
-        self.x[2] = app;
-        self.x[3] = 0;
+        self.x[2] = arg2;
+        self.x[3] = arg3;
+        self.x[4] = arg4;
         self.x[30] = 0;
         self.pc = imp;
-        UiBegin::Jumped
+    }
+
+    /// Finish the modelled launch with ShowWindow semantics.
+    fn ui_finish_interp(&mut self, launch: UiLaunchState) -> UiAdvanceResult {
+        self.x[0] = 0;
+        self.pc = launch.caller_lr;
+        crate::window::set_render_layers(self.image.flatten_visible());
+        let shown = match &self.window {
+            Some(config) => crate::window::show_window(config),
+            None => false,
+        };
+        if shown {
+            self.coop_active = true;
+            self.coop_slices_left = match &self.window {
+                Some(c) if c.smoke => 30,
+                _ => -1,
+            };
+            UiAdvanceResult::Finished
+        } else if self.window.is_some() {
+            UiAdvanceResult::WindowFailed
+        } else {
+            UiAdvanceResult::Finished
+        }
+    }
+
+    /// Interpreter mirror of the engine's UIApplicationMain stage
+    /// machine (willFinish -> didFinish -> scene -> appearance ->
+    /// bounded run-loop pump). `result` is the completed
+    /// callback's Bool return, or None on stage entry.
+    fn ui_advance_interp(
+        &mut self,
+        mut launch: UiLaunchState,
+        mut result: Option<bool>,
+    ) -> UiAdvanceResult {
+        for _ in 0..128 {
+            match launch.stage {
+                0 => {
+                    if result.is_none() {
+                        if let Some((imp, sel)) = self.image.find_imp(
+                            launch.delegate_class,
+                            "application:willFinishLaunchingWithOptions:",
+                        ) {
+                            self.ui_jump_interp(
+                                launch,
+                                imp,
+                                launch.delegate,
+                                sel,
+                                launch.app,
+                                0,
+                                0,
+                            );
+                            return UiAdvanceResult::Jumped;
+                        }
+                        result = Some(true);
+                    }
+                    if result == Some(false) {
+                        return self.ui_finish_interp(launch);
+                    }
+                    launch.stage = 1;
+                    result = None;
+                }
+                1 => {
+                    if result.is_none() {
+                        if let Some((imp, sel)) = self.image.find_imp(
+                            launch.delegate_class,
+                            "application:didFinishLaunchingWithOptions:",
+                        ) {
+                            self.ui_jump_interp(
+                                launch,
+                                imp,
+                                launch.delegate,
+                                sel,
+                                launch.app,
+                                0,
+                                0,
+                            );
+                            return UiAdvanceResult::Jumped;
+                        }
+                        result = Some(true);
+                    }
+                    if result == Some(false) {
+                        return self.ui_finish_interp(launch);
+                    }
+                    launch.stage = if self.image.has_scene_configurations {
+                        2
+                    } else {
+                        4
+                    };
+                    result = None;
+                }
+                2 => {
+                    if launch.scene == 0 {
+                        if let Some(cls) = self.image.external_class("UIWindowScene") {
+                            launch.scene = self.image.alloc_object(cls).unwrap_or(0);
+                        }
+                        if let Some(cls) = self.image.external_class("UISceneSession") {
+                            launch.session = self.image.alloc_object(cls).unwrap_or(0);
+                        }
+                    }
+                    if result.is_none()
+                        && let Some((imp, sel)) = self.image.find_imp(
+                            launch.delegate_class,
+                            "application:configurationForConnectingScene:session:",
+                        )
+                    {
+                        let (scene, session) = (launch.scene, launch.session);
+                        self.ui_jump_interp(launch, imp, launch.delegate, sel, scene, session, 0);
+                        return UiAdvanceResult::Jumped;
+                    }
+                    launch.stage = 3;
+                    result = None;
+                }
+                3 => {
+                    if result.is_none() {
+                        if launch.scene_delegate == 0 {
+                            let cls = self
+                                .image
+                                .scene_delegate_class_name
+                                .clone()
+                                .map(|n| self.image.objc_class_by_name(&n))
+                                .unwrap_or(0);
+                            if cls != 0 {
+                                launch.scene_delegate_class = cls;
+                                launch.scene_delegate = self.image.alloc_object(cls).unwrap_or(0);
+                            }
+                        }
+                        if launch.scene_delegate != 0
+                            && let Some((imp, sel)) = self.image.find_imp(
+                                launch.scene_delegate_class,
+                                "scene:willConnectToSession:options:",
+                            )
+                        {
+                            let (dlg, scene, session) =
+                                (launch.scene_delegate, launch.scene, launch.session);
+                            self.ui_jump_interp(launch, imp, dlg, sel, scene, session, 0);
+                            return UiAdvanceResult::Jumped;
+                        }
+                    }
+                    launch.stage = 4;
+                    launch.appearance_step = 0;
+                    result = None;
+                }
+                4 => {
+                    if result.is_some() {
+                        launch.appearance_step += 1;
+                        result = None;
+                        continue;
+                    }
+                    if launch.appearance_step >= 3 {
+                        launch.stage = 5;
+                        continue;
+                    }
+                    let Some(root) = self.image.key_window_root() else {
+                        launch.stage = 5;
+                        continue;
+                    };
+                    let selname = ["viewDidLoad", "viewWillAppear:", "viewDidAppear:"]
+                        [launch.appearance_step as usize];
+                    if let Some((imp, sel)) = self.image.find_imp(root, selname) {
+                        self.ui_jump_interp(launch, imp, root, sel, 0, 0, 0);
+                        return UiAdvanceResult::Jumped;
+                    }
+                    launch.appearance_step += 1;
+                }
+                _ => {
+                    // Pump: one due unit of work per callback.
+                    let now = self.image.ca_current_media_time();
+                    if let Some((callback, info)) = self.image.due_timer(now) {
+                        self.host_frames.push(HostCallFrame {
+                            saved_x: self.x,
+                            saved_sp: self.sp,
+                            saved_n: self.n,
+                            saved_z: self.z,
+                            saved_c: self.c,
+                            saved_v: self.v,
+                            saved_pc: launch.caller_lr,
+                            sentinel: 0,
+                            completion: FrameCompletion::UiStage(launch),
+                        });
+                        self.x[0] = info;
+                        self.x[30] = 0;
+                        self.pc = callback;
+                        return UiAdvanceResult::Jumped;
+                    }
+                    let main_inv = self
+                        .image
+                        .dispatch_pop_main_block()
+                        .and_then(|b| self.image.block_invoke(b).map(|invoke| (b, invoke)));
+                    if let Some((block, invoke)) = main_inv {
+                        self.host_frames.push(HostCallFrame {
+                            saved_x: self.x,
+                            saved_sp: self.sp,
+                            saved_n: self.n,
+                            saved_z: self.z,
+                            saved_c: self.c,
+                            saved_v: self.v,
+                            saved_pc: launch.caller_lr,
+                            sentinel: 0,
+                            completion: FrameCompletion::UiStage(launch),
+                        });
+                        self.x[0] = block;
+                        self.x[30] = 0;
+                        self.pc = invoke;
+                        return UiAdvanceResult::Jumped;
+                    }
+                    if let Some(next) = self.image.next_due_media_time() {
+                        self.image.advance_media_clock(next);
+                        continue;
+                    }
+                    launch.idle_turns += 1;
+                    if self.window.is_some() {
+                        crate::window::pump_nonblocking();
+                        if !crate::window::window_shown() || launch.idle_turns > 40 {
+                            return self.ui_finish_interp(launch);
+                        }
+                        continue;
+                    }
+                    return self.ui_finish_interp(launch);
+                }
+            }
+        }
+        self.ui_finish_interp(launch)
     }
 
     fn snapshot(&self) -> ([u64; 8], u64, u64) {
@@ -2955,36 +3229,6 @@ impl CpuBackend for Interpreter {
                     self.pc = frame.saved_pc;
                     self.x[0] = result;
                     match frame.completion {
-                        FrameCompletion::ShowWindow => {
-                            // UIApplicationMain returns 0 when the run
-                            // loop ends (window closed); the IMP's
-                            // leftover registers are not its result.
-                            self.x[0] = 0;
-                            crate::window::set_render_layers(self.image.flatten_visible());
-                            let shown = match &self.window {
-                                Some(config) => crate::window::show_window(config),
-                                None => false,
-                            };
-                            if shown {
-                                // Cooperative slices run between host
-                                // pumps until the window closes (or the
-                                // smoke budget ends); see loop-top coop.
-                                self.coop_active = true;
-                                self.coop_slices_left = match &self.window {
-                                    Some(c) if c.smoke => 30,
-                                    _ => -1,
-                                };
-                            }
-                            if !shown {
-                                let err = AppError::execution("failed to create host window");
-                                return outcome(
-                                    events,
-                                    TraceStop::HostWindowFailed,
-                                    self.executed,
-                                    Some(err),
-                                );
-                            }
-                        }
                         FrameCompletion::UiTick | FrameCompletion::InitDone => {
                             // Callback/initializer return value is
                             // discarded; suspended state resumes as-is.
@@ -3005,6 +3249,20 @@ impl CpuBackend for Interpreter {
                         }
                         FrameCompletion::AccessMetadata => {
                             self.x[0] = self.image.complete_pending_access(result);
+                        }
+                        FrameCompletion::UiStage(launch) => {
+                            match self.ui_advance_interp(launch, Some(result & 1 == 1)) {
+                                UiAdvanceResult::Jumped | UiAdvanceResult::Finished => {}
+                                UiAdvanceResult::WindowFailed => {
+                                    let err = AppError::execution("failed to create host window");
+                                    return outcome(
+                                        events,
+                                        TraceStop::HostWindowFailed,
+                                        self.executed,
+                                        Some(err),
+                                    );
+                                }
+                            }
                         }
                         FrameCompletion::DispatchOnceToken(token) => {
                             if self.image.memory.write_u64(token, u64::MAX).is_err() {
@@ -3365,9 +3623,10 @@ impl CpuBackend for Interpreter {
                                         regs[0], regs[1], false, fp, self.x[8], regs[2], self.x[3],
                                         self.x[4],
                                     );
-                                    if self.image.memory.read_cstring(regs[1]).as_deref()
-                                        == Some("pointSize")
-                                    {
+                                    if matches!(
+                                        self.image.memory.read_cstring(regs[1]).as_deref(),
+                                        Some("pointSize" | "scale" | "nativeScale")
+                                    ) {
                                         self.vec_regs[0] = u128::from(result);
                                     }
                                     Some(result)
@@ -3383,9 +3642,10 @@ impl CpuBackend for Interpreter {
                                         regs[0], regs[1], true, fp, self.x[8], regs[2], self.x[3],
                                         self.x[4],
                                     );
-                                    if self.image.memory.read_cstring(regs[1]).as_deref()
-                                        == Some("pointSize")
-                                    {
+                                    if matches!(
+                                        self.image.memory.read_cstring(regs[1]).as_deref(),
+                                        Some("pointSize" | "scale" | "nativeScale")
+                                    ) {
                                         self.vec_regs[0] = u128::from(result);
                                     }
                                     Some(result)
