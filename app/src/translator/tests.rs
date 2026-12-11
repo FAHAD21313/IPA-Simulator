@@ -615,7 +615,7 @@ fn fp_dp2_arith_and_maxnm_nan() {
 fn fp_dp3_fma_forms_and_compare_flags() {
     let words = [
         synth::fp_dp3(0, false, false, 1, 2, 0, 3), // fmadd s3 = s0*s1+s2
-        synth::fp_dp3(0, true, true, 1, 2, 0, 4),   // fnmsub s4 = -(s0*s1)-s2
+        synth::fp_dp3(0, true, true, 1, 2, 0, 4),   // fnmsub s4 = s0*s1-s2 (DDI0487)
         synth::fcmp_reg(0, 1, 0),                   // fcmp s0,s1 (1.5 > 1.25)
         synth::ret(),
     ];
@@ -626,7 +626,7 @@ fn fp_dp3_fma_forms_and_compare_flags() {
     let mut mem = fresh_mem();
     run(&words, &mut st, &mut mem);
     assert_eq!(get_f32(&st, 3), 3.25);
-    assert_eq!(get_f32(&st, 4), -3.25);
+    assert_eq!(get_f32(&st, 4), 2.75);
     // 1.5 vs 2.0: less -> N=1 only.
     assert_eq!(st.nzcv, 0b1000);
 }
@@ -1124,4 +1124,38 @@ fn sabd_uabd_saba_uaba_extremes() {
         st.v[5],
         p16([201, 11, 28, 190, 0, 0, 254, 0, 0, 0, 0, 0, 0, 0, 0, 0])
     );
+}
+
+#[test]
+fn fmadd_fused_distinguishes_from_unfused() {
+    // a=b=1+2^-12, c=-(1+2^-11): fused = 2^-24 exactly;
+    // unfused (product rounded first) would give 0.
+    let words_s = [synth::fp_dp3(0, false, false, 1, 2, 0, 3), synth::ret()];
+    let seed = |st: &mut GuestState| {
+        st.v[0] = u128::from(0x3F80_0800u32);
+        st.v[1] = u128::from(0x3F80_0800u32);
+        st.v[2] = u128::from(0xBF80_1000u32);
+    };
+    let mut mem = fresh_mem();
+    let mut st = GuestState::default();
+    seed(&mut st);
+    run(&words_s, &mut st, &mut mem);
+    assert_eq!(st.v[3] as u32, 0x3380_0000, "fma s (native path)");
+    // Force the software path (f64 exact pipeline for S).
+    crate::translator::fp::set_fma_override(Some(false));
+    let mut st2 = GuestState::default();
+    seed(&mut st2);
+    run(&words_s, &mut st2, &mut mem);
+    crate::translator::fp::set_fma_override(None);
+    assert_eq!(st2.v[3] as u32, 0x3380_0000, "fma s (software path)");
+    // D form through Dekker: (1+2^-28)^2 - (1+2^-27) = 2^-56.
+    let words_d = [synth::fp_dp3(1, false, false, 1, 2, 0, 3), synth::ret()];
+    crate::translator::fp::set_fma_override(Some(false));
+    let mut st3 = GuestState::default();
+    st3.v[0] = u128::from(0x3FF0_0000_0100_0000u64);
+    st3.v[1] = u128::from(0x3FF0_0000_0100_0000u64);
+    st3.v[2] = u128::from(0xBFF0_0000_0200_0000u64);
+    run(&words_d, &mut st3, &mut mem);
+    crate::translator::fp::set_fma_override(None);
+    assert_eq!(st3.v[3] as u64, 0x3C70_0000_0000_0000u64, "fma d (dekker)");
 }

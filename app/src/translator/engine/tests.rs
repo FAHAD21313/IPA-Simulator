@@ -2215,3 +2215,29 @@ fn rev32_64bit_form_reverses_each_half() {
         0x6745_2301_EFCD_AB89
     );
 }
+
+#[test]
+fn vector_fmla_fused_lane0() {
+    // FMLA V3.4S, V0.4S, V1.4S: the accumulator is Rd's previous
+    // value (preset in V3 lane0 = c). Lane0 distinguishes fused
+    // (2^-24) from unfused (0); lane1: 1*1+0 = 1.
+    let fmla = (1u32 << 30)
+        | (0b01110 << 24)
+        | (1 << 21)
+        | (1 << 16)
+        | (0b11001 << 11)
+        | (1 << 10)
+        | (0 << 5)
+        | 3;
+    let words = [fmla, synth::ret()];
+    let (image, entry) = image_from_words(&words);
+    let mut engine = DynEngine::new(image).expect("engine");
+    let mut st = GuestState::default();
+    st.v[0] = u128::from(0x3F80_0800u32) | (u128::from(0x3F80_0000u32) << 32);
+    st.v[1] = u128::from(0x3F80_0800u32) | (u128::from(0x3F80_0000u32) << 32);
+    st.v[3] = u128::from(0xBF80_1000u32);
+    let outcome = engine.run(entry, &mut st);
+    assert!(matches!(outcome, EngineOutcome::MainReturned), "{outcome}");
+    assert_eq!(st.v[3] as u32, 0x3380_0000, "fmla lane0 fused");
+    assert_eq!((st.v[3] >> 32) as u32, 0x3F80_0000, "fmla lane1");
+}

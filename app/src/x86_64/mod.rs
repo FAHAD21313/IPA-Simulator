@@ -573,6 +573,21 @@ impl CodeBuffer {
     pub fn cvtsd2ss(&mut self, dst: Reg, src: Reg) {
         self.emit_sse(0xF2, 0x5A, dst.idx(), Operand::Reg(src), false);
     }
+    /// `VFMADD213SS/SD dest, src2(VEX.vvvv), src3`:
+    /// dest = dest * src2 + src3, scalar low lane, single rounding.
+    /// Encoding (Intel SDM): VEX.LIG.66.0F38.W{0=SS,1=SD} A9 /r
+    /// with 3-byte VEX (m-mmmm=00010), L=0, pp=01.
+    /// Callers must gate on host FMA detection (is_x86_feature_detected).
+    pub fn vfma213_scalar(&mut self, dest: Reg, src2: Reg, src3: Reg, is_d: bool) {
+        let w: u8 = if is_d { 1 } else { 0 };
+        let r_bit: u8 = if dest.extended() { 0 } else { 1 };
+        let b_bit: u8 = if src3.extended() { 0 } else { 1 };
+        let byte2 = (r_bit << 7) | (1 << 6) | (b_bit << 5) | 0x02;
+        let vvvv = (!src2.idx()) & 0xF;
+        let byte3 = (w << 7) | (((vvvv & 0xF) as u8) << 3) | 0x01;
+        let modrm: u8 = 0xC0 | (((dest.idx() & 7) as u8) << 3) | ((src3.idx() & 7) as u8);
+        self.emit(&[0xC4, byte2, byte3, 0xA9, modrm]);
+    }
     /// `cvtsi2ss/cvtsi2sd dst_xmm, src_gpr/mem` (`w` for 64-bit source).
     pub fn cvtsi2ss(&mut self, dst: Reg, src: Operand, w: bool) {
         self.emit_sse(0xF3, 0x2A, dst.idx(), src, w);

@@ -513,3 +513,144 @@ pub(super) fn emit_fcvt_unsigned(
     buf.alu_reg(AluOp::Xor, Operand::Reg(Reg::Rax), Reg::Rax, OpSize::D);
     buf.mark_label(done_label);
 }
+
+/// Host FMA3 availability (std caches detection).
+pub(super) fn host_has_fma() -> bool {
+    #[cfg(test)]
+    {
+        match FMA_OVERRIDE.load(std::sync::atomic::Ordering::Relaxed) {
+            1 => return true,
+            2 => return false,
+            _ => {}
+        }
+    }
+    #[cfg(target_arch = "x86_64")]
+    {
+        std::is_x86_feature_detected!("fma")
+    }
+    #[cfg(not(target_arch = "x86_64"))]
+    {
+        false
+    }
+}
+
+#[cfg(test)]
+pub(super) static FMA_OVERRIDE: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0);
+
+#[cfg(test)]
+pub(super) fn set_fma_override(v: Option<bool>) {
+    FMA_OVERRIDE.store(
+        match v {
+            Some(true) => 1,
+            Some(false) => 2,
+            None => 0,
+        },
+        std::sync::atomic::Ordering::Relaxed,
+    );
+}
+
+/// Genuinely fused scalar multiply-add on xmm registers:
+/// Rax = op1, Rcx = op2, Rdx = addend (sign flips already applied
+/// by the caller per DDI0487 DP3 formulation); result in Rax with
+/// a single final rounding. Uses hardware VFMADD213 when the host
+/// reports FMA; otherwise a software sequence:
+/// - f32: exact f64 pipeline (53-bit intermediate is innocuous
+///   for round-to-nearest: intermediate precision exceeds f32 by
+///   29 bits and its exponent range is wider).
+/// - f64: Dekker double-double product error + Knuth two-sum,
+///   falling back to unfused mul+add for non-finite or
+///   splitter-overflowing operands (documented limitation:
+///   the fallback can double-round for huge finite operands).
+pub(super) fn emit_fused_scalar(buf: &mut CodeBuffer, ctx: &mut LowerCtx, is_d: bool) {
+    if host_has_fma() {
+        buf.vfma213_scalar(Reg::Rax, Reg::Rcx, Reg::Rdx, is_d);
+        return;
+    }
+    if is_d {
+        emit_fused_d64_software(buf, ctx);
+    } else {
+        buf.cvtss2sd(Reg::Rax, Reg::Rax);
+        buf.cvtss2sd(Reg::Rcx, Reg::Rcx);
+        buf.cvtss2sd(Reg::Rdx, Reg::Rdx);
+        buf.fp_arith(0xF2, 0x59, Reg::Rax, Operand::Reg(Reg::Rcx));
+        buf.fp_arith(0xF2, 0x58, Reg::Rax, Operand::Reg(Reg::Rdx));
+        buf.cvtsd2ss(Reg::Rax, Reg::Rax);
+    }
+    for r in [Reg::R8, Reg::R9, Reg::R10, Reg::R11, Reg::Rdi, Reg::Rsi] {
+        ctx.cache.invalidate_host(r);
+    }
+}
+
+fn emit_fused_d64_software(buf: &mut CodeBuffer, ctx: &mut LowerCtx) {
+    // Dekker two-product + two-sum, all in double precision.
+    // Inputs Rax=a, Rcx=b, Rdx=c; result in Rax.
+    let p: u8 = 0xF2;
+    let fallback = ctx.fresh_label();
+    let done = ctx.fresh_label();
+    let split_bits = 134217729.0f64.to_bits();
+    // Finite/range guards: |op| <= 1e300 and not NaN, else unfused.
+    emit_load_fp_const(buf, Reg::R8, Reg::Rsi, 0x7FFF_FFFF_FFFF_FFFF, true);
+    emit_load_fp_const(buf, Reg::R10, Reg::Rsi, (1.0e300f64).to_bits(), true);
+    for op in [Reg::Rax, Reg::Rcx, Reg::Rdx] {
+        buf.movsd_load(Reg::R9, Operand::Reg(op));
+        buf.andpd(Reg::R9, Operand::Reg(Reg::R8));
+        buf.ucomiss(Reg::R9, Operand::Reg(Reg::R10), true);
+        buf.jcc_label(Cc::P, fallback);
+        buf.jcc_label(Cc::A, fallback);
+    }
+    // p = a*b -> Rdi
+    buf.movsd_load(Reg::Rdi, Operand::Reg(Reg::Rax));
+    buf.fp_arith(p, 0x59, Reg::Rdi, Operand::Reg(Reg::Rcx));
+    // Split a: R8 = a_hi, R9 = a_lo (const in R10, t in R11).
+    emit_load_fp_const(buf, Reg::R10, Reg::Rsi, split_bits, true);
+    buf.movsd_load(Reg::R11, Operand::Reg(Reg::Rax));
+    buf.fp_arith(p, 0x59, Reg::R11, Operand::Reg(Reg::R10));
+    buf.movsd_load(Reg::R8, Operand::Reg(Reg::R11));
+    buf.movsd_load(Reg::R10, Operand::Reg(Reg::R11));
+    buf.fp_arith(p, 0x5C, Reg::R10, Operand::Reg(Reg::Rax));
+    buf.fp_arith(p, 0x5C, Reg::R8, Operand::Reg(Reg::R10));
+    buf.movsd_load(Reg::R9, Operand::Reg(Reg::Rax));
+    buf.fp_arith(p, 0x5C, Reg::R9, Operand::Reg(Reg::R8));
+    // Split b: R10 = b_hi, R11 = b_lo (const in Rax, t in Rax).
+    emit_load_fp_const(buf, Reg::Rax, Reg::Rsi, split_bits, true);
+    buf.movsd_load(Reg::R11, Operand::Reg(Reg::Rcx));
+    buf.fp_arith(p, 0x59, Reg::R11, Operand::Reg(Reg::Rax));
+    buf.movsd_load(Reg::R10, Operand::Reg(Reg::R11));
+    buf.movsd_load(Reg::Rax, Operand::Reg(Reg::R11));
+    buf.fp_arith(p, 0x5C, Reg::Rax, Operand::Reg(Reg::Rcx));
+    buf.fp_arith(p, 0x5C, Reg::R10, Operand::Reg(Reg::Rax));
+    buf.movsd_load(Reg::R11, Operand::Reg(Reg::Rcx));
+    buf.fp_arith(p, 0x5C, Reg::R11, Operand::Reg(Reg::R10));
+    // e = ((a_hi*b_hi - p) + a_hi*b_lo + a_lo*b_hi) + a_lo*b_lo -> Rsi
+    buf.movsd_load(Reg::Rsi, Operand::Reg(Reg::R8));
+    buf.fp_arith(p, 0x59, Reg::Rsi, Operand::Reg(Reg::R10));
+    buf.fp_arith(p, 0x5C, Reg::Rsi, Operand::Reg(Reg::Rdi));
+    buf.movsd_load(Reg::Rax, Operand::Reg(Reg::R8));
+    buf.fp_arith(p, 0x59, Reg::Rax, Operand::Reg(Reg::R11));
+    buf.fp_arith(p, 0x58, Reg::Rsi, Operand::Reg(Reg::Rax));
+    buf.movsd_load(Reg::Rax, Operand::Reg(Reg::R9));
+    buf.fp_arith(p, 0x59, Reg::Rax, Operand::Reg(Reg::R10));
+    buf.fp_arith(p, 0x58, Reg::Rsi, Operand::Reg(Reg::Rax));
+    buf.movsd_load(Reg::Rax, Operand::Reg(Reg::R9));
+    buf.fp_arith(p, 0x59, Reg::Rax, Operand::Reg(Reg::R11));
+    buf.fp_arith(p, 0x58, Reg::Rsi, Operand::Reg(Reg::Rax));
+    // Two-sum(p, c): s in Rax, err in R8, bb in R10.
+    buf.movsd_load(Reg::Rax, Operand::Reg(Reg::Rdi));
+    buf.fp_arith(p, 0x58, Reg::Rax, Operand::Reg(Reg::Rdx));
+    buf.movsd_load(Reg::R10, Operand::Reg(Reg::Rax));
+    buf.fp_arith(p, 0x5C, Reg::R10, Operand::Reg(Reg::Rdi));
+    buf.movsd_load(Reg::R8, Operand::Reg(Reg::Rdi));
+    buf.movsd_load(Reg::R9, Operand::Reg(Reg::Rax));
+    buf.fp_arith(p, 0x5C, Reg::R9, Operand::Reg(Reg::R10));
+    buf.fp_arith(p, 0x5C, Reg::R8, Operand::Reg(Reg::R9));
+    buf.movsd_load(Reg::R9, Operand::Reg(Reg::Rdx));
+    buf.fp_arith(p, 0x5C, Reg::R9, Operand::Reg(Reg::R10));
+    buf.fp_arith(p, 0x58, Reg::R8, Operand::Reg(Reg::R9));
+    buf.fp_arith(p, 0x58, Reg::R8, Operand::Reg(Reg::Rsi));
+    buf.fp_arith(p, 0x58, Reg::Rax, Operand::Reg(Reg::R8));
+    buf.jmp_label(done);
+    buf.mark_label(fallback);
+    buf.fp_arith(p, 0x59, Reg::Rax, Operand::Reg(Reg::Rcx));
+    buf.fp_arith(p, 0x58, Reg::Rax, Operand::Reg(Reg::Rdx));
+    buf.mark_label(done);
+}

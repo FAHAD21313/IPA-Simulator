@@ -1213,21 +1213,21 @@ fn translate_instr(
                 return Err(unsupported("half-precision FP fused ops in slice"));
             }
             let is_d = ftype == 1;
-            let p = if is_d { 0xF2 } else { 0xF3 };
             load_fp_into(buf, Reg::Rax, rn, ftype);
             load_fp_into(buf, Reg::Rcx, rm, ftype);
             load_fp_into(buf, Reg::Rdx, ra, ftype);
-            buf.fp_arith(p, 0x59, Reg::Rax, Operand::Reg(Reg::Rcx));
-            if neg {
-                // Temp must not be xmm2: it holds the accumulator operand.
-                emit_sign_xor(buf, Reg::Rax, Reg::Rdi, Reg::Rsi, ftype);
+            // DDI0487 DP3 formulation: result = op1' * Rm + addend',
+            // op1' negated iff o1 != o0 (FMSUB/FNMADD), addend'
+            // negated iff o1 (FNMADD/FNMSUB). Genuinely fused
+            // (VFMADD213 when host FMA present, else software
+            // single-rounding sequence in fp.rs).
+            if neg != sub {
+                emit_sign_xor(buf, Reg::Rax, Reg::R8, Reg::R9, ftype);
             }
-            buf.fp_arith(
-                p,
-                if sub { 0x5C } else { 0x58 },
-                Reg::Rax,
-                Operand::Reg(Reg::Rdx),
-            );
+            if neg {
+                emit_sign_xor(buf, Reg::Rdx, Reg::R8, Reg::R9, ftype);
+            }
+            emit_fused_scalar(buf, ctx, is_d);
             store_fp_scalar_from_xmm(buf, rd, Reg::Rax, if is_d { 8 } else { 4 });
             Ok(())
         }

@@ -1299,26 +1299,15 @@ impl Interpreter {
                 let rm = (word >> 16) & 0x1F;
                 let ra = (word >> 10) & 0x1F;
                 let (a, b, c) = (get_f(rn), get_f(rm), get_f(ra));
-                let prod = a * b;
-                let prod = if neg { -prod } else { prod };
-                let result = if sub { prod - c } else { prod + c };
-                // Fused single rounding (f64 path via mul_add for D;
-                // S via f32 mul_add; H via f64 approximation).
+                // DDI0487 DP3 formulation: op1 negated iff o1 != o0
+                // (FMSUB/FNMADD), addend negated iff o1 (FNMADD/
+                // FNMSUB); single fused rounding via mul_add.
+                let op1 = if neg != sub { -a } else { a };
+                let add = if neg { -c } else { c };
                 let fused = match ftype {
-                    0 => {
-                        let (x, y, z) = (a as f32, b as f32, c as f32);
-                        let p = if neg { -(x * y) } else { x * y };
-                        let _ = p;
-                        let v = x.mul_add(y, if sub { -z } else { z });
-                        let v = if neg { -v } else { v };
-                        f64::from(v)
-                    }
-                    _ => {
-                        let p = a.mul_add(b, if sub { -c } else { c });
-                        if neg { -p } else { p }
-                    }
+                    0 => f64::from((op1 as f32).mul_add(b as f32, add as f32)),
+                    _ => op1.mul_add(b, add),
                 };
-                let _ = result;
                 set_f(self, rd, fused);
                 return Ok(());
             }
@@ -5650,6 +5639,45 @@ mod tests {
         assert_eq!(
             interp.vec_regs[5],
             p16([201, 11, 28, 190, 0, 0, 254, 0, 0, 0, 0, 0, 0, 0, 0, 0])
+        );
+    }
+
+    #[test]
+    fn fmadd_fused_and_fnmsub_sign_interpreter() {
+        use crate::arm64::synth;
+        use crate::macho::MachO;
+        // FMADD S3,S0,S1,S2 fused distinguishing case -> 2^-24.
+        // FNMSUB S4,S0,S1,S2 with S0=1.5,S1=2,S2=0.25 -> S0*S1-S2 = 2.75.
+        let w = vec![
+            synth::fp_dp3(0, false, false, 1, 2, 0, 3),
+            synth::fp_dp3(0, true, true, 1, 2, 0, 4),
+            synth::ret(),
+        ];
+        let macho =
+            MachO::parse(crate::translator::bench::synth_macho(&w), "synth").expect("synth macho");
+        let entry = macho.entry_point();
+        let image = crate::loader::load_images(&macho, "synth", &[]).expect("load synth");
+        let mut interp = Interpreter::new(image, entry, None);
+        interp.vec_regs[0] = u128::from(0x3F80_0800u32);
+        interp.vec_regs[1] = u128::from(0x3F80_0800u32);
+        interp.vec_regs[2] = u128::from(0xBF80_1000u32);
+        let _ = interp.run_trace(10000);
+        assert_eq!(interp.vec_regs[3] as u32, 0x3380_0000);
+        // FNMSUB second run with simple exact values.
+        let w2 = vec![synth::fp_dp3(0, true, true, 1, 2, 0, 4), synth::ret()];
+        let macho2 =
+            MachO::parse(crate::translator::bench::synth_macho(&w2), "synth").expect("synth macho");
+        let entry2 = macho2.entry_point();
+        let image2 = crate::loader::load_images(&macho2, "synth", &[]).expect("load synth");
+        let mut interp2 = Interpreter::new(image2, entry2, None);
+        interp2.vec_regs[0] = u128::from(1.5f32.to_bits());
+        interp2.vec_regs[1] = u128::from(2.0f32.to_bits());
+        interp2.vec_regs[2] = u128::from(0.25f32.to_bits());
+        let _ = interp2.run_trace(10000);
+        assert_eq!(
+            f32::from_bits(interp2.vec_regs[4] as u32),
+            2.75,
+            "fnmsub = s0*s1 - s2"
         );
     }
 }

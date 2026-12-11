@@ -12,8 +12,8 @@
 //! translate_instr call sites are unchanged.
 
 use super::fp::{
-    emit_fcvt_signed, emit_fcvt_unsigned, emit_fp_maxmin, emit_frint_away, emit_load_fp_const,
-    emit_sign_xor, emit_ucvtf64,
+    emit_fcvt_signed, emit_fcvt_unsigned, emit_fp_maxmin, emit_frint_away, emit_fused_scalar,
+    emit_load_fp_const, emit_sign_xor, emit_ucvtf64,
 };
 use super::{
     AluOp, Cc, CodeBuffer, LowerCtx, Mem, OpSize, Operand, Reg, STATE, ShiftOp, TranslateError,
@@ -641,13 +641,13 @@ pub(super) fn lower_simd_fp_three_same(
                 }
             }
             (0b11001, false, 0) => {
-                buf.fp_arith(p, 0x59, Reg::Rax, Operand::Reg(Reg::Rcx));
-                buf.fp_arith(p, 0x58, Reg::Rax, Operand::Reg(Reg::Rdx));
+                // FMLA: Rd = Rn*Rm + Rd(acc), genuinely fused.
+                emit_fused_scalar(buf, ctx, is_d);
             }
             (0b11001, false, _) => {
-                buf.fp_arith(p, 0x59, Reg::Rax, Operand::Reg(Reg::Rcx));
-                emit_sign_xor(buf, Reg::Rax, Reg::Rdi, Reg::Rsi, ftype);
-                buf.fp_arith(p, 0x58, Reg::Rax, Operand::Reg(Reg::Rdx));
+                // FMLS: Rd = Rd - Rn*Rm == (-Rn)*Rm + Rd (fused).
+                emit_sign_xor(buf, Reg::Rax, Reg::R8, Reg::R9, ftype);
+                emit_fused_scalar(buf, ctx, is_d);
             }
             _ => {
                 return Err(TranslateError::Unsupported {
