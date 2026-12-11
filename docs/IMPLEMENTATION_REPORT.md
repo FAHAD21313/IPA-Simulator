@@ -659,11 +659,11 @@ interpreter register state at the _swift_getErrorValue site
   (metadata at +0) does not match that expectation, so the catch
   path calls through [metadata+0x10] = packed Mach-O header fields
   (0x2ca000000063) and faults loudly (fallback_count 0).
-  Witness entries for String-returning requirements now also
-  materialize an empty small String when the caller passes a stack
-  buffer as first argument (the thunk's sret convention), which is
-  documented modelled behaviour, not a fabricated result for
-  arbitrary methods.
+  Witness entries for String-returning requirements do NOT fabricate
+  results (an earlier empty-String sret write was removed): entries
+  return 0 and leave sret buffers untouched, so the thunk's
+  allocError path and the downstream garbage call fault loudly
+  instead of silently succeeding.
 - Next step remains: implement the Swift error-box layout faithfully
   (allocError payload copy, value/type register pair at landing
   pads, getErrorValue extraction) and resolve witness entries for
