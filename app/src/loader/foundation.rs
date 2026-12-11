@@ -11,6 +11,18 @@
 //! types (CFData/CFString/timers/runloop) live in loader/
 //! darwin.rs; UIKit objects in loader/uikit.rs.
 
+use std::collections::BTreeMap;
+
+/// Owned state of the foundation subsystem (Cycle-17 ownership pass):
+/// previously flat fields on `LoadedImage`, now a cohesive
+/// state-owning component borrowed through `LoadedImage`.
+#[derive(Debug, Default)]
+pub(super) struct FoundationState {
+    pub(super) nsarray_store: BTreeMap<u64, Vec<u64>>,
+    pub(super) user_defaults_singleton: Option<u64>,
+    pub(super) processinfo_singleton: Option<u64>,
+}
+
 use super::LoadedImage;
 
 impl LoadedImage {
@@ -69,7 +81,7 @@ impl LoadedImage {
         let Some(name) = self.memory.read_cstring(name_ptr) else {
             return 0;
         };
-        if let Some(&va) = self.selector_cache.get(&name) {
+        if let Some(&va) = self.objc.selector_cache.get(&name) {
             return va;
         }
         let mut bytes = name.as_bytes().to_vec();
@@ -78,7 +90,7 @@ impl LoadedImage {
             return 0;
         };
         self.memory.write_bytes(va, &bytes).ok();
-        self.selector_cache.insert(name, va);
+        self.objc.selector_cache.insert(name, va);
         va
     }
 
@@ -140,16 +152,16 @@ impl LoadedImage {
     }
 
     pub fn is_main_actor(&self, object: u64) -> bool {
-        self.main_actor_singleton == Some(object) && object != 0
+        self.swift.main_actor_singleton == Some(object) && object != 0
     }
 
     /// The shared `MainActor` executor singleton.
     pub fn main_actor(&mut self) -> Option<u64> {
-        if let Some(a) = self.main_actor_singleton {
+        if let Some(a) = self.swift.main_actor_singleton {
             return Some(a);
         }
         let object = self.token_object("MainActor", 16)?;
-        self.main_actor_singleton = Some(object);
+        self.swift.main_actor_singleton = Some(object);
         Some(object)
     }
 
@@ -178,7 +190,7 @@ impl LoadedImage {
             );
         }
         let object = self.token_object("NSArray", 16)?;
-        self.nsarray_store.insert(object, elems);
+        self.foundation.nsarray_store.insert(object, elems);
         Some(object)
     }
 }

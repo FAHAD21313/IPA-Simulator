@@ -12,65 +12,87 @@
 //! in the backends (cpu::ui_launch, engine ui_launch); this
 //! module is the shared guest-side object model they query.
 
+use std::collections::BTreeMap;
+
+/// Owned state of the ui subsystem (Cycle-17 ownership pass):
+/// previously flat fields on `LoadedImage`, now a cohesive
+/// state-owning component borrowed through `LoadedImage`.
+#[derive(Debug, Default)]
+pub(super) struct UiState {
+    pub(super) uiscreen_singleton: Option<u64>,
+    pub(super) uidevice_singleton: Option<u64>,
+    pub(super) trait_singleton: Option<u64>,
+    pub(super) uiapplication_singleton: Option<u64>,
+    pub(super) app_delegate: Option<u64>,
+    pub(super) key_window: Option<u64>,
+    pub(super) window_root: BTreeMap<u64, u64>,
+    pub(super) window_scene: BTreeMap<u64, u64>,
+    pub(super) config_delegate_class: BTreeMap<u64, u64>,
+    pub(super) has_scene_configurations: bool,
+    pub(super) scene_delegate_class_name: Option<String>,
+    pub(super) assets_car: Vec<u8>,
+}
+
 use super::LoadedImage;
 
 impl LoadedImage {
     /// Cached UIScreen singleton object.
     pub fn uiscreen(&mut self) -> u64 {
-        if let Some(s) = self.uiscreen_singleton {
+        if let Some(s) = self.ui.uiscreen_singleton {
             return s;
         }
         let Some(cls) = self.external_class("UIScreen") else {
             return 0;
         };
         let obj = self.alloc_object(cls).unwrap_or(0);
-        self.uiscreen_singleton = Some(obj);
+        self.ui.uiscreen_singleton = Some(obj);
         obj
     }
 
     /// Cached UIDevice singleton object.
     pub fn uidevice(&mut self) -> u64 {
-        if let Some(s) = self.uidevice_singleton {
+        if let Some(s) = self.ui.uidevice_singleton {
             return s;
         }
         let Some(cls) = self.external_class("UIDevice") else {
             return 0;
         };
         let obj = self.alloc_object(cls).unwrap_or(0);
-        self.uidevice_singleton = Some(obj);
+        self.ui.uidevice_singleton = Some(obj);
         obj
     }
 
     /// Cached UITraitCollection singleton (main-screen traits).
     pub fn trait_collection(&mut self) -> u64 {
-        if let Some(s) = self.trait_singleton {
+        if let Some(s) = self.ui.trait_singleton {
             return s;
         }
         let Some(cls) = self.external_class("UITraitCollection") else {
             return 0;
         };
         let obj = self.alloc_object(cls).unwrap_or(0);
-        self.trait_singleton = Some(obj);
+        self.ui.trait_singleton = Some(obj);
         obj
     }
 
     /// Record the UIApplication + delegate pair at launch so
     /// modelled `delegate`/`windows`/`keyWindow` queries answer.
     pub fn note_uiapplication(&mut self, app: u64, delegate: u64) {
-        self.uiapplication_singleton = Some(app);
-        self.app_delegate = Some(delegate);
+        self.ui.uiapplication_singleton = Some(app);
+        self.ui.app_delegate = Some(delegate);
     }
 
     /// Key window object, if the guest made one key.
     #[allow(dead_code)] // used by tests; lifecycle reads via key_window_root
     pub fn key_window(&self) -> Option<u64> {
-        self.key_window
+        self.ui.key_window
     }
 
     /// Delegate class recorded for a UISceneConfiguration object
     /// (via `setDelegateClass:` or modelled init), if any.
     pub fn config_delegate_class_of(&self, config: u64) -> u64 {
-        self.config_delegate_class
+        self.ui
+            .config_delegate_class
             .get(&config)
             .copied()
             .unwrap_or(0)
@@ -78,8 +100,9 @@ impl LoadedImage {
 
     /// Root view controller of the key window, if set.
     pub fn key_window_root(&self) -> Option<u64> {
-        self.key_window
-            .and_then(|w| self.window_root.get(&w).copied())
+        self.ui
+            .key_window
+            .and_then(|w| self.ui.window_root.get(&w).copied())
     }
 
     /// Best-effort Assets.car color extraction: find the rendition
@@ -88,7 +111,7 @@ impl LoadedImage {
     /// candidate CAR bases as (colorSpace i32, RGBA doubles) and
     /// validate ranges. Returns None when nothing validates.
     fn car_color_components(&self, name: &str) -> Option<[f64; 4]> {
-        let car = &self.assets_car;
+        let car = &self.ui.assets_car;
         if car.len() < 36 {
             return None;
         }
@@ -200,5 +223,33 @@ impl LoadedImage {
             }
             None => 0,
         }
+    }
+}
+
+impl LoadedImage {
+    /// Whether the bundle declares scene configurations
+    /// (host-set after load from Info.plist).
+    pub fn has_scene_configurations(&self) -> bool {
+        self.ui.has_scene_configurations
+    }
+
+    /// Host setter applied after loading (Info.plist facts).
+    pub fn set_has_scene_configurations(&mut self, value: bool) {
+        self.ui.has_scene_configurations = value;
+    }
+
+    /// Default scene delegate class name from Info.plist, if any.
+    pub fn scene_delegate_class_name(&self) -> Option<String> {
+        self.ui.scene_delegate_class_name.clone()
+    }
+
+    /// Host setter applied after loading (Info.plist facts).
+    pub fn set_scene_delegate_class_name(&mut self, value: Option<String>) {
+        self.ui.scene_delegate_class_name = value;
+    }
+
+    /// Host setter for the bundle Assets.car bytes.
+    pub fn set_assets_car(&mut self, value: Vec<u8>) {
+        self.ui.assets_car = value;
     }
 }

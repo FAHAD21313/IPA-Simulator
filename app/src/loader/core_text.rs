@@ -13,6 +13,7 @@ use super::{LoadedImage, graphics::DrawOp};
 impl LoadedImage {
     pub fn ct_font_create(&mut self, name_obj: u64, size: f64) -> Option<u64> {
         let name = self
+            .darwin
             .cfstring_store
             .get(&name_obj)
             .cloned()
@@ -24,11 +25,11 @@ impl LoadedImage {
     }
 
     pub fn cf_attributed_string_create(&mut self, string_obj: u64, attrs: u64) -> Option<u64> {
-        let text = self.cfstring_store.get(&string_obj)?.clone();
+        let text = self.darwin.cfstring_store.get(&string_obj)?.clone();
         // Resolve font (kind+size) from the attributes dictionary:
         // any value that is a known CTFont supplies both.
         let mut found = (crate::font::FontKind::SfPro, 0.0f64);
-        if let Some(dict) = self.cf_dictionaries.get(&attrs) {
+        if let Some(dict) = self.darwin.cf_dictionaries.get(&attrs) {
             for value in dict.values() {
                 if let Some(f) = self.graphics.ct_fonts.get(value) {
                     found = *f;
@@ -80,7 +81,7 @@ impl LoadedImage {
     /// Text of a CFString/NSString object (cfstring store first,
     /// then the canonical NSString layout {isa, refcount, bytes*, len}).
     pub fn string_object_text(&self, object: u64) -> String {
-        if let Some(s) = self.cfstring_store.get(&object) {
+        if let Some(s) = self.darwin.cfstring_store.get(&object) {
             return s.clone();
         }
         let Ok(buf) = self.memory.read_u64(object + 16) else {

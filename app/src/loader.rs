@@ -611,7 +611,6 @@ pub struct LoadedImage {
     pub exec_ranges: Vec<(u64, u64)>,
     pub initializers: Vec<u64>,
     heap_next: u64,
-    external_classes: BTreeMap<String, u64>,
     executable_name: String,
     argv_array: Option<u64>,
     heap_end: u64,
@@ -619,30 +618,19 @@ pub struct LoadedImage {
     trampoline_symbols: BTreeMap<u64, BindInfo>,
     island_range: (u64, u64),
     data_bindings: BTreeMap<u64, u64>,
-    witness_tables: BTreeMap<(u64, u64), u64>,
-    type_metadata_cache: BTreeMap<Vec<u8>, u64>,
-    instantiate_trampoline: u64,
-    /// Canonical metadata resolved from nominal type descriptors
-    /// (keyed by (descriptor, isOptional)); filled when a guest
-    /// access function returns.
-    descriptor_metadata: BTreeMap<(u64, bool), u64>,
-    /// Stack of (descriptor, isOptional) awaiting access-function
-    /// completion, in callback order.
-    pending_access: Vec<(u64, bool)>,
-    /// Modelled optional metadata by payload canonical pointer.
-    optional_by_payload: BTreeMap<u64, u64>,
-    /// Island trampoline addresses for modelled value-witness
-    /// functions (see `VW_SYMBOLS`).
-    vw_trampolines: [u64; 8],
-    /// Interned selector pointers by name (`sel_registerName`).
-    selector_cache: BTreeMap<String, u64>,
-    /// Modelled existential metadata by (protocol descriptor,
-    /// isOptional): runtime-generated existential containers have
-    /// no guest access function.
-    existential_metadata: BTreeMap<(u64, bool), u64>,
     /// Loaded images in dyld order: (header VA, slide, name).
     /// Element 0 is the main executable (slide 0).
     dyld_images: Vec<(u64, u64, String)>,
+    /// Owned SwiftState component (see `loader::swift_meta`).
+    swift: swift_meta::SwiftState,
+    /// Owned ObjcState component (see `loader::objc`).
+    objc: objc::ObjcState,
+    /// Owned FoundationState component (see `loader::foundation`).
+    foundation: foundation::FoundationState,
+    /// Owned UiState component (see `loader::uikit`).
+    ui: uikit::UiState,
+    /// Owned DarwinState component (see `loader::darwin`).
+    darwin: darwin::DarwinState,
     /// Graphics subsystem state (owned component; see
     /// `loader::graphics::GraphicsState`).
     graphics: graphics::GraphicsState,
@@ -652,53 +640,8 @@ pub struct LoadedImage {
     /// Virtual device/OS profile (single source of truth for
     /// guest identity/geometry; see `crate::profile`).
     pub profile: crate::profile::DeviceProfile,
-    /// Scene-manifest facts from the bundle Info.plist (set by
-    /// the host after loading): whether scene configurations
-    /// exist, and the default configuration's delegate class.
-    pub has_scene_configurations: bool,
-    pub scene_delegate_class_name: Option<String>,
-    /// Modelled singletons/process objects (set at launch).
-    uiscreen_singleton: Option<u64>,
-    uidevice_singleton: Option<u64>,
-    trait_singleton: Option<u64>,
-    pub uiapplication_singleton: Option<u64>,
-    pub app_delegate: Option<u64>,
-    /// Key window + per-window root view controllers / scenes.
-    pub key_window: Option<u64>,
-    window_root: BTreeMap<u64, u64>,
-    window_scene: BTreeMap<u64, u64>,
-    /// UISceneConfiguration objects -> delegate class VA recorded
-    /// at initWithName:sessionRole: time.
-    config_delegate_class: BTreeMap<u64, u64>,
-    /// Raw Assets.car bytes of the bundle (set by the host after
-    /// loading; used for named-color resolution).
-    pub assets_car: Vec<u8>,
-    user_defaults_singleton: Option<u64>,
     malloc_sizes: BTreeMap<u64, u64>,
     random_state: u64,
-    main_runloop: Option<u64>,
-    runloop_stopped: bool,
-    runloop_wakeups: u64,
-    runloop_sources: i64,
-    cfdata_store: BTreeMap<u64, Vec<u8>>,
-    cfstring_store: BTreeMap<u64, String>,
-    start_instant: std::time::Instant,
-    /// Virtual media-clock advance applied on top of host elapsed
-    /// time (run-loop idle turns jump to the next due timer).
-    media_time_offset: f64,
-    cf_timers: BTreeMap<u64, CfTimer>,
-    displaylinks: BTreeMap<u64, CfDisplayLink>,
-    cf_dictionaries: BTreeMap<u64, BTreeMap<u64, u64>>,
-    /// Bridged NSArray elements by token object address.
-    nsarray_store: BTreeMap<u64, Vec<u64>>,
-    processinfo_singleton: Option<u64>,
-    /// Guest environment variables: name -> (value, guest C-string ptr).
-    environ: BTreeMap<String, (String, u64)>,
-    main_queue: Option<u64>,
-    global_queue: Option<u64>,
-    main_queue_blocks: std::collections::VecDeque<u64>,
-    after_blocks: Vec<(f64, u64)>,
-    main_actor_singleton: Option<u64>,
 }
 
 /// WitnessTableFirstRequirementOffset (MetadataValues.h): the first
@@ -924,7 +867,7 @@ pub fn load_images(
         exec_ranges: Vec::new(),
         initializers: Vec::new(),
         heap_next: align_up(image_top, 16),
-        external_classes: BTreeMap::new(),
+        objc: objc::ObjcState::default(),
         executable_name: exe.to_string(),
         argv_array: None,
         heap_end: image_top + HEAP_CAPACITY,
@@ -932,53 +875,16 @@ pub fn load_images(
         trampoline_symbols: BTreeMap::new(),
         island_range: (0, 0),
         data_bindings: BTreeMap::new(),
-        witness_tables: BTreeMap::new(),
-        type_metadata_cache: BTreeMap::new(),
-        instantiate_trampoline: 0,
-        descriptor_metadata: BTreeMap::new(),
-        pending_access: Vec::new(),
-        optional_by_payload: BTreeMap::new(),
-        vw_trampolines: [0; 8],
-        selector_cache: BTreeMap::new(),
-        existential_metadata: BTreeMap::new(),
+        swift: swift_meta::SwiftState::default(),
         dyld_images: Vec::new(),
         threading: threads::ThreadState::new(stack_top - (64 << 20)),
         profile: crate::profile::DeviceProfile::iphone_18_pro_max(),
-        has_scene_configurations: false,
-        scene_delegate_class_name: None,
-        uiscreen_singleton: None,
-        uidevice_singleton: None,
-        trait_singleton: None,
-        uiapplication_singleton: None,
-        app_delegate: None,
-        key_window: None,
-        window_root: BTreeMap::new(),
-        window_scene: BTreeMap::new(),
-        config_delegate_class: BTreeMap::new(),
-        assets_car: Vec::new(),
-        user_defaults_singleton: None,
+        ui: uikit::UiState::default(),
+        foundation: foundation::FoundationState::default(),
         malloc_sizes: BTreeMap::new(),
         random_state: 0x853C_49E6_748F_EA9B,
-        main_runloop: None,
-        runloop_stopped: false,
-        runloop_wakeups: 0,
-        runloop_sources: 0,
+        darwin: darwin::DarwinState::new(),
         graphics: graphics::GraphicsState::default(),
-        cfdata_store: BTreeMap::new(),
-        cfstring_store: BTreeMap::new(),
-        start_instant: std::time::Instant::now(),
-        media_time_offset: 0.0,
-        cf_timers: BTreeMap::new(),
-        displaylinks: BTreeMap::new(),
-        cf_dictionaries: BTreeMap::new(),
-        nsarray_store: BTreeMap::new(),
-        processinfo_singleton: None,
-        environ: BTreeMap::new(),
-        main_queue: None,
-        global_queue: None,
-        main_queue_blocks: std::collections::VecDeque::new(),
-        after_blocks: Vec::new(),
-        main_actor_singleton: None,
     };
 
     for seg in &macho.segments {
@@ -1160,8 +1066,8 @@ pub fn load_images(
     image.trampolines = trampolines;
     image.trampoline_symbols = trampoline_symbols;
     image.island_range = (island_base, next);
-    image.instantiate_trampoline = instantiate_trampoline;
-    image.vw_trampolines = vw_trampolines;
+    image.swift.instantiate_trampoline = instantiate_trampoline;
+    image.swift.vw_trampolines = vw_trampolines;
     image.threading.tlv_fast_thunk = tlv_fast_thunk;
     image.memory.protect_range(island_base, next);
     // Materialize function bind slots: write each trampoline address into
@@ -1652,7 +1558,7 @@ impl LoadedImage {
     }
 
     pub fn external_class(&mut self, name: &str) -> Option<u64> {
-        if let Some(&va) = self.external_classes.get(name) {
+        if let Some(&va) = self.objc.external_classes.get(name) {
             return Some(va);
         }
         let mut name_bytes = name.as_bytes().to_vec();
@@ -1680,7 +1586,7 @@ impl LoadedImage {
         // Class: isa = metaclass, data = its rw.
         self.memory.write_u64(class, metaclass).ok()?;
         self.memory.write_u64(class + 32, rw).ok()?;
-        self.external_classes.insert(name.to_string(), class);
+        self.objc.external_classes.insert(name.to_string(), class);
         Some(class)
     }
 
@@ -1706,7 +1612,7 @@ impl LoadedImage {
     /// cache when needed, then return the class pointer unchanged.
     pub fn objc_opt_self(&mut self, class_va: u64) -> Option<u64> {
         let class_name = self.class_name(class_va)?;
-        self.external_classes.insert(class_name, class_va);
+        self.objc.external_classes.insert(class_name, class_va);
 
         if let Some(bind) = self.binds.get(&(class_va + 8)).cloned()
             && let Some(name) = bind.symbol.strip_prefix("_OBJC_CLASS_$_")
@@ -1750,7 +1656,12 @@ impl LoadedImage {
             return None;
         }
         // Already an ObjC class object (modelled external or guest).
-        if self.external_classes.values().any(|&va| va == metadata_va) {
+        if self
+            .objc
+            .external_classes
+            .values()
+            .any(|&va| va == metadata_va)
+        {
             return Some(metadata_va);
         }
         // Canonical Swift type metadata: descriptor at +8 (value
@@ -2636,14 +2547,14 @@ impl LoadedImage {
 
     /// Class pointer by name (see `objc_get_class`).
     pub fn objc_class_by_name(&mut self, name: &str) -> u64 {
-        if let Some(&va) = self.external_classes.get(name) {
+        if let Some(&va) = self.objc.external_classes.get(name) {
             return va;
         }
         let symbol = format!("_OBJC_CLASS_$_{name}");
         for (slot, bind) in &self.binds {
             if bind.symbol == symbol {
                 if let Some(&va) = self.data_bindings.get(slot) {
-                    self.external_classes.insert(name.to_string(), va);
+                    self.objc.external_classes.insert(name.to_string(), va);
                     return va;
                 }
                 return self.external_class(name).unwrap_or(0);

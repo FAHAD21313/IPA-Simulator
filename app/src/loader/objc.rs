@@ -11,6 +11,17 @@
 //! fabricated and stored by the parent loader module; Swift
 //! metadata lives in loader.rs (pending swift_meta split).
 
+use std::collections::BTreeMap;
+
+/// Owned state of the objc subsystem (Cycle-17 ownership pass):
+/// previously flat fields on `LoadedImage`, now a cohesive
+/// state-owning component borrowed through `LoadedImage`.
+#[derive(Debug, Default)]
+pub(super) struct ObjcState {
+    pub(super) external_classes: BTreeMap<String, u64>,
+    pub(super) selector_cache: BTreeMap<String, u64>,
+}
+
 use super::LoadedImage;
 
 impl LoadedImage {
@@ -42,8 +53,8 @@ impl LoadedImage {
             return 0;
         }
         match selector.as_str() {
-            "count" if self.nsarray_store.contains_key(&receiver) => {
-                self.nsarray_store[&receiver].len() as u64
+            "count" if self.foundation.nsarray_store.contains_key(&receiver) => {
+                self.foundation.nsarray_store[&receiver].len() as u64
             }
             "length" if self.class_name(receiver).as_deref() == Some("NSData") => {
                 self.memory.read_u64(receiver + 24).unwrap_or(0)
@@ -84,18 +95,25 @@ impl LoadedImage {
                 }
                 receiver
             }
-            "objectAtIndex:" if self.nsarray_store.contains_key(&receiver) => self.nsarray_store
-                [&receiver]
-                .get(arg2 as usize)
-                .copied()
-                .unwrap_or(0),
-            "firstObject" if self.nsarray_store.contains_key(&receiver) => {
-                self.nsarray_store[&receiver].first().copied().unwrap_or(0)
+            "objectAtIndex:" if self.foundation.nsarray_store.contains_key(&receiver) => {
+                self.foundation.nsarray_store[&receiver]
+                    .get(arg2 as usize)
+                    .copied()
+                    .unwrap_or(0)
             }
-            "lastObject" if self.nsarray_store.contains_key(&receiver) => {
-                self.nsarray_store[&receiver].last().copied().unwrap_or(0)
+            "firstObject" if self.foundation.nsarray_store.contains_key(&receiver) => {
+                self.foundation.nsarray_store[&receiver]
+                    .first()
+                    .copied()
+                    .unwrap_or(0)
             }
-            "operatingSystemVersion" if self.processinfo_singleton == Some(receiver) => {
+            "lastObject" if self.foundation.nsarray_store.contains_key(&receiver) => {
+                self.foundation.nsarray_store[&receiver]
+                    .last()
+                    .copied()
+                    .unwrap_or(0)
+            }
+            "operatingSystemVersion" if self.foundation.processinfo_singleton == Some(receiver) => {
                 // NSOperatingSystemVersion {major, minor, patch} via
                 // the sret pointer, from the device profile.
                 let (major, minor, patch) = self.profile.os_version;
@@ -106,7 +124,9 @@ impl LoadedImage {
                 }
                 sret
             }
-            "operatingSystemVersionString" if self.processinfo_singleton == Some(receiver) => {
+            "operatingSystemVersionString"
+                if self.foundation.processinfo_singleton == Some(receiver) =>
+            {
                 let text = format!(
                     "Version {} (Build {})",
                     self.profile.os_version_string(),
@@ -115,35 +135,35 @@ impl LoadedImage {
                 self.modelled_nsstring(&text)
             }
             "processInfo" if self.class_name(receiver).as_deref() == Some("NSProcessInfo") => {
-                if self.processinfo_singleton.is_none() {
-                    self.processinfo_singleton = self.token_object("NSProcessInfo", 16);
+                if self.foundation.processinfo_singleton.is_none() {
+                    self.foundation.processinfo_singleton = self.token_object("NSProcessInfo", 16);
                 }
-                self.processinfo_singleton.unwrap_or(0)
+                self.foundation.processinfo_singleton.unwrap_or(0)
             }
             "alloc" => self.alloc_object(receiver).unwrap_or(0),
             "init" | "retain" | "autorelease" => receiver,
             "release" => 0,
             "class" => self.memory.read_u64(receiver).unwrap_or(0),
             "stringForKey:" | "objectForKey:" | "arrayForKey:" | "dictionaryForKey:"
-                if self.user_defaults_singleton == Some(receiver) =>
+                if self.foundation.user_defaults_singleton == Some(receiver) =>
             {
                 // No defaults have been written to the store yet.
                 0
             }
             "boolForKey:" | "integerForKey:" | "doubleForKey:" | "floatForKey:"
-                if self.user_defaults_singleton == Some(receiver) =>
+                if self.foundation.user_defaults_singleton == Some(receiver) =>
             {
                 0
             }
             "standardUserDefaults"
                 if self.class_name(receiver).as_deref() == Some("NSUserDefaults") =>
             {
-                if let Some(singleton) = self.user_defaults_singleton {
+                if let Some(singleton) = self.foundation.user_defaults_singleton {
                     singleton
                 } else {
                     match self.alloc_object(receiver) {
                         Some(object) => {
-                            self.user_defaults_singleton = Some(object);
+                            self.foundation.user_defaults_singleton = Some(object);
                             object
                         }
                         None => 0,
@@ -288,7 +308,7 @@ impl LoadedImage {
             "mainScreen" if self.class_name(receiver).as_deref() == Some("UIScreen") => {
                 self.uiscreen()
             }
-            "bounds" if self.uiscreen_singleton == Some(receiver) => {
+            "bounds" if self.ui.uiscreen_singleton == Some(receiver) => {
                 if sret == 0 {
                     0
                 } else {
@@ -301,7 +321,7 @@ impl LoadedImage {
                     sret
                 }
             }
-            "nativeBounds" if self.uiscreen_singleton == Some(receiver) => {
+            "nativeBounds" if self.ui.uiscreen_singleton == Some(receiver) => {
                 if sret == 0 {
                     0
                 } else {
@@ -314,31 +334,31 @@ impl LoadedImage {
                     sret
                 }
             }
-            "scale" | "nativeScale" if self.uiscreen_singleton == Some(receiver) => {
+            "scale" | "nativeScale" if self.ui.uiscreen_singleton == Some(receiver) => {
                 self.profile.scale.to_bits()
             }
-            "maximumFramesPerSecond" if self.uiscreen_singleton == Some(receiver) => {
+            "maximumFramesPerSecond" if self.ui.uiscreen_singleton == Some(receiver) => {
                 self.profile.max_refresh_hz
             }
-            "traitCollection" if self.uiscreen_singleton == Some(receiver) => {
+            "traitCollection" if self.ui.uiscreen_singleton == Some(receiver) => {
                 self.trait_collection()
             }
-            "horizontalSizeClass" if self.trait_singleton == Some(receiver) => {
+            "horizontalSizeClass" if self.ui.trait_singleton == Some(receiver) => {
                 if self.profile.orientation.is_landscape() {
                     2
                 } else {
                     1
                 }
             }
-            "verticalSizeClass" if self.trait_singleton == Some(receiver) => {
+            "verticalSizeClass" if self.ui.trait_singleton == Some(receiver) => {
                 if self.profile.orientation.is_landscape() {
                     1
                 } else {
                     2
                 }
             }
-            "userInterfaceIdiom" if self.trait_singleton == Some(receiver) => 0,
-            "displayScale" if self.trait_singleton == Some(receiver) => {
+            "userInterfaceIdiom" if self.ui.trait_singleton == Some(receiver) => 0,
+            "displayScale" if self.ui.trait_singleton == Some(receiver) => {
                 self.profile.scale.to_bits()
             }
             "safeAreaInsets" => {
@@ -357,38 +377,38 @@ impl LoadedImage {
             "currentDevice" if self.class_name(receiver).as_deref() == Some("UIDevice") => {
                 self.uidevice()
             }
-            "name" if self.uidevice_singleton == Some(receiver) => {
+            "name" if self.ui.uidevice_singleton == Some(receiver) => {
                 let n = self.profile.device_name.clone();
                 self.modelled_nsstring(&n)
             }
-            "model" | "localizedModel" if self.uidevice_singleton == Some(receiver) => {
+            "model" | "localizedModel" if self.ui.uidevice_singleton == Some(receiver) => {
                 let n = self.profile.device_family.clone();
                 self.modelled_nsstring(&n)
             }
-            "systemName" if self.uidevice_singleton == Some(receiver) => {
+            "systemName" if self.ui.uidevice_singleton == Some(receiver) => {
                 let n = self.profile.os_name.clone();
                 self.modelled_nsstring(&n)
             }
-            "systemVersion" if self.uidevice_singleton == Some(receiver) => {
+            "systemVersion" if self.ui.uidevice_singleton == Some(receiver) => {
                 let n = self.profile.os_version_string();
                 self.modelled_nsstring(&n)
             }
-            "userInterfaceIdiom" if self.uidevice_singleton == Some(receiver) => 0,
-            "orientation" if self.uidevice_singleton == Some(receiver) => {
+            "userInterfaceIdiom" if self.ui.uidevice_singleton == Some(receiver) => 0,
+            "orientation" if self.ui.uidevice_singleton == Some(receiver) => {
                 self.profile.orientation.ui_device_value()
             }
-            "delegate" if self.uiapplication_singleton == Some(receiver) => {
-                self.app_delegate.unwrap_or(0)
+            "delegate" if self.ui.uiapplication_singleton == Some(receiver) => {
+                self.ui.app_delegate.unwrap_or(0)
             }
-            "keyWindow" if self.uiapplication_singleton == Some(receiver) => {
-                self.key_window.unwrap_or(0)
+            "keyWindow" if self.ui.uiapplication_singleton == Some(receiver) => {
+                self.ui.key_window.unwrap_or(0)
             }
-            "windows" if self.uiapplication_singleton == Some(receiver) => {
+            "windows" if self.ui.uiapplication_singleton == Some(receiver) => {
                 match self.external_class("NSArray") {
                     Some(cls) => match self.alloc_object(cls) {
                         Some(obj) => {
-                            let elems = self.key_window.into_iter().collect();
-                            self.nsarray_store.insert(obj, elems);
+                            let elems = self.ui.key_window.into_iter().collect();
+                            self.foundation.nsarray_store.insert(obj, elems);
                             obj
                         }
                         None => 0,
@@ -402,36 +422,37 @@ impl LoadedImage {
                 receiver
             }
             "initWithWindowScene:" => {
-                self.window_scene.insert(receiver, arg2);
+                self.ui.window_scene.insert(receiver, arg2);
                 receiver
             }
             "setRootViewController:" => {
-                self.window_root.insert(receiver, arg2);
+                self.ui.window_root.insert(receiver, arg2);
                 self.graphics.ca_dirty = true;
                 receiver
             }
-            "rootViewController" => self.window_root.get(&receiver).copied().unwrap_or(0),
+            "rootViewController" => self.ui.window_root.get(&receiver).copied().unwrap_or(0),
             "makeKeyAndVisible" => {
-                self.key_window = Some(receiver);
+                self.ui.key_window = Some(receiver);
                 self.graphics.ca_dirty = true;
                 receiver
             }
             "initWithName:sessionRole:" => {
-                if let Some(name) = self.scene_delegate_class_name.clone()
+                if let Some(name) = self.ui.scene_delegate_class_name.clone()
                     && let cls = self.objc_class_by_name(&name)
                     && cls != 0
                 {
-                    self.config_delegate_class.insert(receiver, cls);
+                    self.ui.config_delegate_class.insert(receiver, cls);
                 }
                 receiver
             }
             "delegateClass" => self
+                .ui
                 .config_delegate_class
                 .get(&receiver)
                 .copied()
                 .unwrap_or(0),
             "setDelegateClass:" => {
-                self.config_delegate_class.insert(receiver, arg2);
+                self.ui.config_delegate_class.insert(receiver, arg2);
                 receiver
             }
             "frame" | "bounds" => {
@@ -470,7 +491,7 @@ impl LoadedImage {
     }
 
     pub fn lookup_class(&self, name: &str) -> Option<u64> {
-        self.external_classes.get(name).copied()
+        self.objc.external_classes.get(name).copied()
     }
 
     /// Find a method IMP by selector name walking method lists up the

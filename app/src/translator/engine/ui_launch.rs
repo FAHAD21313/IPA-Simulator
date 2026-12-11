@@ -134,7 +134,7 @@ impl DynEngine {
                         self.ui_finish(state, ret_pc);
                         return;
                     }
-                    launch.stage = if self.ctx.image.has_scene_configurations {
+                    launch.stage = if self.ctx.image.has_scene_configurations() {
                         UiStage::SceneConfig
                     } else {
                         UiStage::Appearance(0)
@@ -190,8 +190,7 @@ impl DynEngine {
                                 cls = self
                                     .ctx
                                     .image
-                                    .scene_delegate_class_name
-                                    .clone()
+                                    .scene_delegate_class_name()
                                     .map(|n| self.ctx.image.objc_class_by_name(&n))
                                     .unwrap_or(0);
                             }

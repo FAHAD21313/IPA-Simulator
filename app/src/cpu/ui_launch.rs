@@ -181,7 +181,7 @@ impl Interpreter {
                     if result == Some(false) {
                         return self.ui_finish_interp(launch);
                     }
-                    launch.stage = if self.image.has_scene_configurations {
+                    launch.stage = if self.image.has_scene_configurations() {
                         2
                     } else {
                         4
@@ -234,8 +234,7 @@ impl Interpreter {
                             if cls == 0 {
                                 cls = self
                                     .image
-                                    .scene_delegate_class_name
-                                    .clone()
+                                    .scene_delegate_class_name()
                                     .map(|n| self.image.objc_class_by_name(&n))
                                     .unwrap_or(0);
                             }

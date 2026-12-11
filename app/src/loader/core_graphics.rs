@@ -41,7 +41,7 @@ impl LoadedImage {
     }
 
     pub fn cg_provider_create_with_cfdata(&mut self, cfdata: u64) -> Option<u64> {
-        let bytes = self.cfdata_store.get(&cfdata)?.clone();
+        let bytes = self.darwin.cfdata_store.get(&cfdata)?.clone();
         let object = self.token_object("CGDataProvider", 16)?;
         self.graphics.cgproviders.insert(object, bytes);
         Some(object)
@@ -51,7 +51,7 @@ impl LoadedImage {
     pub fn cg_provider_copy_cfdata(&mut self, provider: u64) -> Option<u64> {
         let bytes = self.graphics.cgproviders.get(&provider)?.clone();
         let object = self.token_object("CFData", 16)?;
-        self.cfdata_store.insert(object, bytes);
+        self.darwin.cfdata_store.insert(object, bytes);
         Some(object)
     }
 

@@ -17,6 +17,52 @@
 //! calls, and guest-memory layout constants live in
 //! loader/guest_memory.rs.
 
+/// Owned state of the darwin subsystem (Cycle-17 ownership pass):
+/// previously flat fields on `LoadedImage`, now a cohesive
+/// state-owning component borrowed through `LoadedImage`.
+#[derive(Debug)]
+pub(super) struct DarwinState {
+    pub(super) main_runloop: Option<u64>,
+    pub(super) runloop_stopped: bool,
+    pub(super) runloop_wakeups: u64,
+    pub(super) runloop_sources: i64,
+    pub(super) start_instant: std::time::Instant,
+    pub(super) media_time_offset: f64,
+    pub(super) cf_timers: BTreeMap<u64, CfTimer>,
+    pub(super) displaylinks: BTreeMap<u64, CfDisplayLink>,
+    pub(super) cfdata_store: BTreeMap<u64, Vec<u8>>,
+    pub(super) cfstring_store: BTreeMap<u64, String>,
+    pub(super) cf_dictionaries: BTreeMap<u64, BTreeMap<u64, u64>>,
+    pub(super) environ: BTreeMap<String, (String, u64)>,
+    pub(super) main_queue: Option<u64>,
+    pub(super) global_queue: Option<u64>,
+    pub(super) main_queue_blocks: std::collections::VecDeque<u64>,
+    pub(super) after_blocks: Vec<(f64, u64)>,
+}
+
+impl DarwinState {
+    pub(super) fn new() -> Self {
+        DarwinState {
+            main_runloop: Default::default(),
+            runloop_stopped: false,
+            runloop_wakeups: 0,
+            runloop_sources: 0,
+            start_instant: std::time::Instant::now(),
+            media_time_offset: 0.0,
+            cf_timers: Default::default(),
+            displaylinks: Default::default(),
+            cfdata_store: Default::default(),
+            cfstring_store: Default::default(),
+            cf_dictionaries: Default::default(),
+            environ: Default::default(),
+            main_queue: Default::default(),
+            global_queue: Default::default(),
+            main_queue_blocks: Default::default(),
+            after_blocks: Default::default(),
+        }
+    }
+}
+
 use std::collections::BTreeMap;
 
 use super::{
@@ -28,45 +74,45 @@ impl LoadedImage {
     /// struct) and returned by both `CFRunLoopGetMain` and
     /// `CFRunLoopGetCurrent` in this single-threaded model.
     pub fn main_runloop(&mut self) -> Option<u64> {
-        if let Some(rl) = self.main_runloop {
+        if let Some(rl) = self.darwin.main_runloop {
             return Some(rl);
         }
         let rl = self.alloc(32, 8)?;
         let isa = self.metadata_record(b"CFRunLoop");
         self.memory.write_u64(rl, isa).ok();
         self.memory.write_u64(rl + 8, 3).ok();
-        self.main_runloop = Some(rl);
+        self.darwin.main_runloop = Some(rl);
         Some(rl)
     }
 
     pub fn runloop_add_source(&mut self) -> u64 {
-        self.runloop_sources += 1;
+        self.darwin.runloop_sources += 1;
         0
     }
 
     pub fn runloop_remove_source(&mut self) -> u64 {
-        self.runloop_sources -= 1;
+        self.darwin.runloop_sources -= 1;
         0
     }
 
     pub fn runloop_stop(&mut self) {
-        self.runloop_stopped = true;
+        self.darwin.runloop_stopped = true;
     }
 
     pub fn runloop_wake_up(&mut self) {
-        self.runloop_wakeups += 1;
+        self.darwin.runloop_wakeups += 1;
     }
 
     /// Consume the stopped flag: true exactly once after `Stop`.
     pub fn runloop_take_stopped(&mut self) -> bool {
-        let stopped = self.runloop_stopped;
-        self.runloop_stopped = false;
+        let stopped = self.darwin.runloop_stopped;
+        self.darwin.runloop_stopped = false;
         stopped
     }
 
     pub fn runloop_take_wakeup(&mut self) -> bool {
-        if self.runloop_wakeups > 0 {
-            self.runloop_wakeups -= 1;
+        if self.darwin.runloop_wakeups > 0 {
+            self.darwin.runloop_wakeups -= 1;
             true
         } else {
             false
@@ -83,7 +129,7 @@ impl LoadedImage {
         info: u64,
     ) -> Option<u64> {
         let object = self.token_object("CFRunLoopTimer", 16)?;
-        self.cf_timers.insert(
+        self.darwin.cf_timers.insert(
             object,
             CfTimer {
                 fire_at,
@@ -98,7 +144,7 @@ impl LoadedImage {
 
     /// Mark a timer active (added to a run loop).
     pub fn cf_timer_activate(&mut self, object: u64) {
-        if let Some(t) = self.cf_timers.get_mut(&object) {
+        if let Some(t) = self.darwin.cf_timers.get_mut(&object) {
             t.active = true;
         }
     }
@@ -108,6 +154,7 @@ impl LoadedImage {
     pub fn due_timer(&mut self, now: f64) -> Option<(u64, u64)> {
         loop {
             let due = self
+                .darwin
                 .cf_timers
                 .iter()
                 .filter(|(_, t)| t.active && t.fire_at <= now)
@@ -119,18 +166,18 @@ impl LoadedImage {
                 .map(|(id, _)| *id);
             let id = due?;
             let (callback, info, next) = {
-                let t = self.cf_timers.get(&id)?;
+                let t = self.darwin.cf_timers.get(&id)?;
                 let next = timer_next_fire(t.fire_at, t.interval, now);
                 (t.callback, t.info, next)
             };
             match next {
                 Some(fire_at) => {
-                    if let Some(t) = self.cf_timers.get_mut(&id) {
+                    if let Some(t) = self.darwin.cf_timers.get_mut(&id) {
                         t.fire_at = fire_at;
                     }
                 }
                 None => {
-                    if let Some(t) = self.cf_timers.get_mut(&id) {
+                    if let Some(t) = self.darwin.cf_timers.get_mut(&id) {
                         t.active = false;
                     }
                 }
@@ -145,7 +192,7 @@ impl LoadedImage {
     pub fn displaylink_create(&mut self, target: u64, sel_va: u64) -> Option<u64> {
         let sel = self.memory.read_cstring(sel_va).unwrap_or_default();
         let object = self.token_object("CADisplayLink", 16)?;
-        self.displaylinks.insert(
+        self.darwin.displaylinks.insert(
             object,
             CfDisplayLink {
                 target,
@@ -159,7 +206,7 @@ impl LoadedImage {
 
     pub fn displaylink_set_active(&mut self, object: u64, active: bool) {
         let now = self.ca_current_media_time();
-        if let Some(d) = self.displaylinks.get_mut(&object) {
+        if let Some(d) = self.darwin.displaylinks.get_mut(&object) {
             d.active = active;
             if active {
                 d.last_tick = now;
@@ -170,7 +217,7 @@ impl LoadedImage {
     /// Next due active display link (target, selector, link id),
     /// advancing its tick clock.
     pub fn due_displaylink(&mut self, now: f64) -> Option<(u64, String, u64)> {
-        for (id, link) in self.displaylinks.iter_mut() {
+        for (id, link) in self.darwin.displaylinks.iter_mut() {
             if link.active && displaylink_due(link.last_tick, now) {
                 link.last_tick = now;
                 if !link.sel.is_empty() {
@@ -186,19 +233,19 @@ impl LoadedImage {
     pub fn dispatch_queue(&mut self, kind: DispatchQueueKind) -> Option<u64> {
         match kind {
             DispatchQueueKind::Main => {
-                if let Some(q) = self.main_queue {
+                if let Some(q) = self.darwin.main_queue {
                     return Some(q);
                 }
                 let q = self.token_object("OS_dispatch_queue", 16)?;
-                self.main_queue = Some(q);
+                self.darwin.main_queue = Some(q);
                 Some(q)
             }
             DispatchQueueKind::Global => {
-                if let Some(q) = self.global_queue {
+                if let Some(q) = self.darwin.global_queue {
                     return Some(q);
                 }
                 let q = self.token_object("OS_dispatch_queue", 16)?;
-                self.global_queue = Some(q);
+                self.darwin.global_queue = Some(q);
                 Some(q)
             }
             DispatchQueueKind::Serial | DispatchQueueKind::Concurrent => {
@@ -208,7 +255,7 @@ impl LoadedImage {
     }
 
     pub fn dispatch_is_main_queue(&self, queue: u64) -> bool {
-        self.main_queue == Some(queue)
+        self.darwin.main_queue == Some(queue)
     }
 
     /// Invoke pointer of a heap/stack block (the `invoke` field at
@@ -218,20 +265,24 @@ impl LoadedImage {
     }
 
     pub fn dispatch_enqueue_main(&mut self, block: u64) {
-        self.main_queue_blocks.push_back(block);
+        self.darwin.main_queue_blocks.push_back(block);
     }
 
     pub fn dispatch_pop_main_block(&mut self) -> Option<u64> {
-        self.main_queue_blocks.pop_front()
+        self.darwin.main_queue_blocks.pop_front()
     }
 
     pub fn dispatch_after_insert(&mut self, deadline_secs: f64, block: u64) {
-        self.after_blocks.push((deadline_secs, block));
+        self.darwin.after_blocks.push((deadline_secs, block));
     }
 
     pub fn dispatch_pop_due_after(&mut self, now: f64) -> Option<u64> {
-        let pos = self.after_blocks.iter().position(|(d, _)| *d <= now)?;
-        Some(self.after_blocks.remove(pos).1)
+        let pos = self
+            .darwin
+            .after_blocks
+            .iter()
+            .position(|(d, _)| *d <= now)?;
+        Some(self.darwin.after_blocks.remove(pos).1)
     }
 
     /// Monotonic nanoseconds for `dispatch_time`.
@@ -300,19 +351,25 @@ impl LoadedImage {
     /// Elapsed host time in seconds (`CACurrentMediaTime`), plus
     /// any virtual advance applied while the run loop was idle.
     pub fn ca_current_media_time(&self) -> f64 {
-        self.start_instant.elapsed().as_secs_f64() + self.media_time_offset
+        self.darwin.start_instant.elapsed().as_secs_f64() + self.darwin.media_time_offset
     }
 
     /// Earliest future due time among active CF timers and
     /// dispatch_after main-queue blocks, if any.
     pub fn next_due_media_time(&self) -> Option<f64> {
         let timer = self
+            .darwin
             .cf_timers
             .values()
             .filter(|t| t.active)
             .map(|t| t.fire_at)
             .reduce(f64::min);
-        let after = self.after_blocks.iter().map(|(d, _)| *d).reduce(f64::min);
+        let after = self
+            .darwin
+            .after_blocks
+            .iter()
+            .map(|(d, _)| *d)
+            .reduce(f64::min);
         match (timer, after) {
             (Some(a), Some(b)) => Some(a.min(b)),
             (Some(a), None) => Some(a),
@@ -323,9 +380,9 @@ impl LoadedImage {
 
     /// Advance the virtual media clock to at least `to` seconds.
     pub fn advance_media_clock(&mut self, to: f64) {
-        let elapsed = self.start_instant.elapsed().as_secs_f64();
-        if to > elapsed + self.media_time_offset {
-            self.media_time_offset = to - elapsed;
+        let elapsed = self.darwin.start_instant.elapsed().as_secs_f64();
+        if to > elapsed + self.darwin.media_time_offset {
+            self.darwin.media_time_offset = to - elapsed;
         }
     }
 
@@ -424,7 +481,7 @@ impl LoadedImage {
     /// when unset (the guest environment starts empty).
     pub fn guest_getenv(&mut self, name_ptr: u64) -> u64 {
         let name = self.memory.read_cstring(name_ptr).unwrap_or_default();
-        match self.environ.get(&name) {
+        match self.darwin.environ.get(&name) {
             Some((_, ptr)) => *ptr,
             None => 0,
         }
@@ -437,7 +494,7 @@ impl LoadedImage {
         if name.is_empty() || name.contains('=') {
             return u64::MAX; // -1 EINVAL
         }
-        if self.environ.contains_key(&name) && overwrite == 0 {
+        if self.darwin.environ.contains_key(&name) && overwrite == 0 {
             return 0;
         }
         let value = self.memory.read_cstring(value_ptr).unwrap_or_default();
@@ -448,14 +505,14 @@ impl LoadedImage {
         let mut bytes = value.as_bytes().to_vec();
         bytes.push(0);
         self.memory.write_bytes(ptr, &bytes).ok();
-        self.environ.insert(name, (value, ptr));
+        self.darwin.environ.insert(name, (value, ptr));
         0
     }
 
     /// `unsetenv(name)`: remove the variable; returns 0.
     pub fn guest_unsetenv(&mut self, name_ptr: u64) -> u64 {
         let name = self.memory.read_cstring(name_ptr).unwrap_or_default();
-        self.environ.remove(&name);
+        self.darwin.environ.remove(&name);
         0
     }
 
@@ -522,28 +579,28 @@ impl LoadedImage {
         }
         let bytes = self.memory.read_bytes(bytes_ptr, len).ok()?;
         let object = self.token_object("CFData", 16)?;
-        self.cfdata_store.insert(object, bytes);
+        self.darwin.cfdata_store.insert(object, bytes);
         Some(object)
     }
 
     pub fn cfdata_bytes(&self, object: u64) -> Option<&Vec<u8>> {
-        self.cfdata_store.get(&object)
+        self.darwin.cfdata_store.get(&object)
     }
 
     pub fn cfstring_create_with_cstring(&mut self, cstr_ptr: u64) -> Option<u64> {
         let text = self.memory.read_cstring(cstr_ptr)?;
         let object = self.token_object("CFString", 16)?;
-        self.cfstring_store.insert(object, text);
+        self.darwin.cfstring_store.insert(object, text);
         Some(object)
     }
 
     pub fn cfstring_text(&self, object: u64) -> Option<&str> {
-        self.cfstring_store.get(&object).map(String::as_str)
+        self.darwin.cfstring_store.get(&object).map(String::as_str)
     }
 
     /// Stable guest pointer to a copy of a CFData's bytes.
     pub fn cfdata_get_byte_ptr(&mut self, object: u64) -> Option<u64> {
-        let bytes = self.cfdata_store.get(&object)?.clone();
+        let bytes = self.darwin.cfdata_store.get(&object)?.clone();
         let ptr = self.alloc(bytes.len().max(1) as u64, 8)?;
         self.memory.write_bytes(ptr, &bytes).ok()?;
         Some(ptr)
@@ -551,12 +608,12 @@ impl LoadedImage {
 
     pub fn cf_dictionary_create(&mut self) -> Option<u64> {
         let object = self.token_object("CFDictionary", 16)?;
-        self.cf_dictionaries.insert(object, BTreeMap::new());
+        self.darwin.cf_dictionaries.insert(object, BTreeMap::new());
         Some(object)
     }
 
     pub fn cf_dictionary_set(&mut self, dict: u64, key: u64, value: u64) {
-        if let Some(d) = self.cf_dictionaries.get_mut(&dict) {
+        if let Some(d) = self.darwin.cf_dictionaries.get_mut(&dict) {
             d.insert(key, value);
         }
     }

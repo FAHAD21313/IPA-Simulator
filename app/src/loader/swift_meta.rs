@@ -14,6 +14,24 @@
 //! (TypeMetadataOutcome, WitnessOutcome) stay in the parent
 //! module as storage-level contracts.
 
+use std::collections::BTreeMap;
+
+/// Owned state of the swift subsystem (Cycle-17 ownership pass):
+/// previously flat fields on `LoadedImage`, now a cohesive
+/// state-owning component borrowed through `LoadedImage`.
+#[derive(Debug, Default)]
+pub(super) struct SwiftState {
+    pub(super) witness_tables: BTreeMap<(u64, u64), u64>,
+    pub(super) type_metadata_cache: BTreeMap<Vec<u8>, u64>,
+    pub(super) instantiate_trampoline: u64,
+    pub(super) descriptor_metadata: BTreeMap<(u64, bool), u64>,
+    pub(super) pending_access: Vec<(u64, bool)>,
+    pub(super) optional_by_payload: BTreeMap<u64, u64>,
+    pub(super) vw_trampolines: [u64; 8],
+    pub(super) existential_metadata: BTreeMap<(u64, bool), u64>,
+    pub(super) main_actor_singleton: Option<u64>,
+}
+
 use super::{
     LoadedImage, TypeMetadataOutcome, WITNESS_FIRST_REQUIREMENT_OFFSET, WitnessOutcome,
     parse_nominal_name,
@@ -119,21 +137,21 @@ impl LoadedImage {
     /// 72-byte allocation whose first word points back at the template;
     /// the record address is `base + 8`, so `[record-8]` is the template.
     pub(super) fn metadata_record(&mut self, key: &[u8]) -> u64 {
-        if let Some(&va) = self.type_metadata_cache.get(key) {
+        if let Some(&va) = self.swift.type_metadata_cache.get(key) {
             return va;
         }
         let Some(template) = self.alloc(16, 8) else {
             return 0;
         };
         self.memory
-            .write_u64(template + 8, self.instantiate_trampoline)
+            .write_u64(template + 8, self.swift.instantiate_trampoline)
             .ok();
         let Some(base) = self.alloc(72, 8) else {
             return 0;
         };
         self.memory.write_u64(base, template).ok();
         let va = base + 8;
-        self.type_metadata_cache.insert(key.to_vec(), va);
+        self.swift.type_metadata_cache.insert(key.to_vec(), va);
         va
     }
 
@@ -194,12 +212,14 @@ impl LoadedImage {
         let bytes = self.memory.read_bytes(name_ptr, count).unwrap_or_default();
         if let Some((descriptor, optional, existential)) = self.symbolic_nominal(&bytes, name_ptr) {
             if existential {
-                if let Some(&va) = self.existential_metadata.get(&(descriptor, optional)) {
+                if let Some(&va) = self.swift.existential_metadata.get(&(descriptor, optional)) {
                     return TypeMetadataOutcome::Ready(va);
                 }
                 let va = self.make_modelled_existential(descriptor, optional);
                 if va != 0 {
-                    self.existential_metadata.insert((descriptor, optional), va);
+                    self.swift
+                        .existential_metadata
+                        .insert((descriptor, optional), va);
                     return TypeMetadataOutcome::Ready(va);
                 }
                 return TypeMetadataOutcome::Ready(self.type_by_mangled_name(name_ptr, len));
@@ -208,22 +228,24 @@ impl LoadedImage {
             // Generic nominal descriptors need instantiation
             // arguments; keep the fabricated-record fall-back.
             if flags & 0x80 == 0
-                && let Some(&va) = self.descriptor_metadata.get(&(descriptor, optional))
+                && let Some(&va) = self.swift.descriptor_metadata.get(&(descriptor, optional))
             {
                 return TypeMetadataOutcome::Ready(va);
             }
             if flags & 0x80 == 0 {
                 if optional
-                    && let Some(&payload) = self.descriptor_metadata.get(&(descriptor, false))
+                    && let Some(&payload) = self.swift.descriptor_metadata.get(&(descriptor, false))
                 {
                     let va = self.make_optional_metadata(payload);
                     if va != 0 {
-                        self.descriptor_metadata.insert((descriptor, true), va);
+                        self.swift
+                            .descriptor_metadata
+                            .insert((descriptor, true), va);
                         return TypeMetadataOutcome::Ready(va);
                     }
                 }
                 if let Some(func) = self.rel_direct(descriptor + 12) {
-                    self.pending_access.push((descriptor, optional));
+                    self.swift.pending_access.push((descriptor, optional));
                     return TypeMetadataOutcome::Access {
                         func,
                         descriptor,
@@ -239,18 +261,21 @@ impl LoadedImage {
     /// (its x0) and return the metadata the caller should receive
     /// (wrapping in optional metadata when the typeref was `Sg`).
     pub fn complete_pending_access(&mut self, canonical: u64) -> u64 {
-        let Some((descriptor, optional)) = self.pending_access.pop() else {
+        let Some((descriptor, optional)) = self.swift.pending_access.pop() else {
             return canonical;
         };
         if canonical == 0 {
             return 0;
         }
-        self.descriptor_metadata
+        self.swift
+            .descriptor_metadata
             .insert((descriptor, false), canonical);
         if optional {
             let va = self.make_optional_metadata(canonical);
             if va != 0 {
-                self.descriptor_metadata.insert((descriptor, true), va);
+                self.swift
+                    .descriptor_metadata
+                    .insert((descriptor, true), va);
                 return va;
             }
         }
@@ -269,7 +294,7 @@ impl LoadedImage {
         let Some(vw) = self.alloc(96, 8) else {
             return 0;
         };
-        for (i, slot) in self.vw_trampolines.iter().enumerate() {
+        for (i, slot) in self.swift.vw_trampolines.iter().enumerate() {
             self.memory.write_u64(vw + (i as u64) * 8, *slot).ok();
         }
         self.memory.write_u64(vw + 64, size).ok();
@@ -313,7 +338,7 @@ impl LoadedImage {
         let Some(vw) = self.alloc(96, 8) else {
             return 0;
         };
-        for (i, slot) in self.vw_trampolines.iter().enumerate() {
+        for (i, slot) in self.swift.vw_trampolines.iter().enumerate() {
             self.memory.write_u64(vw + (i as u64) * 8, *slot).ok();
         }
         self.memory.write_u64(vw + 64, size).ok();
@@ -336,12 +361,17 @@ impl LoadedImage {
     /// `Foundation.URL` metadata accessor (`_$s10Foundation3URLVMa`):
     /// modelled struct metadata (16 bytes) with generic witnesses.
     pub fn url_metadata(&mut self) -> u64 {
-        if let Some(&va) = self.type_metadata_cache.get(b"Foundation.URL".as_slice()) {
+        if let Some(&va) = self
+            .swift
+            .type_metadata_cache
+            .get(b"Foundation.URL".as_slice())
+        {
             return va;
         }
         let va = self.modelled_metadata(0x200, 0, 16, 7, 7, 0);
         if va != 0 {
-            self.type_metadata_cache
+            self.swift
+                .type_metadata_cache
                 .insert(b"Foundation.URL".to_vec(), va);
         }
         va
@@ -358,7 +388,7 @@ impl LoadedImage {
     /// (`VW_SYMBOLS`) performing bitwise payload+tag copies; the
     /// guest heap is leak-managed, so modelled destroy is a no-op.
     pub(crate) fn make_optional_metadata(&mut self, payload: u64) -> u64 {
-        if let Some(&va) = self.optional_by_payload.get(&payload) {
+        if let Some(&va) = self.swift.optional_by_payload.get(&payload) {
             return va;
         }
         let payload_vw = payload
@@ -387,7 +417,7 @@ impl LoadedImage {
         let Some(vw) = self.alloc(96, 8) else {
             return 0;
         };
-        for (i, slot) in self.vw_trampolines.iter().enumerate() {
+        for (i, slot) in self.swift.vw_trampolines.iter().enumerate() {
             self.memory.write_u64(vw + (i as u64) * 8, *slot).ok();
         }
         self.memory.write_u64(vw + 64, size).ok();
@@ -406,7 +436,7 @@ impl LoadedImage {
         self.memory.write_u64(meta + 8, 0).ok();
         self.memory.write_u64(meta + 16, payload).ok();
         self.memory.write_u64(meta + 24, tag_offset).ok();
-        self.optional_by_payload.insert(payload, meta);
+        self.swift.optional_by_payload.insert(payload, meta);
         meta
     }
 
@@ -688,7 +718,7 @@ impl LoadedImage {
             return "nil".to_string();
         }
         // Fabricated stdlib records keyed by mangled bytes.
-        for (key, va) in &self.type_metadata_cache {
+        for (key, va) in &self.swift.type_metadata_cache {
             if *va == ty
                 && let Some(text) = self.describe_scalar(key, value)
             {
@@ -913,7 +943,7 @@ impl LoadedImage {
     /// the identity on anything else.
     pub fn swift_instantiate_generic_metadata(&mut self, template: u64) -> u64 {
         if template != 0
-            && self.memory.read_u64(template + 8).unwrap_or(0) == self.instantiate_trampoline
+            && self.memory.read_u64(template + 8).unwrap_or(0) == self.swift.instantiate_trampoline
         {
             template + 8
         } else {
@@ -930,7 +960,7 @@ impl LoadedImage {
         if conformance_va == 0 || type_va == 0 {
             return WitnessOutcome::Ready(0);
         }
-        if let Some(&table) = self.witness_tables.get(&(conformance_va, type_va)) {
+        if let Some(&table) = self.swift.witness_tables.get(&(conformance_va, type_va)) {
             return WitnessOutcome::Ready(table);
         }
         let protocol_va = self.rel_indirectable(conformance_va);
@@ -1010,7 +1040,9 @@ impl LoadedImage {
                 }
             }
         }
-        self.witness_tables.insert((conformance_va, type_va), table);
+        self.swift
+            .witness_tables
+            .insert((conformance_va, type_va), table);
         if requires_instantiation && let Some(func) = instantiator {
             return WitnessOutcome::Instantiate { func, table };
         }
@@ -1098,12 +1130,14 @@ impl LoadedImage {
         }
         // Target class name from the metatype.
         let target = self
+            .objc
             .external_classes
             .iter()
             .find(|(_, va)| **va == metatype)
             .map(|(name, _)| name.clone())
             .or_else(|| {
-                self.type_metadata_cache
+                self.swift
+                    .type_metadata_cache
                     .iter()
                     .find(|(_, va)| **va == metatype)
                     .and_then(|(key, _)| {
