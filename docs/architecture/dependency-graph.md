@@ -96,3 +96,24 @@ parent-storage → child-behaviour only, graph remains acyclic:
 Layering rules unchanged; the §4 workspace/crate split remains
 deferred until these boundaries are proven stable (debt D6 in
 `module-inventory.md`).
+
+## Cycle-16 additions
+
+- `loader::swift_meta`, `loader::uikit`, `loader::foundation`,
+  `loader::darwin`: same pattern as Cycle 15 (behaviour in child
+  modules, storage in parent `loader`). `loader::darwin` also carries
+  the documented guest-memory ownership contract (parent owns
+  `GuestMemory`; subsystems borrow through `LoadedImage`).
+- `translator::fp`, `translator::simd`: `simd` depends on `fp`
+  (explicit `super::fp::{…}` import of the scalar cores it calls);
+  `fp` depends only on parent lowering types. Both re-exported into
+  the parent namespace (glob `use` in `translator.rs` only — the
+  submodules themselves use explicit imports).
+- Shared import semantics: `loader::threads::modelled_sync_call`
+  is the single dispatch implementation for the 40-symbol
+  synchronisation cluster; `cpu` and `translator::engine` now depend
+  on it instead of mirroring match arms (debt D1 partially resolved).
+  New dependency direction: backends → `loader::threads` (already
+  permitted: backends depend on loader public API).
+- All extracted submodules use explicit `use super::{…}` lists
+  (no broad `use super::*` coupling).

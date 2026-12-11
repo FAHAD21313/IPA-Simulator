@@ -46,9 +46,9 @@ Workspace member `app`, pinned toolchain 1.98.1 (`rust-toolchain.toml`).
 |---|---|---|
 | CLI / entry | `app/src/main.rs`, `app/src/report.rs` | subcommands (`run`, `inspect`, CUDA/native bench), execution reports |
 | Mach-O loading | `app/src/macho.rs`, `app/src/package.rs` | IPA (zip) unpacking, Mach-O parse, segments, chained fixups, LC_SYMTAB binds |
-| Loader + modelled imports | `app/src/loader.rs`, `app/src/loader/guest_memory.rs`, `app/src/loader/threads.rs`, `app/src/loader/objc.rs` | image loading, guest memory (256MiB stack reserve), trampolines; ~286 modelled imports incl. the **thread registry** (`loader/threads.rs`) and ObjC core (`loader/objc.rs`) — extracted in the Cycle-15 refactoring (ADR-0007) |
+| Loader + modelled imports | `app/src/loader.rs`, `app/src/loader/guest_memory.rs`, `app/src/loader/threads.rs`, `app/src/loader/objc.rs`, `app/src/loader/swift_meta.rs`, `app/src/loader/uikit.rs`, `app/src/loader/foundation.rs`, `app/src/loader/darwin.rs` | image loading, guest memory (256MiB stack reserve), trampolines; ~286 modelled imports incl. the **thread registry** (`loader/threads.rs`, incl. shared `modelled_sync_call` dispatch), ObjC core (`loader/objc.rs`), Swift metadata (`loader/swift_meta.rs`) — extracted in Cycles 15–16 (ADR-0007) |
 | Reference interpreter | `app/src/cpu.rs`, `app/src/cpu/policy.rs`, `app/src/cpu/ui_launch.rs`, `app/src/cpu/scheduler.rs` | A64 interpreter; trace mode; per-thread contexts; return policies for modelled imports; UIKit launch lifecycle + thread scheduler extracted Cycle 15 |
-| Native translator | `app/src/translator.rs`, `app/src/translator/state.rs`, `app/src/translator/ldst.rs` | ARM64→x86-64 lowering, register cache, budget gate, SIMD; load/store lowering extracted Cycle 15 |
+| Native translator | `app/src/translator.rs`, `app/src/translator/state.rs`, `app/src/translator/ldst.rs`, `app/src/translator/fp.rs`, `app/src/translator/simd.rs` | ARM64→x86-64 lowering, register cache, budget gate, SIMD; load/store + FP + SIMD lowering extracted Cycles 15–16 |
 | Dynamic engine | `app/src/translator/engine.rs`, `app/src/translator/engine/scheduler.rs`, `app/src/translator/engine/ui_launch.rs`, `app/src/translator/engine/tests.rs` | block cache, chaining via linkage slots, dispatcher, import callouts, **thread scheduler** + UI launch (extracted Cycle 15) |
 | ISA helpers | `app/src/isa.rs`, `app/src/isa_tables.rs`, `app/src/arm64/` | decode tables, logical-immediate masks, shared `expand_simd_imm` |
 | x86-64 encoder | `app/src/x86_64/` | instruction encoding, executable memory (`exec_mem.rs`, all `unsafe` isolated there) |
@@ -159,6 +159,29 @@ D1–D6). Seven behaviour-preserving extraction commits, each validated
 docs (`overview.md`, `dependency-graph.md`) and this source map updated.
 No behavioural change: the stopping point in Section 5 is unchanged.
 Roadmap resumes from the Tokio blocker (Section 6) with Cycle 15b.
+
+### Cycle 16 (second structural pass — completed)
+
+Continued cleanup before any compatibility expansion (ADR-0007 steps
+8–13 + imports + D1, each step validated with 113/113 tests and
+byte-identical Stremio endpoint statistics in both backends):
+`loader/swift_meta.rs` (Swift metadata/witness/strings/error boxes,
+debt D2 resolved), `loader/uikit.rs`, `loader/foundation.rs`,
+`loader/darwin.rs` (+ guest-memory ownership contract documented in
+`guest_memory.rs`/`darwin.rs`), `translator/fp.rs` +
+`translator/simd.rs` (debt D3 resolved). All extracted submodules now
+use explicit import lists (no broad `use super::*`). Debt D1 partially
+resolved: the 40-symbol pthread/semaphore cluster now dispatches
+through one shared implementation (`LoadedImage::modelled_sync_call`
+in `loader/threads.rs`) used by both backends; remaining dispatch
+duplication and one found backend divergence
+(`_pthread_attr_setdetachstate/getdetachstate`: interpreter no-ops,
+engine stores — convergence is a behavioural fix for a later cycle)
+are tracked in `module-inventory.md`. Performance record:
+`docs/performance/cycle16-bench.md` (endpoint statistics identical
+before/after every step; `bench-native` verification PASS, 80.6×
+synthetic speedup vs interpreter). Endpoint unchanged (Section 5);
+Tokio blocker investigation resumes next as a behavioural cycle.
 
 Current verification state at HEAD: `cargo fmt --check` clean;
 `cargo clippy --all-targets -- -D warnings` clean; `cargo test` 113/113;

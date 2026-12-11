@@ -15,8 +15,15 @@ app/src/
                 guest memory re-export, modelled runtime state       [partial]
   loader/guest_memory.rs  flat guest memory + stack reserve layout   [verified]
   loader/threads.rs       guest threading subsystem: registry, TLS,
-                          errno, mutex/condvar/join/semaphores       [verified]
+                          errno, mutex/condvar/join/semaphores,
+                          shared modelled_sync_call dispatch         [verified]
   loader/objc.rs          modelled ObjC runtime core (objc_msgSend)  [verified]
+  loader/swift_meta.rs    Swift metadata/witness/strings/errors      [verified]
+  loader/uikit.rs         UIKit modelling (screen/device/traits/
+                          key window/UIColor/UIFont)                 [verified]
+  loader/foundation.rs    Foundation bridging (Data/NSString/NSArray)[verified]
+  loader/darwin.rs        Darwin services (runloop/GCD/dyld/clocks/
+                          env/os_log/sysctl)                         [verified]
   cpu.rs        reference A64 interpreter + trace/import dispatch    [verified as reference]
   cpu/policy.rs return policies + implemented-symbol table (286)     [verified]
   cpu/ui_launch.rs        interpreter UIKit launch lifecycle         [verified]
@@ -27,6 +34,8 @@ app/src/
   translator.rs ARM64->x86-64 lowering core + GuestState             [verified, slice]
   translator/state.rs     GuestState + register cache                [verified]
   translator/ldst.rs      load/store lowering helpers                [verified]
+  translator/fp.rs        scalar FP lowering helpers                 [verified]
+  translator/simd.rs      Advanced SIMD lowering                     [verified]
   translator/engine.rs    DynEngine: discovery/cache/dispatcher      [verified]
   translator/engine/scheduler.rs  engine guest-thread scheduling     [verified]
   translator/engine/ui_launch.rs  engine UIKit launch lifecycle      [verified]
@@ -115,3 +124,19 @@ both backends drive the IPA (`run` interpreter trace mode and
 current endpoint (guest tokio panic during core init;
 `docs/PROJECT_STATUS.md` §5). Remaining large files are justified
 cohesive cores — see `module-inventory.md` debt register (D1–D6).
+
+## Cycle-16 cleanup update (2026-12-11)
+
+Second structural pass (ADR-0007 steps 8–13 + explicit imports + D1
+shared dispatch), each step validated (113/113 tests, byte-identical
+Stremio endpoint statistics in both backends, `fallback_count 0`):
+`loader::swift_meta` (Swift metadata/witness/strings/errors),
+`loader::uikit`, `loader::foundation`, `loader::darwin` (+ guest-memory
+ownership contract in `guest_memory.rs`), `translator::fp`,
+`translator::simd`. All extracted submodules now use explicit import
+lists instead of `use super::*`. The pthread/semaphore import cluster
+is dispatched through one shared implementation
+(`LoadedImage::modelled_sync_call` in `loader::threads`); remaining
+dispatch-table duplication and the attr-detach-state divergence are
+tracked as debt D1. Performance record:
+`docs/performance/cycle16-bench.md`.

@@ -1271,3 +1271,66 @@ updated; `docs/PROJECT_STATUS.md` source map updated.
   `unsafe` with `// SAFETY:`, zero `todo!`/`unimplemented!`, TEMP
   traps absent, `fallback_count 0`.
 
+## Cycle 16 - second structural pass: Swift/Foundation/UIKit/Darwin separation, FP/SIMD split, shared sync dispatch
+
+Continued architectural cleanup (ADR-0007 steps 8-13 + explicit
+imports + debt D1) before resuming compatibility expansion. No
+behavioural changes; every step validated (113/113 tests + identical
+Stremio endpoint statistics in both backends:
+native callouts 56,827 / weighted 748,052 / fallback 0; interpreter
+56,831 calls / 1,176,285 instructions / same fault pc). Performance
+record: `docs/performance/cycle16-bench.md` (bench-native PASS;
+native/interpreter 80.6x on the synthetic workload; endpoint counters
+byte-identical before/after proves no regression). Linux: still not
+executed in this Windows environment — preserved by construction
+(pure moves, no cfg crossings), recorded as owed validation (D5).
+
+- `loader/swift_meta.rs` (1,162 lines, debt D2 resolved): symbolic
+  typeref decoding, metadata records/instantiation, value witnesses,
+  witness tables, nominal naming + `String(describing:)`, relative
+  pointers, native error boxes, allocation stamps,
+  `swift_dynamic_cast_*`. Loader.rs 5,841 -> 4,777 at that step.
+- `loader/uikit.rs`: UIScreen/UIDevice/traits, key-window bookkeeping,
+  UIColor asset colours, `make_uifont`.
+- `loader/foundation.rs`: Swift Data<->ObjC bridging, selector
+  registration, modelled NSString, NSArray snapshots.
+- `loader/darwin.rs`: CFRunLoop, CF timers/displaylinks, GCD queues,
+  dyld image enumeration, mach/wall/media clocks, cxa guards, process
+  env, os_log, sysctlbyname. Guest-memory ownership contract now
+  documented (`guest_memory.rs` header + `darwin.rs`): `LoadedImage`
+  solely owns `GuestMemory`; subsystems/backends borrow through it.
+- `translator/fp.rs` + `translator/simd.rs` (debt D3 resolved):
+  scalar FP helpers and Advanced SIMD lowering extracted;
+  SIMD->FP dependency explicit (`super::fp::{...}`). translator.rs
+  3,983 -> 2,245 lines (lowering core `translate_instr` retained).
+- Explicit imports: all Cycle-15/16 submodules now use explicit
+  `use super::{...}` lists (broad `use super::*` eliminated;
+  unused-import fallout pruned). Ownership boundaries are visible
+  at each file head.
+- Debt D1 (partial): new `LoadedImage::modelled_sync_call` +
+  `is_modelled_sync_symbol` in `loader/threads.rs` — single
+  implementation of the 40-symbol synchronisation cluster used by
+  both backends, replacing duplicated match arms in `run_trace` and
+  `handle_import` (Blocked -> result 0 in-helper; suspension stays
+  backend-driven). Stale "single-threaded engine invariant" comment
+  removed. Found-and-deferred divergence (documented, not changed):
+  `_pthread_attr_setdetachstate/getdetachstate` — interpreter no-ops
+  (always joinable 0), engine stores/returns the modelled value;
+  convergence is a behavioural fix for a later cycle. Remaining
+  dispatch-table duplication tracked in `module-inventory.md` (D1/D7).
+- Sizes after Cycle 16: loader.rs 3,864; cpu.rs 4,938; translator.rs
+  2,245; engine.rs 1,916; swift_meta.rs 1,162; simd.rs 1,284;
+  threads.rs 988; darwin.rs/fp.rs 515; objc.rs 520. Remaining >1,000
+  files are justified cohesive cores (see inventory).
+- Architecture docs updated (`overview.md` source map,
+  `dependency-graph.md`, `module-inventory.md` D1-D7,
+  `PROJECT_STATUS.md`); SPEC Phase-48.
+- Endpoint unchanged: guest tokio nested-runtime panic during core
+  init. Next: behavioural cycle resuming the Tokio blocker
+  investigation (evidence gathered: outer `enter_runtime` on main,
+  init future reaches nested `block_on` in its first poll without
+  ever pending — see PROJECT_STATUS §6).
+- Gates: fmt/clippy (`-D warnings`) clean, 113/113 tests, every
+  `unsafe` with `// SAFETY:`, zero `todo!`/`unimplemented!`, TEMP
+  traps absent, `fallback_count 0`.
+
