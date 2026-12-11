@@ -11,7 +11,7 @@
 //! IMPs through sentinel host frames, and advancing the launch
 //! stage machine (UiLaunchState / FrameCompletion::UiStage)
 //! as modelled returns arrive. The engine has its mirror in
-//! 	ranslator::engine::ui_launch; shared guest-side state
+//! the translator engine ui_launch module; shared guest-side state
 //! lives in the loader.
 
 use super::*;
