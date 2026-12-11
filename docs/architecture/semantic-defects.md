@@ -233,6 +233,44 @@ behaviour was changed for any of them in Cycle 18.
   tests per backend (protected write/read/exec) and a native-side
   guard mechanism (or explicit documented divergence with tests).
 
+## Exclusive-monitor policy (Cycle 18 implementation, audited in 18.1)
+
+The implemented monitor (both backends) is a documented
+implementation-defined choice within DDI0487's allowances:
+
+- **Matching:** one reservation per guest thread, keyed by
+  128-byte granule base (`addr & !127`); access size is not part
+  of the match (any size inside the granule matches), mirroring
+  granule-based hardware monitors.
+- **Local vs global:** reservations are per-guest-thread slots,
+  but **every guest-thread switch clears all reservations**
+  (engine `save_ctx`/`load_ctx`, interpreter scheduler). On a
+  single-PE interpretation this is the conservative permitted
+  behaviour (monitors may be cleared by the OS/context switch);
+  it also deterministically covers cross-thread interfering
+  stores, since an interfering store by another thread can only
+  happen after a switch. Spurious STXR failure after a switch is
+  therefore expected by design; guest retry loops re-execute
+  LDXR and progress whenever LDXR..STXR land in one slice.
+- **After failed STXR:** the reservation is retained (a retry
+  without a fresh LDXR may succeed if nothing intervened).
+  DDI0487 leaves post-failure monitor state unspecified; this is
+  our documented choice.
+- **CLREX:** clears only the executing thread's reservation;
+  all 16 CRm immediates decode (mask `0xFFFFF0FF`, default
+  imm=15 -> `0xD5033F5F`).
+- **CAS/CASP interaction:** LSE atomics do not clear or test the
+  reservation (spec permits CAS reads to clear monitors;
+  retaining is permitted since CAS is not a store-exclusive).
+- **Unsupported/documented limitations:** (a) pair accesses
+  straddling a 128-byte granule boundary reserve only the base
+  granule — the second granule is unmonitored (naturally aligned
+  pairs are unaffected); (b) no alignment faults are generated
+  for misaligned exclusives (consistent with SCTLR_EL1.A=0 EL0
+  behaviour; alignment-check-enabled guests unsupported);
+  (c) no forward-progress guarantee under adversarial quantum
+  alignment, as with any spurious-failure-permitting monitor.
+
 ## SD-17: `CCRandomGenerateBytes` uses a deterministic non-cryptographic PRNG
 
 - **Where:** `loader.rs::cc_random_generate_bytes` advances a
@@ -243,3 +281,20 @@ behaviour was changed for any of them in Cycle 18.
 - **Fix direction:** seed from host OS entropy (platform crypto
   APIs via the platform boundary) while keeping test reproducibility
   behind an explicit test-only seed.
+
+## SD-18: ADDS/SUBS immediate reads Rn=31 as ZR when setting flags (recorded Cycle 18.1, not fixed)
+
+- **Where:** translator `Decoded::AddSubImm` lowering
+  (`load_guest_c(..., rn, !set_flags)` — translator.rs) and
+  interpreter ADD/SUB immediate (`reg_zr(rn)` when `setflags` —
+  cpu.rs).
+- **Defect:** per DDI0487 ADD/SUB immediate pseudocode, Rn=31
+  denotes **SP in all forms**, including flag-setting
+  ADDS/SUBS/CMP/CMN. Both backends currently read XZR there when
+  `set_flags` is true, so `cmp sp, #imm`-style sequences compute
+  flags from 0 instead of SP. (Rd=31 handling is correct in both:
+  SP for non-flag-setting, ZR/discarded for flag-setting.)
+- **Fix direction:** subsequent integer-instruction correctness
+  pass: load Rn SP-aware unconditionally in both backends; add
+  CMP-SP regression tests (flags + result) per backend.
+

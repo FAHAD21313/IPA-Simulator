@@ -221,17 +221,21 @@ LDARB on init path); exclusive-monitor reservations implemented
 per-thread (128-byte granule, CLREX, failed-STXR-no-store,
 switch clearing) in both backends; interpreter quantum-switch
 defect for spawned threads found via the interference test and
-fixed. 11 new specification-derived tests (124 total). Endpoint
+fixed. 11 new specification-derived tests (124 total; 128 after the
+Cycle-18.1 corrective pass: CLREX CRm mask, CASP/LDXP size-first
+discrimination, CAS32/CASP32 32-bit mask fix + upper-bits tests).
+Endpoint
 byte-identical in both backends (full interpreter GUI trace
 re-verified). Further reviewed defects **recorded, not fixed**:
-SD-8..SD-17 in `docs/architecture/semantic-defects.md` (Darwin
+SD-8..SD-18 in `docs/architecture/semantic-defects.md` (Darwin
 ETIMEDOUT/strerror, detach-state constants + int write, host
 sleep, premature once marking, HFA returns, TLS/heap limits,
-protection validation, CCRandom PRNG). Architecture unchanged
+protection validation, CCRandom PRNG, ADDS/SUBS Rn=31-as-ZR).
+Architecture unchanged
 (refactoring baseline preserved).
 
 Current verification state at HEAD: `cargo fmt --check` clean;
-`cargo clippy --all-targets -- -D warnings` clean; `cargo test` 124/124;
+`cargo clippy --all-targets -- -D warnings` clean; `cargo test` 128/128;
 73 `unsafe` blocks/fns all with `// SAFETY:`; zero `todo!`/
 `unimplemented!`; zero TEMP traps; `fallback_count 0`.
 

@@ -1480,3 +1480,61 @@ the Stremio endpoint in fact did not move (see below).
 - Gates: fmt/clippy (`-D warnings`) clean, 124/124 tests, zero
   fallback in all runs, no TEMP traps.
 
+## Cycle 18.1 - corrective pass: CLREX CRm mask, CASP/LDXP size discrimination, CAS32 mask width
+
+Focused corrections from the independent review of `d8e152d`
+(architecture preserved, zero fallback, no unrelated work):
+
+- **CLREX decoding:** both backends recognised only imm=0
+  (`0xD503305F`). CLREX carries a CRm immediate in bits[11:8]
+  (default 15 -> `0xD5033F5F`); decode now masks
+  `(word & 0xFFFFF0FF) == 0xD503305F` in `arm64::decode` and the
+  interpreter's step loop (checked before the barrier space,
+  whose mask CLREX also matches). Decoder test covers all 16
+  immediates; the engine CLREX-failure test now uses the default
+  imm=15 encoding.
+- **CASP vs LDXP classification:** size bits are now consulted
+  before Rt2: with o1=1,o2=0 and size>=2 the encoding is
+  LDXP/STXP even when Rt2=31 (XZR is a legal second register);
+  CASP requires size<2 (bit31=0) with Rt2=11111. The Cycle-18
+  "CASP bit31 set" test was itself wrong (that word is a legal
+  LDXP pair) and is corrected to positive pair assertions in
+  both sizes, plus reserved-encoding asserts for size<2 pairs.
+  Interpreter raw decode mirrors the same discrimination.
+- **x86-64 mask width (critical):** CAS32/CASP32 masking used
+  `alu_imm(And, …, 0xFFFFFFFF, OpSize::Q)`; the encoder emits
+  sign-extended imm32, i.e. an all-ones 64-bit mask that never
+  clears the upper half — compare operands with garbage upper
+  bits wrongly failed. Fixed to 32-bit ANDs (zero-extending)
+  at both sites. Full `alu_imm` audit: remaining sites use
+  representable or sign-intended immediates (granule masks
+  -128/-2 via imm8, shift masks 63/31, `OpSize::D` sites in
+  ldst/state helpers, positive imm32 masks); no silent
+  truncation anywhere (encoder still emits `(imm as i32)` —
+  callers now only pass fitting values).
+- **Exclusive-monitor audit (documented, policy retained):**
+  granule matching (128B, size-independent), per-thread slots
+  with conservative switch-clearing (spec-permitted spurious
+  failure; covers cross-thread interference deterministically),
+  failed-STXR retention, CAS non-interaction, and unsupported
+  cases (granule-straddling pairs, alignment faults,
+  liveness under adversarial quanta) recorded in
+  `semantic-defects.md` ("Exclusive-monitor policy" section).
+- **Tests (4 new, 128 total):** CAS32 and CASP32 with garbage
+  upper-32 bits in Rs/Rs+1 (engine), CAS32 mirror (interpreter),
+  LDXP/STXP with Rt2=XZR; decoder classification suite updated.
+  All assert architectural results (memory + result slots +
+  status), with independently computed instruction words from
+  the DDI0487 encoding diagrams — not backend parity alone.
+- **Endpoint:** unchanged byte-identically (native 56,827
+  callouts / 748,052 weighted / fallback 0 at pc `0x100b9399c`;
+  interpreter 56,831 / 1,176,285 at pc `0x100b74c68`, the latter
+  re-verified by full GUI trace run in Cycle 18). Post-cycle
+  bench: native 5.31e9 instr/s synthetic, verification PASS.
+- **Recorded for the integer pass (SD-18):** ADDS/SUBS immediate
+  operand Rn=31 is read as ZR instead of SP when setting flags
+  in both backends (translator.rs AddSubImm lowering,
+  cpu.rs ADD/SUB immediate) — see `semantic-defects.md`.
+- Gates: fmt/clippy (`-D warnings`) clean, 128/128 tests, zero
+  fallback, no TEMP traps, no unrelated compatibility work.
+
