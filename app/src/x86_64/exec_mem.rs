@@ -253,10 +253,10 @@ pub struct CodeArena {
 /// Linkage slots live in the arena reservation's tail, permanently RW, so
 /// `jmp [rip+disp32]` sites always reach them and relinking never needs
 /// writable code.
-const LINKAGE_BYTES: usize = 64 * 1024;
+const LINKAGE_BYTES: usize = 256 * 1024;
 
 impl CodeArena {
-    /// Allocate a reservation of `cap` code bytes plus a 64 KiB linkage
+    /// Allocate a reservation of `cap` code bytes plus a 256 KiB linkage
     /// tail, code area initially RW.
     pub fn new(cap: usize) -> Result<Self, String> {
         let code_cap = page_round(cap);
@@ -328,6 +328,15 @@ impl CodeArena {
     /// Align the append cursor to 16 bytes (no-op if already aligned).
     pub fn align16(&mut self) {
         self.cursor = self.cursor.div_ceil(16) * 16;
+    }
+
+    /// Reset the append cursor (arena must be RW). Caller must
+    /// guarantee no compiled code at or above `to` is reachable or
+    /// executing (the engine flushes its whole block cache first,
+    /// at a dispatcher boundary where no block is running).
+    pub fn reset_cursor(&mut self, to: usize) {
+        debug_assert!(!self.rx && to <= self.cap);
+        self.cursor = to.min(self.cap);
     }
 
     /// Append `bytes` at the cursor (arena must be RW). Returns its offset.

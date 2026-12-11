@@ -67,7 +67,7 @@ pub const BRIDGE_FROM_OBJECTIVE_C: &str =
 
 pub const BRIDGE_TO_OBJECTIVE_C: &str = "_$sSS10FoundationE19_bridgeToObjectiveCSo8NSStringCyF";
 
-const IMPLEMENTED_SYMBOLS: [&str; 236] = [
+const IMPLEMENTED_SYMBOLS: [&str; 254] = [
     "_objc_opt_self",
     "_objc_allocWithZone",
     "_objc_alloc",
@@ -199,6 +199,24 @@ const IMPLEMENTED_SYMBOLS: [&str; 236] = [
     "_dispatch_time",
     "_dispatch_release",
     "_$sScMMa",
+    "_$s10Foundation13__DataStorageCMa",
+    "_$s10Foundation13__DataStorageC6lengthACSi_tcfc",
+    "_$s10Foundation13__DataStorageC6_bytesSvSgvg",
+    "_$s10Foundation13__DataStorageC7_offsetSivg",
+    "_$s10Foundation13__DataStorageC7_lengthSivg",
+    "_$s10Foundation13__DataStorageC5bytes6length4copy11deallocator6offsetACSvSg_SiSbySv_SitcSgSitcfc",
+    "_$ss13_StringObjectV10sharedUTF8SRys5UInt8VGvg",
+    "_$s10Foundation4DataV19_bridgeToObjectiveCSo6NSDataCyF",
+    "_sel_registerName",
+    "_objc_getClass",
+    "_sel_getName",
+    "_simulator_tlv_fast_thunk",
+    "_dyld_image_count",
+    "_dyld_get_image_header",
+    "_dyld_get_image_vmaddr_slide",
+    "_dyld_get_image_name",
+    "_swift_dynamicCastObjCClass",
+    "_$s10Foundation4DataV36_unconditionallyBridgeFromObjectiveCyACSo6NSDataCSgFZ",
     "_$sScM6sharedScMvgZ",
     "_$sScA15unownedExecutorScevgTj",
     "_swift_task_isCurrentExecutor",

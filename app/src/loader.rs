@@ -807,6 +807,18 @@ pub struct LoadedImage {
     /// Island trampoline addresses for modelled value-witness
     /// functions (see `VW_SYMBOLS`).
     vw_trampolines: [u64; 8],
+    /// Interned selector pointers by name (`sel_registerName`).
+    selector_cache: BTreeMap<String, u64>,
+    /// Modelled existential metadata by (protocol descriptor,
+    /// isOptional): runtime-generated existential containers have
+    /// no guest access function.
+    existential_metadata: BTreeMap<(u64, bool), u64>,
+    /// Island trampoline for the modelled TLS fast thunk that
+    /// replaces `__tlv_bootstrap` in a descriptor after bootstrap.
+    tlv_fast_thunk: u64,
+    /// Loaded images in dyld order: (header VA, slide, name).
+    /// Element 0 is the main executable (slide 0).
+    dyld_images: Vec<(u64, u64, String)>,
     user_defaults_singleton: Option<u64>,
     tlv_storage: BTreeMap<u64, u64>,
     malloc_sizes: BTreeMap<u64, u64>,
@@ -1234,6 +1246,10 @@ pub fn load_images(
         pending_access: Vec::new(),
         optional_by_payload: BTreeMap::new(),
         vw_trampolines: [0; 8],
+        selector_cache: BTreeMap::new(),
+        existential_metadata: BTreeMap::new(),
+        tlv_fast_thunk: 0,
+        dyld_images: Vec::new(),
         user_defaults_singleton: None,
         tlv_storage: BTreeMap::new(),
         malloc_sizes: BTreeMap::new(),
@@ -1307,6 +1323,10 @@ pub fn load_images(
         }
     }
 
+    image
+        .dyld_images
+        .push((macho.image_base, 0, exe.to_string()));
+
     // Embedded framework images, relocated above the island arena.
     let mut fw_cursor = align_up(image_top + HEAP_CAPACITY + ISLAND_CAPACITY, 0x100000);
     for (fw_name, fw) in &ordered {
@@ -1325,6 +1345,9 @@ pub fn load_images(
             .ok_or_else(|| malformed(fw_name))?;
         let span = fw_pref_end - fw.image_base;
         let slide = fw_cursor.wrapping_sub(fw.image_base);
+        image
+            .dyld_images
+            .push((fw.image_base.wrapping_add(slide), slide, fw_name.clone()));
         for (name, va) in &fw.defined_symbols {
             image
                 .defined_symbols
@@ -1427,6 +1450,15 @@ pub fn load_images(
         );
         next += 16;
     }
+    let tlv_fast_thunk = next;
+    trampoline_symbols.insert(
+        next,
+        BindInfo {
+            symbol: "_simulator_tlv_fast_thunk".to_string(),
+            library: String::new(),
+        },
+    );
+    next += 16;
     {
         let need = (next - base) as usize;
         if need > image.memory.data.len() {
@@ -1438,6 +1470,7 @@ pub fn load_images(
     image.island_range = (island_base, next);
     image.instantiate_trampoline = instantiate_trampoline;
     image.vw_trampolines = vw_trampolines;
+    image.tlv_fast_thunk = tlv_fast_thunk;
     image.memory.protect_range(island_base, next);
     // Materialize function bind slots: write each trampoline address into
     // the slot's guest memory. Guest loads of function pointers then read
@@ -1939,7 +1972,13 @@ impl LoadedImage {
         let metaclass = self.alloc(40, 8)?;
         let class = self.alloc(40, 8)?;
         // class_rw_data: instanceSize at +8, name pointer at +24.
-        self.memory.write_u64(rw + 8, 8).ok()?;
+        // NSString/NSData modelled instances carry {isa, rc, bytes*, len}.
+        let instance_size: u64 = if name == "NSString" || name == "NSData" {
+            32
+        } else {
+            8
+        };
+        self.memory.write_u64(rw + 8, instance_size).ok()?;
         self.memory.write_u64(rw + 24, name_va).ok()?;
         self.memory.write_u64(rw_meta + 8, 40).ok()?;
         self.memory.write_u64(rw_meta + 24, name_va).ok()?;
@@ -2031,8 +2070,8 @@ impl LoadedImage {
     }
 
     /// `_unconditionallyBridgeFromObjectiveC`: validate the phase-7
-    /// NSString layout, copy its bytes to a fresh heap buffer, and return
-    /// `(buffer, byte_count)` as the Swift String's two words.
+    /// NSString layout and return its text as a Swift String pair
+    /// (Swift 6.0.3 `_countAndFlags`/`_object` layout).
     pub fn bridge_string(&mut self, object_va: u64) -> Option<(u64, u64)> {
         let isa = self.memory.read_u64(object_va).ok()?;
         if isa == 0 {
@@ -2044,10 +2083,7 @@ impl LoadedImage {
         if name.len() != len {
             return None;
         }
-        let bytes = self.memory.read_bytes(name_ptr, len).ok()?;
-        let buffer = self.alloc(len as u64, 8)?;
-        self.memory.write_bytes(buffer, &bytes).ok()?;
-        Some((buffer, len as u64))
+        Some(self.swift_string_pair(&name))
     }
 
     fn class_instance_size(&self, class_va: u64) -> u64 {
@@ -2065,28 +2101,11 @@ impl LoadedImage {
     /// `objc_msgSend` dispatch for the selectors this host implements.
     /// `is_super` unwraps the `objc_super` struct in the receiver slot.
     /// Swift `String` -> `NSString` bridge (`_bridgeToObjectiveC`):
-    /// decode the two-word String (small-string inline form when the
-    /// second word's top three bits are 0b111, count in bits 60:56;
-    /// heap form otherwise with the buffer in word0 and the byte
-    /// count in the low 48 bits of word1), then allocate an NSString
+    /// decode the two-word String (Swift 6.0.3 `_StringObject`
+    /// layout, see `decode_string_pair`), then allocate an NSString
     /// object in the canonical layout ({isa, refcount, bytes*, len}).
     pub fn bridge_to_objective_c(&mut self, word0: u64, word1: u64) -> Option<u64> {
-        let bytes: Vec<u8> = if word1 >> 61 == 0b111 {
-            let count = ((word1 >> 56) & 0x1F) as usize;
-            if count > 15 {
-                return None;
-            }
-            let mut b = word0.to_le_bytes().to_vec();
-            b.extend_from_slice(&word1.to_le_bytes()[..7]);
-            b.truncate(count);
-            b
-        } else {
-            let count = usize::try_from(word1 & 0xFFFF_FFFF_FFFF).ok()?;
-            if count > 1_048_576 {
-                return None;
-            }
-            self.memory.read_bytes(word0, count).ok()?
-        };
+        let bytes: Vec<u8> = self.decode_string_pair(word0, word1)?;
         let isa = self.external_class("NSString")?;
         let buffer = self.alloc(bytes.len() as u64, 8)?;
         self.memory.write_bytes(buffer, &bytes).ok()?;
@@ -2105,33 +2124,43 @@ impl LoadedImage {
     /// capacity word at +24, heap-String element at +32) carrying
     /// the emulated preferred language identifier `en-US`.
     pub fn locale_preferred_languages(&mut self) -> Option<u64> {
-        let text = b"en-US";
-        let buffer = self.alloc(text.len() as u64 + 1, 8)?;
-        self.memory.write_bytes(buffer, text).ok()?;
+        let (word0, word1) = self.swift_string_pair("en-US");
         let array = self.alloc(48, 8)?;
         let isa = self.metadata_record(b"ArrayBuffer<String>");
         self.memory.write_u64(array, isa).ok();
         self.memory.write_u64(array + 8, 3).ok();
         self.memory.write_u64(array + 16, 1).ok();
         self.memory.write_u64(array + 24, 3).ok();
-        self.memory.write_u64(array + 32, buffer).ok();
-        self.memory.write_u64(array + 40, text.len() as u64).ok();
+        self.memory.write_u64(array + 32, word0).ok();
+        self.memory.write_u64(array + 40, word1).ok();
         Some(array)
     }
 
-    /// `__tlv_bootstrap(descriptor, storage)`: allocate the TLS
-    /// storage block for a thread-local descriptor (zeroed 64 bytes
-    /// in this single-threaded model), store its pointer in the
-    /// descriptor's storage slot, and return it. Repeated calls for
-    /// the same descriptor return the same block.
+    /// `__tlv_bootstrap(descriptor)`: dyld TLS bootstrap. Allocate
+    /// the TLS storage block (zeroed 64 bytes in this
+    /// single-threaded model), store it in the descriptor's data
+    /// field (+16), replace the thunk (+0) with the modelled fast
+    /// thunk, and return the block. Repeated calls (via either the
+    /// original thunk or the fast thunk) return the same block.
     pub fn tlv_bootstrap(&mut self, descriptor: u64) -> Option<u64> {
         if let Some(&block) = self.tlv_storage.get(&descriptor) {
             return Some(block);
         }
         let block = self.alloc(64, 8)?;
         self.tlv_storage.insert(descriptor, block);
-        self.memory.write_u64(descriptor, block).ok()?;
+        self.memory.write_u64(descriptor + 16, block).ok()?;
+        if self.tlv_fast_thunk != 0 {
+            self.memory
+                .write_u64(descriptor, self.tlv_fast_thunk)
+                .ok()?;
+        }
         Some(block)
+    }
+
+    /// Modelled TLS fast thunk installed by `tlv_bootstrap`:
+    /// returns the descriptor's storage block.
+    pub fn tlv_fast_thunk(&self, descriptor: u64) -> u64 {
+        self.tlv_storage.get(&descriptor).copied().unwrap_or(0)
     }
 
     /// Host `malloc` over the guest heap (bump allocator; freed
@@ -2800,7 +2829,8 @@ impl LoadedImage {
 
     /// `String._fromUTF8Repairing(_:)`: validate the byte buffer as
     /// UTF-8, replacing invalid sequences with U+FFFD. Returns
-    /// `(buffer, byte_count, repairs_made)` for a fresh heap copy.
+    /// `(word0, word1, repairs_made)`: the repaired text encoded as
+    /// a Swift String pair (Swift 6.0.3 `_StringObject` layout).
     pub fn string_from_utf8_repairing(&mut self, ptr: u64, count: u64) -> Option<(u64, u64, u64)> {
         let count = usize::try_from(count).ok()?;
         if count > 1_048_576 {
@@ -2808,9 +2838,9 @@ impl LoadedImage {
         }
         let bytes = self.memory.read_bytes(ptr, count).ok()?;
         let (repaired, repairs) = repair_utf8(&bytes);
-        let out_ptr = self.alloc(repaired.len().max(1) as u64, 8)?;
-        self.memory.write_bytes(out_ptr, &repaired).ok()?;
-        Some((out_ptr, repaired.len() as u64, u64::from(repairs)))
+        let text = String::from_utf8_lossy(&repaired).into_owned();
+        let (word0, word1) = self.swift_string_pair(&text);
+        Some((word0, word1, u64::from(repairs)))
     }
 
     /// `CGColorCreateDeviceRGB` (and Generic/SRGB variants):
@@ -3090,6 +3120,294 @@ impl LoadedImage {
 
     pub fn main_actor_metadata(&mut self) -> u64 {
         self.metadata_record(b"MainActor")
+    }
+
+    /// `Foundation.__DataStorage` class metadata accessor
+    /// (`_$s10Foundation13__DataStorageCMa`): fabricated record used
+    /// as the isa for guest-allocated Data storage objects.
+    pub fn data_storage_metadata(&mut self) -> u64 {
+        self.metadata_record(b"__DataStorage")
+    }
+
+    /// `__DataStorage.init(length:)` allocating constructor:
+    /// modelled storage object {isa, refcount, length, offset=0,
+    /// bytes at +32} zero-filled.
+    pub fn data_storage_init(&mut self, length: u64) -> u64 {
+        let bytes = length.div_ceil(8).saturating_mul(8);
+        let Some(base) = self.alloc(32 + bytes, 8) else {
+            return 0;
+        };
+        let isa = self.data_storage_metadata();
+        self.memory.write_u64(base, isa).ok();
+        self.memory.write_u64(base + 8, 1u64 << 32).ok();
+        self.memory.write_u64(base + 16, length).ok();
+        self.memory.write_u64(base + 24, 0).ok();
+        base
+    }
+
+    /// `__DataStorage.bytes` getter: pointer to the byte storage.
+    pub fn data_storage_bytes(&self, obj: u64) -> u64 {
+        if obj == 0 { 0 } else { obj + 32 }
+    }
+
+    /// `__DataStorage.init(bytes:length:copy:deallocator:offset:)`
+    /// allocating constructor: copy `length` bytes from `bytes_ptr`
+    /// into a fresh modelled storage object.
+    pub fn data_storage_init_with_bytes(
+        &mut self,
+        bytes_ptr: u64,
+        length: u64,
+        offset: u64,
+    ) -> u64 {
+        let size = length as usize;
+        let bytes = self.memory.read_bytes(bytes_ptr, size).unwrap_or_default();
+        let padded = length.div_ceil(8).saturating_mul(8);
+        let Some(base) = self.alloc(32 + padded, 8) else {
+            return 0;
+        };
+        let isa = self.data_storage_metadata();
+        self.memory.write_u64(base, isa).ok();
+        self.memory.write_u64(base + 8, 1u64 << 32).ok();
+        self.memory.write_u64(base + 16, length).ok();
+        self.memory.write_u64(base + 24, offset).ok();
+        self.memory.write_bytes(base + 32, &bytes).ok();
+        base
+    }
+
+    /// `Data._bridgeToObjectiveC()`: decode the three-word Data
+    /// value (word0 = (offset: i32, end: i32), word1 = storage
+    /// pointer tagged by form in bits 62..63, word2 = range
+    /// reference) and allocate a modelled NSData object
+    /// {isa, refcount, bytes*, len}. Inline form (0) unpacks 14
+    /// inline bytes with count in word1 bits 48..55; storage form
+    /// (1) resolves through the modelled __DataStorage getters.
+    pub fn data_bridge_to_objective_c(&mut self, w0: u64, w1: u64) -> Option<u64> {
+        let form = w1 >> 62;
+        let bytes: Vec<u8> = match form {
+            0 => {
+                let count = ((w1 >> 48) & 0xFF) as usize;
+                if count > 14 {
+                    return None;
+                }
+                let mut b = w0.to_le_bytes().to_vec();
+                b.extend_from_slice(&w1.to_le_bytes()[..6]);
+                b.truncate(count);
+                b
+            }
+            1 => {
+                let storage = w1 & 0x3FFF_FFFF_FFFF_FFFF;
+                let offset = w0 as u32 as i32 as i64;
+                let end = (w0 >> 32) as u32 as i32 as i64;
+                let length = end.checked_sub(offset)?;
+                if !(0..=1_048_576).contains(&length) {
+                    return None;
+                }
+                let base = self.data_storage_bytes(storage);
+                let storage_offset = self.data_storage_offset(storage) as i64;
+                let start = (base as i64 + (offset - storage_offset)) as u64;
+                self.memory.read_bytes(start, length as usize).ok()?
+            }
+            _ => return None,
+        };
+        let isa = self.external_class("NSData")?;
+        let buffer = self.alloc(bytes.len().max(1) as u64, 8)?;
+        self.memory.write_bytes(buffer, &bytes).ok()?;
+        let object = self.alloc(32, 8)?;
+        self.memory.write_u64(object, isa).ok()?;
+        self.memory.write_u64(object + 8, 1u64 << 32).ok()?;
+        self.memory.write_u64(object + 16, buffer).ok()?;
+        self.memory
+            .write_u64(object + 24, bytes.len() as u64)
+            .ok()?;
+        Some(object)
+    }
+
+    /// `sel_registerName(name)`: interned selector pointer (a
+    /// guest allocation holding the name C string; identical names
+    /// return the identical pointer, matching SEL identity).
+    pub fn sel_register_name(&mut self, name_ptr: u64) -> u64 {
+        let Some(name) = self.memory.read_cstring(name_ptr) else {
+            return 0;
+        };
+        if let Some(&va) = self.selector_cache.get(&name) {
+            return va;
+        }
+        let mut bytes = name.as_bytes().to_vec();
+        bytes.push(0);
+        let Some(va) = self.alloc(bytes.len() as u64, 8) else {
+            return 0;
+        };
+        self.memory.write_bytes(va, &bytes).ok();
+        self.selector_cache.insert(name, va);
+        va
+    }
+
+    /// `_objc_getClass(name)`: class pointer by name — modelled
+    /// external classes first, then guest-defined classes via
+    /// their `_OBJC_CLASS_$_<name>` bind slots, then system classes
+    /// referenced by any loaded image's binds (fabricated external
+    /// class). Unknown names return 0 (Nil), matching dyld.
+    pub fn objc_get_class(&mut self, name_ptr: u64) -> u64 {
+        let Some(name) = self.memory.read_cstring(name_ptr) else {
+            return 0;
+        };
+        if let Some(&va) = self.external_classes.get(&name) {
+            return va;
+        }
+        let symbol = format!("_OBJC_CLASS_$_{name}");
+        for (slot, bind) in &self.binds {
+            if bind.symbol == symbol {
+                if let Some(&va) = self.data_bindings.get(slot) {
+                    self.external_classes.insert(name, va);
+                    return va;
+                }
+                return self.external_class(&name).unwrap_or(0);
+            }
+        }
+        0
+    }
+
+    /// `_dyld_image_count()`: number of loaded images (main +
+    /// embedded frameworks, in dyld order).
+    pub fn dyld_image_count(&self) -> u64 {
+        self.dyld_images.len() as u64
+    }
+
+    /// `_dyld_get_image_header(i)`: mach_header VA of image `i`, or
+    /// 0 when out of range.
+    pub fn dyld_image_header(&self, index: u64) -> u64 {
+        self.dyld_images
+            .get(index as usize)
+            .map(|&(base, _, _)| base)
+            .unwrap_or(0)
+    }
+
+    /// `_dyld_get_image_vmaddr_slide(i)`: slide of image `i`.
+    pub fn dyld_image_slide(&self, index: u64) -> u64 {
+        self.dyld_images
+            .get(index as usize)
+            .map(|&(_, slide, _)| slide)
+            .unwrap_or(0)
+    }
+
+    /// `_dyld_get_image_name(i)`: freshly allocated C string with
+    /// image `i`'s modelled path/name, or 0 when out of range.
+    pub fn dyld_image_name(&mut self, index: u64) -> u64 {
+        let Some((_, _, name)) = self.dyld_images.get(index as usize).cloned() else {
+            return 0;
+        };
+        let mut bytes = name.into_bytes();
+        bytes.push(0);
+        match self.alloc(bytes.len() as u64, 8) {
+            Some(ptr) => {
+                self.memory.write_bytes(ptr, &bytes).ok();
+                ptr
+            }
+            None => 0,
+        }
+    }
+
+    /// `_swift_dynamicCastObjCClass(object, metatype)`: return the
+    /// object when its ObjC class is the metatype's class (or a
+    /// known mutable subclass of it), else 0.
+    pub fn swift_dynamic_cast_objc_class(&mut self, object: u64, metatype: u64) -> u64 {
+        if object == 0 || metatype == 0 {
+            return 0;
+        }
+        // Target class name from the metatype.
+        let target = self
+            .external_classes
+            .iter()
+            .find(|(_, va)| **va == metatype)
+            .map(|(name, _)| name.clone())
+            .or_else(|| {
+                self.type_metadata_cache
+                    .iter()
+                    .find(|(_, va)| **va == metatype)
+                    .and_then(|(key, _)| {
+                        // ObjC type encoding `So<length><name>C`.
+                        let s = std::str::from_utf8(key).ok()?;
+                        let rest = s.strip_prefix("So")?;
+                        let digits: usize = rest.chars().take_while(|c| c.is_ascii_digit()).count();
+                        let len: usize = rest[..digits].parse().ok()?;
+                        let name = &rest[digits..digits + len];
+                        if rest[digits + len..].starts_with('C') {
+                            Some(name.to_string())
+                        } else {
+                            None
+                        }
+                    })
+            })
+            .or_else(|| self.class_name(metatype))
+            .filter(|n| !n.is_empty() && n.len() <= 128);
+        let Some(target) = target else {
+            return 0;
+        };
+        let Some(isa) = self.memory.read_u64(object).ok().filter(|&v| v != 0) else {
+            return 0;
+        };
+        let Some(object_class) = self.class_name(isa) else {
+            return 0;
+        };
+        let mutable_subclass = matches!(
+            (target.as_str(), object_class.as_str()),
+            ("NSString", "NSMutableString")
+                | ("NSData", "NSMutableData")
+                | ("NSArray", "NSMutableArray")
+                | ("NSDictionary", "NSMutableDictionary")
+                | ("NSSet", "NSMutableSet")
+                | ("NSNumber", "NSDecimalNumber")
+        );
+        if object_class == target || mutable_subclass {
+            object
+        } else {
+            0
+        }
+    }
+
+    /// `_sel_getName(sel)`: the selector's name C string (our SEL
+    /// representation is the name allocation itself).
+    pub fn sel_get_name(&self, sel: u64) -> u64 {
+        if sel != 0 && self.memory.read_cstring(sel).is_some() {
+            sel
+        } else {
+            0
+        }
+    }
+
+    /// `Data._unconditionallyBridgeFromObjectiveC(_:)`: wrap a
+    /// modelled NSData object's bytes in a Data value (storage
+    /// form): word0 = (0 offset | length<<32), word1 = storage
+    /// pointer tagged with form 1 in bits 62..63, word2 = 0.
+    pub fn data_unconditionally_bridge(&mut self, nsdata: u64) -> (u64, u64, u64) {
+        if nsdata == 0 {
+            return (0, 0, 0);
+        }
+        let bytes_ptr = self.memory.read_u64(nsdata + 16).unwrap_or(0);
+        let length = self.memory.read_u64(nsdata + 24).unwrap_or(0);
+        let storage = self.data_storage_init_with_bytes(bytes_ptr, length, 0);
+        let word0 = length << 32;
+        let word1 = storage | (1u64 << 62);
+        (word0, word1, 0)
+    }
+
+    /// `__DataStorage.length` getter: byte count of the storage.
+    pub fn data_storage_length(&self, obj: u64) -> u64 {
+        if obj == 0 {
+            0
+        } else {
+            self.memory.read_u64(obj + 16).unwrap_or(0)
+        }
+    }
+
+    /// `__DataStorage.offset` getter: byte offset into the storage
+    /// allocation (0 for whole-allocation storages).
+    pub fn data_storage_offset(&self, obj: u64) -> u64 {
+        if obj == 0 {
+            0
+        } else {
+            self.memory.read_u64(obj + 24).unwrap_or(0)
+        }
     }
 
     pub fn is_main_actor(&self, object: u64) -> bool {
@@ -3606,6 +3924,7 @@ impl LoadedImage {
         }
     }
 
+    #[allow(clippy::too_many_arguments)] // register-file shaped ObjC call
     pub fn objc_msg_send(
         &mut self,
         receiver: u64,
@@ -3614,6 +3933,8 @@ impl LoadedImage {
         fp_args: [f64; 4],
         sret: u64,
         arg2: u64,
+        arg3: u64,
+        _arg4: u64,
     ) -> u64 {
         let Some(selector) = self.memory.read_cstring(selector_va) else {
             return 0;
@@ -3632,6 +3953,26 @@ impl LoadedImage {
         match selector.as_str() {
             "count" if self.nsarray_store.contains_key(&receiver) => {
                 self.nsarray_store[&receiver].len() as u64
+            }
+            "length" if self.class_name(receiver).as_deref() == Some("NSData") => {
+                self.memory.read_u64(receiver + 24).unwrap_or(0)
+            }
+            "bytes" if self.class_name(receiver).as_deref() == Some("NSData") => {
+                self.memory.read_u64(receiver + 16).unwrap_or(0)
+            }
+            "initWithBytes:length:encoding:" | "initWithBytes:length:" => {
+                // NSString initWithBytes (UTF-8 encoding 4): copy the
+                // bytes into modelled storage and return self.
+                let len = arg3 as usize;
+                if len <= 1_048_576
+                    && let Ok(bytes) = self.memory.read_bytes(arg2, len)
+                    && let Some(buffer) = self.alloc(len.max(1) as u64, 8)
+                {
+                    self.memory.write_bytes(buffer, &bytes).ok();
+                    self.memory.write_u64(receiver + 16, buffer).ok();
+                    self.memory.write_u64(receiver + 24, len as u64).ok();
+                }
+                receiver
             }
             "objectAtIndex:" if self.nsarray_store.contains_key(&receiver) => self.nsarray_store
                 [&receiver]
@@ -4129,9 +4470,11 @@ impl LoadedImage {
     /// Parse a binary typeref stream holding a single symbolic
     /// nominal-type reference (kind 0x01 direct / 0x02 indirect),
     /// optionally followed by `Sg` (Optional<...>; Demangler
-    /// `demangleStandardSubstitution`) or 0xFF alignment padding.
-    /// Returns (descriptor VA, isOptional).
-    fn symbolic_nominal(&self, bytes: &[u8], name_ptr: u64) -> Option<(u64, bool)> {
+    /// `demangleStandardSubstitution`), `_p`/`_pSg` (existential
+    /// protocol-list type, optionally wrapped in Optional), or
+    /// 0xFF alignment padding.
+    /// Returns (descriptor VA, isOptional, isExistential).
+    fn symbolic_nominal(&self, bytes: &[u8], name_ptr: u64) -> Option<(u64, bool, bool)> {
         if bytes.len() < 5 {
             return None;
         }
@@ -4154,14 +4497,18 @@ impl LoadedImage {
         while matches!(rest.first(), Some(0xFF)) {
             rest = &rest[1..];
         }
-        let optional = if rest == b"Sg" {
-            true
+        let (optional, existential) = if rest == b"Sg" {
+            (true, false)
+        } else if rest == b"_pSg" {
+            (true, true)
+        } else if rest == b"_p" {
+            (false, true)
         } else if rest.is_empty() || rest == [0] {
-            false
+            (false, false)
         } else {
             return None;
         };
-        Some((descriptor, optional))
+        Some((descriptor, optional, existential))
     }
 
     /// `_swift_getTypeByMangledNameInContext` resolution with real
@@ -4175,7 +4522,18 @@ impl LoadedImage {
             return TypeMetadataOutcome::Ready(0);
         };
         let bytes = self.memory.read_bytes(name_ptr, count).unwrap_or_default();
-        if let Some((descriptor, optional)) = self.symbolic_nominal(&bytes, name_ptr) {
+        if let Some((descriptor, optional, existential)) = self.symbolic_nominal(&bytes, name_ptr) {
+            if existential {
+                if let Some(&va) = self.existential_metadata.get(&(descriptor, optional)) {
+                    return TypeMetadataOutcome::Ready(va);
+                }
+                let va = self.make_modelled_existential(descriptor, optional);
+                if va != 0 {
+                    self.existential_metadata.insert((descriptor, optional), va);
+                    return TypeMetadataOutcome::Ready(va);
+                }
+                return TypeMetadataOutcome::Ready(self.type_by_mangled_name(name_ptr, len));
+            }
             let flags = self.rd32s(descriptor);
             // Generic nominal descriptors need instantiation
             // arguments; keep the fabricated-record fall-back.
@@ -4227,6 +4585,42 @@ impl LoadedImage {
             }
         }
         canonical
+    }
+
+    /// Modelled existential metadata for `any <Protocol>` (and its
+    /// Optional): the opaque existential container is 40 bytes
+    /// (3 inline value words + type + witness pointers); Optional
+    /// appends a tag byte at +40. Value witnesses are the generic
+    /// modelled trampolines (bitwise container copy).
+    fn make_modelled_existential(&mut self, protocol_desc: u64, optional: bool) -> u64 {
+        let (size, tag_offset): (u64, u64) = if optional { (41, 40) } else { (40, u64::MAX) };
+        let stride = size.div_ceil(8) * 8;
+        let flags: u64 = 7 | if optional { 0x20_0000 } else { 0 };
+        let Some(vw) = self.alloc(96, 8) else {
+            return 0;
+        };
+        for (i, slot) in self.vw_trampolines.iter().enumerate() {
+            self.memory.write_u64(vw + (i as u64) * 8, *slot).ok();
+        }
+        self.memory.write_u64(vw + 64, size).ok();
+        self.memory.write_u64(vw + 72, stride).ok();
+        self.memory.write_u64(vw + 80, flags).ok();
+        self.memory.write_u64(vw + 88, 0).ok();
+        let Some(base) = self.alloc(48, 16) else {
+            return 0;
+        };
+        let meta = base + 16;
+        self.memory.write_u64(base, 0).ok();
+        self.memory.write_u64(base + 8, vw).ok();
+        // Kind: Optional (0x202) wrapping an existential, or
+        // Existential (0x303 = 3 | runtime-private | non-heap).
+        self.memory
+            .write_u64(meta, if optional { 0x202 } else { 0x303 })
+            .ok();
+        self.memory.write_u64(meta + 8, protocol_desc).ok();
+        self.memory.write_u64(meta + 16, protocol_desc).ok();
+        self.memory.write_u64(meta + 24, tag_offset).ok();
+        meta
     }
 
     /// Modelled `Optional<payload>` metadata (swift_getOptionalMetadata
@@ -4362,13 +4756,20 @@ impl LoadedImage {
         ptr
     }
 
-    /// Encode a Rust string as a Swift String register pair
-    /// (word0, word1): small-string inline form for up to 15 bytes
-    /// (top nibble 0xE, count at bits 56..61), heap form otherwise
-    /// (raw byte buffer, count in word1 low bits — the convention
-    /// used by `string_from_utf8_repairing`).
+    /// Encode a Rust string as a Swift String register pair in the
+    /// Swift 6.0.3 `_StringObject` layout (`StringObject.swift`):
+    /// word0 = _countAndFlags (heap: count in low 48 bits, flags in
+    /// bits 60..63 — isASCII/isNFC/isTailAllocated; small: first 8
+    /// inline bytes), word1 = discriminated object (heap: storage
+    /// address minus nativeBias 32 with discriminator nibble; small:
+    /// remaining inline bytes plus discriminator/count in the top
+    /// byte, 0xE0|count for ASCII, 0xA0|count otherwise). Heap
+    /// strings are encoded as immortal literals (discriminator
+    /// 0x8000..., bytes at masked-address + 32), which need no
+    /// storage header or ARC.
     fn swift_string_pair(&mut self, text: &str) -> (u64, u64) {
         let bytes = text.as_bytes();
+        let is_ascii = bytes.is_ascii();
         if bytes.len() <= 15 {
             let mut w0 = [0u8; 8];
             let mut w1 = [0u8; 8];
@@ -4378,16 +4779,59 @@ impl LoadedImage {
                 w1[..bytes.len() - 8].copy_from_slice(&bytes[8..]);
             }
             let word0 = u64::from_le_bytes(w0);
-            let word1 =
-                0xE000_0000_0000_0000 | ((bytes.len() as u64) << 56) | u64::from_le_bytes(w1);
+            let discr: u64 = if is_ascii { 0xE } else { 0xA };
+            let word1 = (discr << 60) | ((bytes.len() as u64) << 56) | u64::from_le_bytes(w1);
             return (word0, word1);
         }
         match self.alloc(bytes.len() as u64, 8) {
             Some(ptr) => {
                 self.memory.write_bytes(ptr, bytes).ok();
-                (ptr, bytes.len() as u64)
+                let mut flags = 0x1000_0000_0000_0000u64; // isTailAllocated
+                if is_ascii {
+                    flags |= 0xC000_0000_0000_0000; // isASCII | isNFC
+                }
+                let word0 = bytes.len() as u64 | flags;
+                let object = 0x8000_0000_0000_0000 | ((ptr - 32) & 0x0FFF_FFFF_FFFF_FFFF);
+                (word0, object)
             }
             None => (0, 0),
+        }
+    }
+
+    /// Decode a Swift String register pair (Swift 6.0.3
+    /// `_StringObject` layout) to UTF-8 bytes. Heap forms read the
+    /// native/immortal tail storage at masked-address + 32; foreign
+    /// (bridged NSString) forms read our modelled NSString layout.
+    pub fn decode_string_pair(&self, w0: u64, w1: u64) -> Option<Vec<u8>> {
+        if w1 & 0x2000_0000_0000_0000 != 0 {
+            // isSmall (word1 bit61): count in bits 56..59, inline bytes
+            // split across word0 (bytes 0..8) and word1 low 7 bytes.
+            let count = ((w1 >> 56) & 0xF) as usize;
+            if count > 15 {
+                return None;
+            }
+            let mut b = w0.to_le_bytes().to_vec();
+            b.extend_from_slice(&w1.to_le_bytes()[..7]);
+            b.truncate(count);
+            Some(b)
+        } else if w1 & 0x1000_0000_0000_0000 != 0 {
+            // isForeign (word1 bit60): bridged Cocoa object.
+            let obj = w1 & 0x0FFF_FFFF_FFFF_FFFF;
+            let ptr = self.memory.read_u64(obj + 16).ok()?;
+            let count = usize::try_from(self.memory.read_u64(obj + 24).ok()?).ok()?;
+            if count > 1_048_576 {
+                return None;
+            }
+            self.memory.read_bytes(ptr, count).ok()
+        } else {
+            // Large native/immortal: count in word0 low 48 bits, bytes
+            // at masked object address + nativeBias (32).
+            let count = usize::try_from(w0 & 0x0000_FFFF_FFFF_FFFF).ok()?;
+            if count > 1_048_576 {
+                return None;
+            }
+            let start = (w1 & 0x0FFF_FFFF_FFFF_FFFF) + 32;
+            self.memory.read_bytes(start, count).ok()
         }
     }
 
@@ -4395,23 +4839,28 @@ impl LoadedImage {
     fn decode_string_at(&self, ptr: u64) -> Option<String> {
         let w0 = self.memory.read_u64(ptr).ok()?;
         let w1 = self.memory.read_u64(ptr + 8).ok()?;
-        let bytes: Vec<u8> = if w1 >> 61 == 0b111 {
-            let count = ((w1 >> 56) & 0x1F) as usize;
-            if count > 15 {
-                return None;
-            }
-            let mut b = w0.to_le_bytes().to_vec();
-            b.extend_from_slice(&w1.to_le_bytes()[..7]);
-            b.truncate(count);
-            b
-        } else {
-            let count = usize::try_from(w1 & 0xFFFF_FFFF_FFFF).ok()?;
+        let bytes = self.decode_string_pair(w0, w1)?;
+        Some(String::from_utf8_lossy(&bytes).into_owned())
+    }
+
+    /// `_StringObject.sharedUTF8` getter: (startPointer, count) for
+    /// the string's UTF-8 bytes. Native/immortal heap forms return
+    /// the storage pointer directly (+32 bias); small/foreign forms
+    /// return a fresh modelled copy (leak-managed heap).
+    pub fn string_shared_utf8(&mut self, w0: u64, w1: u64) -> Option<(u64, u64)> {
+        let is_small = w1 & 0x2000_0000_0000_0000 != 0;
+        let is_foreign = w1 & 0x1000_0000_0000_0000 != 0;
+        if !is_small && !is_foreign {
+            let count = w0 & 0x0000_FFFF_FFFF_FFFF;
             if count > 1_048_576 {
                 return None;
             }
-            self.memory.read_bytes(w0, count).ok()?
-        };
-        Some(String::from_utf8_lossy(&bytes).into_owned())
+            return Some(((w1 & 0x0FFF_FFFF_FFFF_FFFF) + 32, count));
+        }
+        let bytes = self.decode_string_pair(w0, w1)?;
+        let ptr = self.alloc(bytes.len().max(1) as u64, 8)?;
+        self.memory.write_bytes(ptr, &bytes).ok()?;
+        Some((ptr, bytes.len() as u64))
     }
 
     /// Nominal descriptor name (Name field rel32 at descriptor+8).

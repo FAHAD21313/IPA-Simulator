@@ -895,3 +895,171 @@ fn optional_metadata_vw_and_describing() {
     bytes.truncate(count);
     assert_eq!(bytes, b"secondCase");
 }
+
+/// Regression: Swift 6.0.3 `_StringObject` pair layout
+/// (_countAndFlags first, discriminated object second) for
+/// modelled String producers (`_fromUTF8Repairing`), including
+/// small-string and immortal-heap encodings. The reversed layout
+/// made guest size-visitor code read a buffer pointer as the
+/// string count (requiredSize overflow in serializedBytes).
+#[test]
+fn swift_string_pair_layout_v6() {
+    let (mut image, _entry) = image_from_words(&[synth::ret()]);
+    let decode = |image: &LoadedImage, w0: u64, w1: u64| -> Vec<u8> {
+        if w1 & 0x2000_0000_0000_0000 != 0 {
+            let count = ((w1 >> 56) & 0xF) as usize;
+            let mut b = w0.to_le_bytes().to_vec();
+            b.extend_from_slice(&w1.to_le_bytes()[..7]);
+            b.truncate(count);
+            b
+        } else {
+            let count = (w0 & 0x0000_FFFF_FFFF_FFFF) as usize;
+            let start = (w1 & 0x0FFF_FFFF_FFFF_FFFF) + 32;
+            image.memory.read_bytes(start, count).expect("heap bytes")
+        }
+    };
+    // Small ASCII string.
+    let src = image.host_malloc(16);
+    image.memory.write_bytes(src, b"arm64").expect("src");
+    let (w0, w1, repairs) = image.string_from_utf8_repairing(src, 5).expect("repairing");
+    assert_eq!(repairs, 0);
+    assert_eq!(decode(&image, w0, w1), b"arm64");
+    assert_eq!(
+        (w0 & 0x0000_FFFF_FFFF_FFFF),
+        u64::from_le_bytes(*b"arm64\0\0\0") & 0x0000_FFFF_FFFF_FFFF
+    );
+    // Invalid UTF-8 is repaired with U+FFFD and counted.
+    let src2 = image.host_malloc(16);
+    image.memory.write_bytes(src2, &[0xFF, b'A']).expect("src2");
+    let (w0, w1, repairs) = image
+        .string_from_utf8_repairing(src2, 2)
+        .expect("repairing2");
+    assert_eq!(repairs, 1);
+    assert_eq!(decode(&image, w0, w1), "�A".as_bytes());
+    // Heap (immortal) form: count in word0 low 48, discriminator 8
+    // in word1 top nibble, bytes at masked address + 32.
+    let long = vec![b'a'; 40];
+    let src3 = image.host_malloc(64);
+    image.memory.write_bytes(src3, &long).expect("src3");
+    let (w0, w1, repairs) = image
+        .string_from_utf8_repairing(src3, 40)
+        .expect("repairing3");
+    assert_eq!(repairs, 0);
+    assert_eq!(w0 & 0x0000_FFFF_FFFF_FFFF, 40);
+    assert_eq!(w1 >> 60, 0x8, "large-immortal discriminator");
+    assert_eq!(decode(&image, w0, w1), long);
+}
+
+/// Regression: modelled __DataStorage layout + Data bridges in
+/// both directions (storage form), and dyld image enumeration.
+#[test]
+fn data_storage_bridge_and_dyld_images() {
+    let (mut image, _entry) = image_from_words(&[synth::ret()]);
+    // initWithBytes storage: header 32 bytes, bytes at +32.
+    let src = image.host_malloc(16);
+    image.memory.write_bytes(src, b"hello-data").expect("src");
+    let storage = image.data_storage_init_with_bytes(src, 10, 0);
+    assert_ne!(storage, 0);
+    assert_eq!(image.data_storage_bytes(storage), storage + 32);
+    assert_eq!(image.data_storage_length(storage), 10);
+    assert_eq!(image.data_storage_offset(storage), 0);
+    assert_eq!(
+        image.memory.read_bytes(storage + 32, 10).expect("bytes"),
+        b"hello-data"
+    );
+    // NSData -> Data -> NSData round-trip through the bridges.
+    let isa = image.external_class("NSData").expect("nsdata class");
+    let buffer = image.host_malloc(16);
+    image
+        .memory
+        .write_bytes(buffer, b"hello-data")
+        .expect("buf");
+    let nsdata = image.host_malloc(32);
+    image.memory.write_u64(nsdata, isa).expect("isa");
+    image
+        .memory
+        .write_u64(nsdata + 16, buffer)
+        .expect("bytes ptr");
+    image.memory.write_u64(nsdata + 24, 10).expect("len");
+    let (w0, w1, w2) = image.data_unconditionally_bridge(nsdata);
+    assert_eq!(w2, 0);
+    assert_eq!(w0, 10 << 32);
+    assert_eq!(w1 >> 62, 1, "storage form tag");
+    let back = image
+        .data_bridge_to_objective_c(w0, w1)
+        .expect("bridge back");
+    assert_eq!(image.memory.read_u64(back + 24).expect("len2"), 10);
+    let back_ptr = image.memory.read_u64(back + 16).expect("ptr2");
+    assert_eq!(
+        image.memory.read_bytes(back_ptr, 10).expect("bytes2"),
+        b"hello-data"
+    );
+    // dyld images: synth fixture is image 0 with slide 0.
+    assert!(image.dyld_image_count() >= 1);
+    assert_ne!(image.dyld_image_header(0), 0);
+    assert_eq!(image.dyld_image_slide(0), 0);
+    assert_eq!(image.dyld_image_header(999), 0);
+    let name_ptr = image.dyld_image_name(0);
+    assert_eq!(
+        image.memory.read_cstring(name_ptr).as_deref(),
+        Some("synth")
+    );
+}
+
+/// Regression: TLS bootstrap installs the fast thunk (descriptor
+/// word0) and stores the block at descriptor+16; the fast thunk
+/// returns the same block on repeated calls. Also covers selector
+/// interning identity.
+#[test]
+fn tlv_fast_thunk_and_selector_interning() {
+    let (mut image, _entry) = image_from_words(&[synth::ret()]);
+    let desc = image.host_malloc(32);
+    let block = image.tlv_bootstrap(desc).expect("bootstrap");
+    assert_ne!(block, 0);
+    assert_eq!(image.memory.read_u64(desc + 16).expect("data"), block);
+    let thunk = image.memory.read_u64(desc).expect("thunk");
+    assert_ne!(thunk, 0);
+    assert_ne!(thunk, block, "thunk replaced, not overwritten by data");
+    assert_eq!(image.tlv_fast_thunk(desc), block);
+    assert_eq!(
+        image.tlv_bootstrap(desc).expect("again"),
+        block,
+        "bootstrap is idempotent"
+    );
+    let name = image.host_malloc(16);
+    image
+        .memory
+        .write_bytes(name, b"someSelector:\0")
+        .expect("sel name");
+    let sel1 = image.sel_register_name(name);
+    let sel2 = image.sel_register_name(name);
+    assert_ne!(sel1, 0);
+    assert_eq!(sel1, sel2, "selector identity is interned");
+    assert_eq!(image.sel_get_name(sel1), sel1);
+}
+
+/// Regression: arena flush at a dispatcher boundary clears the
+/// block cache and resets linkage allocation, and execution
+/// recompiles correctly afterwards (unbounded guest execution
+/// must not die with "linkage slots exhausted").
+#[test]
+fn arena_flush_recompiles_cleanly() {
+    let (image, entry) = image_from_words(&multiblock_words());
+    let mut engine = DynEngine::new(image).expect("engine");
+    let mut st = GuestState::default();
+    let outcome = engine.run(entry, &mut st);
+    assert!(matches!(outcome, EngineOutcome::MainReturned), "{outcome}");
+    assert!(!engine.cache.is_empty());
+    engine.flush_arena().expect("flush");
+    assert!(engine.cache.is_empty());
+    assert_eq!(engine.next_slot, 0);
+    assert_eq!(engine.arena.cursor(), engine.epi_len);
+    let mut st2 = GuestState::default();
+    let outcome2 = engine.run(entry, &mut st2);
+    assert!(
+        matches!(outcome2, EngineOutcome::MainReturned),
+        "{outcome2}"
+    );
+    assert_eq!(st2.x[0], 1275);
+    assert_eq!(engine.stats.fallback_count, 0);
+}

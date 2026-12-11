@@ -264,10 +264,9 @@ impl Interpreter {
     /// return address. Falls back to showing the window immediately when
     /// no delegate/IMP is found.
     fn begin_ui_main(&mut self) -> UiBegin {
-        let Some(count) = usize::try_from(self.x[5]).ok().filter(|&c| c <= 4096) else {
-            return UiBegin::ShowNow;
-        };
-        let Some(bytes) = self.image.memory.read_bytes(self.x[4], count).ok() else {
+        // Delegate class name arrives as a Swift String pair in
+        // x4/x5 (Swift 6.0.3 `_StringObject` layout).
+        let Some(bytes) = self.image.decode_string_pair(self.x[4], self.x[5]) else {
             return UiBegin::ShowNow;
         };
         let Ok(name) = String::from_utf8(bytes) else {
@@ -3363,7 +3362,8 @@ impl CpuBackend for Interpreter {
                                         f64::from_bits(self.vec_regs[3] as u64),
                                     ];
                                     let result = self.image.objc_msg_send(
-                                        regs[0], regs[1], false, fp, self.x[8], regs[2],
+                                        regs[0], regs[1], false, fp, self.x[8], regs[2], self.x[3],
+                                        self.x[4],
                                     );
                                     if self.image.memory.read_cstring(regs[1]).as_deref()
                                         == Some("pointSize")
@@ -3380,7 +3380,8 @@ impl CpuBackend for Interpreter {
                                         f64::from_bits(self.vec_regs[3] as u64),
                                     ];
                                     let result = self.image.objc_msg_send(
-                                        regs[0], regs[1], true, fp, self.x[8], regs[2],
+                                        regs[0], regs[1], true, fp, self.x[8], regs[2], self.x[3],
+                                        self.x[4],
                                     );
                                     if self.image.memory.read_cstring(regs[1]).as_deref()
                                         == Some("pointSize")
@@ -3540,6 +3541,67 @@ impl CpuBackend for Interpreter {
                                 }
                                 "_dispatch_release" => Some(0),
                                 "_$sScMMa" => Some(self.image.main_actor_metadata()),
+                                "_$s10Foundation13__DataStorageCMa" => {
+                                    Some(self.image.data_storage_metadata())
+                                }
+                                "_$s10Foundation13__DataStorageC6lengthACSi_tcfc" => {
+                                    Some(self.image.data_storage_init(regs[0]))
+                                }
+                                "_$s10Foundation13__DataStorageC6_bytesSvSgvg" => {
+                                    Some(self.image.data_storage_bytes(self.x[20]))
+                                }
+                                "_$s10Foundation13__DataStorageC7_offsetSivg" => {
+                                    Some(self.image.data_storage_offset(self.x[20]))
+                                }
+                                "_$s10Foundation13__DataStorageC7_lengthSivg" => {
+                                    Some(self.image.data_storage_length(self.x[20]))
+                                }
+                                "_$s10Foundation13__DataStorageC5bytes6length4copy11deallocator6offsetACSvSg_SiSbySv_SitcSgSitcfc" => {
+                                    Some(
+                                        self.image.data_storage_init_with_bytes(
+                                            regs[0], regs[1], self.x[5],
+                                        ),
+                                    )
+                                }
+                                "_sel_registerName" => Some(self.image.sel_register_name(regs[0])),
+                                "_objc_getClass" => Some(self.image.objc_get_class(regs[0])),
+                                "_sel_getName" => Some(self.image.sel_get_name(regs[0])),
+                                "_simulator_tlv_fast_thunk" => {
+                                    Some(self.image.tlv_fast_thunk(regs[0]))
+                                }
+                                "_dyld_image_count" => Some(self.image.dyld_image_count()),
+                                "_dyld_get_image_header" => {
+                                    Some(self.image.dyld_image_header(regs[0]))
+                                }
+                                "_dyld_get_image_vmaddr_slide" => {
+                                    Some(self.image.dyld_image_slide(regs[0]))
+                                }
+                                "_dyld_get_image_name" => Some(self.image.dyld_image_name(regs[0])),
+                                "_swift_dynamicCastObjCClass" => {
+                                    Some(self.image.swift_dynamic_cast_objc_class(regs[0], regs[1]))
+                                }
+                                "_$s10Foundation4DataV36_unconditionallyBridgeFromObjectiveCyACSo6NSDataCSgFZ" =>
+                                {
+                                    let (w0, w1, w2) =
+                                        self.image.data_unconditionally_bridge(regs[0]);
+                                    self.x[1] = w1;
+                                    self.x[2] = w2;
+                                    Some(w0)
+                                }
+                                "_$s10Foundation4DataV19_bridgeToObjectiveCSo6NSDataCyF" => Some(
+                                    self.image
+                                        .data_bridge_to_objective_c(regs[0], regs[1])
+                                        .unwrap_or(0),
+                                ),
+                                "_$ss13_StringObjectV10sharedUTF8SRys5UInt8VGvg" => {
+                                    match self.image.string_shared_utf8(regs[0], regs[1]) {
+                                        Some((ptr, count)) => {
+                                            self.x[1] = count;
+                                            Some(ptr)
+                                        }
+                                        None => None,
+                                    }
+                                }
                                 "_$sScM6sharedScMvgZ" | "_$sScA15unownedExecutorScevgTj" => {
                                     self.image.main_actor()
                                 }

@@ -31,7 +31,7 @@ use crate::x86_64::exec_mem::CodeArena;
 mod tests;
 
 pub const MAX_BLOCK_INSTRS: usize = 64;
-const ARENA_CAP: usize = 8 * 1024 * 1024;
+const ARENA_CAP: usize = 16 * 1024 * 1024;
 
 /// Arena offset of the shared exit epilogue stub (restores the XMM
 /// callee-saved file saved by the prologue, then
@@ -271,6 +271,9 @@ pub struct DynEngine {
     /// guest target -> linkage slot indices awaiting that block.
     pending: HashMap<u64, Vec<usize>>,
     next_slot: usize,
+    /// Length of the shared epilogue stub at arena offset 0; arena
+    /// flushes reset the cursor here.
+    epi_len: usize,
     /// (return PC, result-for-x0) of host-initiated guest callbacks
     /// in flight (innermost last); completed when execution reaches
     /// `GUEST_CALLBACK_SENTINEL`.
@@ -308,6 +311,7 @@ impl DynEngine {
         arena
             .append(epi.as_bytes())
             .map_err(EngineOutcome::InternalError)?;
+        let epi_len = arena.cursor();
         arena.set_rx(true).map_err(EngineOutcome::InternalError)?;
         Ok(DynEngine {
             ctx,
@@ -316,6 +320,7 @@ impl DynEngine {
             blocks: Vec::new(),
             pending: HashMap::new(),
             next_slot: 0,
+            epi_len,
             callback_stack: Vec::new(),
             once_done: HashSet::new(),
             config: EngineConfig::default(),
@@ -337,6 +342,34 @@ impl DynEngine {
         } else {
             self.ctx.image.trampoline_info(pc)
         }
+    }
+
+    /// Discard every compiled block and reset the arena to just the
+    /// epilogue stub. Only safe at a dispatcher boundary (no block
+    /// executing; guest registers materialised in `GuestState`):
+    /// the cache/pending maps are dropped first so no stale arena
+    /// offsets remain reachable, then the cursor rewinds.
+    fn flush_arena(&mut self) -> Result<(), EngineOutcome> {
+        self.arena
+            .set_rx(false)
+            .map_err(EngineOutcome::InternalError)?;
+        self.cache.clear();
+        self.blocks.clear();
+        self.pending.clear();
+        self.next_slot = 0;
+        self.arena.reset_cursor(self.epi_len);
+        self.arena
+            .set_rx(true)
+            .map_err(EngineOutcome::InternalError)?;
+        Ok(())
+    }
+
+    /// True when the arena is close enough to either capacity limit
+    /// (code bytes or linkage slots) that compiling another block
+    /// could exhaust it mid-compile.
+    fn arena_near_full(&self) -> bool {
+        self.next_slot + 256 >= self.arena.linkage_slots()
+            || self.arena.cursor() + 1024 * 1024 >= self.arena.cap()
     }
 
     fn alloc_slot(&mut self) -> Result<usize, EngineOutcome> {
@@ -637,21 +670,14 @@ impl DynEngine {
                 // Launch the app delegate's didFinishLaunching IMP via
                 // the sentinel callback stack (interpreter parity with
                 // begin_ui_main): Swift passes the delegate class name
-                // as a (ptr,len) String in x4/x5; the C API passes an
-                // NSString* in x3.
-                let name = (|| {
-                    if state.x[5] <= 4096 {
-                        let bytes = img
-                            .memory
-                            .read_bytes(state.x[4], state.x[5] as usize)
-                            .ok()?;
-                        String::from_utf8(bytes).ok()
-                    } else {
-                        None
-                    }
-                })()
-                .or_else(|| img.cfstring_text(state.x[3]).map(str::to_owned))
-                .or_else(|| img.memory.read_cstring(state.x[3]));
+                // as a String pair in x4/x5 (Swift 6.0.3 _StringObject
+                // layout); the C API passes an NSString* in x3.
+                let name = img
+                    .decode_string_pair(state.x[4], state.x[5])
+                    .and_then(|b| String::from_utf8(b).ok())
+                    .filter(|s| !s.is_empty())
+                    .or_else(|| img.cfstring_text(state.x[3]).map(str::to_owned))
+                    .or_else(|| img.memory.read_cstring(state.x[3]));
                 let launched = name
                     .and_then(|n| img.lookup_class(&n))
                     .and_then(|class_va| {
@@ -1001,7 +1027,7 @@ impl DynEngine {
                     f64::from_bits(state.v[2] as u64),
                     f64::from_bits(state.v[3] as u64),
                 ];
-                let r = img.objc_msg_send(a, b, false, fp, state.x[8], c);
+                let r = img.objc_msg_send(a, b, false, fp, state.x[8], c, state.x[3], state.x[4]);
                 if img.memory.read_cstring(b).as_deref() == Some("pointSize") {
                     state.v[0] = u128::from(r);
                 }
@@ -1014,7 +1040,7 @@ impl DynEngine {
                     f64::from_bits(state.v[2] as u64),
                     f64::from_bits(state.v[3] as u64),
                 ];
-                let r = img.objc_msg_send(a, b, true, fp, state.x[8], c);
+                let r = img.objc_msg_send(a, b, true, fp, state.x[8], c, state.x[3], state.x[4]);
                 if img.memory.read_cstring(b).as_deref() == Some("pointSize") {
                     state.v[0] = u128::from(r);
                 }
@@ -1049,6 +1075,44 @@ impl DynEngine {
                 None => 0,
             },
             "_$sScMMa" => img.main_actor_metadata(),
+            "_$s10Foundation13__DataStorageCMa" => img.data_storage_metadata(),
+            "_$s10Foundation13__DataStorageC6lengthACSi_tcfc" => img.data_storage_init(a),
+            // __DataStorage getters take self in x20 at every guest
+            // call site (masked storage pointer loaded into x20
+            // immediately before each call).
+            "_$s10Foundation13__DataStorageC6_bytesSvSgvg" => img.data_storage_bytes(state.x[20]),
+            "_$s10Foundation13__DataStorageC7_offsetSivg" => img.data_storage_offset(state.x[20]),
+            "_$s10Foundation13__DataStorageC7_lengthSivg" => img.data_storage_length(state.x[20]),
+            "_$s10Foundation13__DataStorageC5bytes6length4copy11deallocator6offsetACSvSg_SiSbySv_SitcSgSitcfc" => {
+                img.data_storage_init_with_bytes(a, b, state.x[5])
+            }
+            "_$s10Foundation4DataV19_bridgeToObjectiveCSo6NSDataCyF" => {
+                img.data_bridge_to_objective_c(a, b).unwrap_or(0)
+            }
+            "_sel_registerName" => img.sel_register_name(a),
+            "_objc_getClass" => img.objc_get_class(a),
+            "_sel_getName" => img.sel_get_name(a),
+            "_simulator_tlv_fast_thunk" => img.tlv_fast_thunk(a),
+            "_dyld_image_count" => img.dyld_image_count(),
+            "_dyld_get_image_header" => img.dyld_image_header(a),
+            "_dyld_get_image_vmaddr_slide" => img.dyld_image_slide(a),
+            "_dyld_get_image_name" => img.dyld_image_name(a),
+            "_swift_dynamicCastObjCClass" => img.swift_dynamic_cast_objc_class(a, b),
+            "_$s10Foundation4DataV36_unconditionallyBridgeFromObjectiveCyACSo6NSDataCSgFZ" => {
+                let (w0, w1, w2) = img.data_unconditionally_bridge(a);
+                state.x[1] = w1;
+                state.x[2] = w2;
+                w0
+            }
+            "_$ss13_StringObjectV10sharedUTF8SRys5UInt8VGvg" => {
+                match img.string_shared_utf8(a, b) {
+                    Some((ptr, count)) => {
+                        state.x[1] = count;
+                        ptr
+                    }
+                    None => 0,
+                }
+            }
             "_$sScM6sharedScMvgZ" | "_$sScA15unownedExecutorScevgTj" => {
                 img.main_actor().unwrap_or(0)
             }
@@ -1588,6 +1652,11 @@ impl DynEngine {
                 }
                 None => {
                     self.stats.cache_misses += 1;
+                    if self.arena_near_full()
+                        && let Err(o) = self.flush_arena()
+                    {
+                        return o;
+                    }
                     match self.compile_at(pc) {
                         Ok(i) => i,
                         Err(o) => return o,

@@ -753,3 +753,93 @@ interpreter register state at the _swift_getErrorValue site
   audit (81 occurrences, all with `// SAFETY:`), zero
   `todo!`/`unimplemented!`.
 
+## Cycle 8 (requiredSize root cause: Swift 6 String layout; Data storage model; dyld/TLS/arena infrastructure)
+
+Official references consulted this cycle are recorded in
+`docs/TECHNICAL_REFERENCES.md` (SwiftProtobuf INTERNALS +
+Message+BinaryAdditions + BinaryEncodingError, Swift 6.0.3
+StringObject, Apple UIKit launch sequence).
+
+- Re-diagnosis of the cycle-7 blocker: the generated
+  `isInitialized` witness actually returned **true**; the throw
+  came from the *size guard* in `serializedBytes`
+  (`requiredSize >= 0x7fff_ffff` reuses
+  `BinaryEncodingError.missingRequiredFields` per upstream
+  source). Trap accounting at the size-visitor witness entries
+  showed `_modelIdentifier` (field 3) inflating the accumulated
+  size to ~4.3e9: the guest size visitor read the String *buffer
+  pointer* as the count. Root cause: our modelled String
+  producers returned the pre-Swift-6 `(buffer, count)` pair order,
+  while the guest binary uses the Swift 6.0.3 `_StringObject`
+  layout `(_countAndFlags, _object)` (verified in
+  `StringObject.swift` and against guest code at main
+  `0x460f54`/`0x11240`). An empty-looking value was therefore not
+  an absent field — it was a mis-encoded present field; no
+  required-field validation was bypassed.
+- Systemic fix: `swift_string_pair`, `string_from_utf8_repairing`,
+  `bridge_string`, `bridge_to_objective_c`, `decode_string_at/
+  pair` and the `Locale.preferredLanguages` element now use the
+  Swift 6 layout (small: inline bytes split word0/word1-low with
+  discriminator+count in word1's top byte, `0xE` ASCII / `0xA`
+  non-ASCII, count bits 56..59; heap: count+flags in word0,
+  immortal-literal object `(ptr-32)|0x8000...` in word1; foreign:
+  bridged NSString). `UIApplicationMain` delegate-name decoding
+  in both backends uses the same pair decode (previously
+  `(ptr,len)`), which also fixes the interpreter's ShowNow
+  divergence for this call shape. Regressions:
+  `swift_string_pair_layout_v6`.
+- Foundation `Data` storage model: `__DataStorage` metadata
+  accessor, `init(length:)`, `init(bytes:length:copy:deallocator:offset:)`,
+  and `_bytes`/`_offset`/`length` getters — with the guest-proven
+  convention that getters take self in **x20** (every guest call
+  site loads the masked storage pointer into x20 immediately
+  before the call; x0 holds stale Bool results). `Data` bridges
+  both ways (`_bridgeToObjectiveC` decoding inline/storage forms,
+  `_unconditionallyBridgeFromObjectiveC` wrapping modelled
+  NSData), `_StringObject.sharedUTF8`, `initWithBytes:length:`
+  and `initWithBytes:length:encoding:` in `objc_msg_send`
+  (signature widened with arg3/arg4; NSString/NSData modelled
+  instance size 32), `_sel_registerName` (interned identity),
+  `_sel_getName`, `_objc_getClass` (binds + external classes,
+  nil for unknown), `_swift_dynamicCastObjCClass` (class-name
+  equality + known mutable subclasses), and `_dyld_image_count`/
+  `header`/`vmaddr_slide`/`name` over the recorded image list.
+  Regression: `data_storage_bridge_and_dyld_images`.
+- Existential typerefs (`_p`/`_pSg` suffixes, e.g.
+  `Optional<any ExtensionMap>` from SwiftProtobuf extensions
+  code) resolve to modelled existential metadata (40-byte
+  container, optional tag at +40) with generic VW trampolines
+  instead of the fabricated-record fall-back whose `[meta-8]`
+  was a template, not a VW table (heap-pc fault).
+- TLS: `__tlv_bootstrap` now follows dyld semantics — stores the
+  block at descriptor+16 and replaces the thunk (+0) with a
+  modelled fast-thunk trampoline instead of overwriting the
+  thunk with the storage pointer (second thunk call faulted into
+  the heap). Regression `tlv_fast_thunk_and_selector_interning`.
+- Engine arena: linkage tail enlarged to 256 KiB, code arena to
+  16 MiB, and a dispatcher-boundary **arena flush** (cache clear
+  + cursor reset past the epilogue stub) when near either limit,
+  so unbounded guest execution cannot die with "linkage slots
+  exhausted". Regression `arena_flush_recompiles_cleanly`.
+- Result: chained native Stremio now serializes LaunchParameters
+  successfully (accumulated size 40 bytes: ClientInfo 18 +
+  Version 8 + model/system strings), bridges the Data, and runs
+  deep through Firebase/Rust startup code before returning from
+  `didFinishLaunching`: `guest _exit(0)`, 4,815 blocks, 743,117
+  weighted instructions, `fallback_count 0`. A guest Rust panic
+  seen en route (`initWithBytes:length:` nil from objc2) was
+  fixed at the modelled-selector layer; the secondary gimli
+  backtrace panic it triggered is recorded as the remaining
+  `__Unwind_RaiseException` loud failure (no guest unwinder yet).
+- Still open for the first genuine guest frame: modelled
+  `UIApplicationMain` currently returns right after the delegate
+  IMP (no willFinishLaunching call, no run-loop pumping, no
+  window/scene creation), so the host window still shows only
+  the splash. Per Apple’s launch-sequence documentation the
+  next cycle implements the post-launch run-loop turns and
+  window creation for this legacy (non-scene) app.
+- Gates: `cargo fmt --check`, `cargo clippy --all-targets -- -D
+  warnings`, `cargo test` 90/90 (4 new regressions above), unsafe
+  audit (81 occurrences, all with `// SAFETY:`), zero
+  `todo!`/`unimplemented!`, all TEMP trap diagnostics stripped.
+
