@@ -1,0 +1,255 @@
+# Project Status — IPA-Simulator (handoff snapshot)
+
+Snapshot date: 2026-12-11 · Branch: `main` · HEAD: `8322971`
+("Cycle 14: cooperative guest threading runtime in both backends")
+Remote: `https://github.com/FAHAD21313/IPA-Simulator.git`
+
+This document records **all work completed**, the **exact point where
+execution currently stops** in both backends, and the **next steps** to
+resume from. It complements (does not replace) the per-cycle history in
+`docs/IMPLEMENTATION_REPORT.md`, the references in
+`docs/TECHNICAL_REFERENCES.md`, and the phase log in `app/spec/SPEC.md`.
+
+---
+
+## 1. What this project is
+
+A complete, pure-Rust iOS IPA simulator that runs iOS ARM64/ARM64e IPA
+applications natively on Windows/Linux x86-64 — no Apple code is linked
+or embedded; all Darwin/ObjC/Swift/Foundation/UIKit behaviour is
+clean-room modelled in Rust (`app/spec/apple_ref/` is reference-only).
+
+Ultimate goal: display the **first genuine guest-generated frame** of the
+sample app (Stremio) — actual guest-rendered pixels, not the host splash.
+That frame has **not** been reached yet. The current endpoint is a guest
+Rust/tokio panic during core initialization (Section 5).
+
+Non-negotiable rules (enforced every cycle):
+
+- Native backend must never fall back to the interpreter
+  (`fallback_count` stays `0`).
+- No fabricated return values, no seeded fake pointers, no forced
+  branches, no patching guest code, no suppressing initializer traps.
+  Unimplemented behaviour fails **loudly** with an explicit error.
+- Every `unsafe` block carries a `// SAFETY:` justification.
+- Zero `todo!`/`unimplemented!`, zero leftover diagnostic traps.
+- Gates before every commit: `cargo fmt --check`,
+  `cargo clippy --all-targets -- -D warnings`, `cargo test`.
+- Per-cycle updates to `docs/TECHNICAL_REFERENCES.md`,
+  `docs/IMPLEMENTATION_REPORT.md`, and `app/spec/SPEC.md` (Phase-N).
+
+## 2. Architecture (source map)
+
+Workspace member `app`, pinned toolchain 1.98.1 (`rust-toolchain.toml`).
+
+| Area | Files | Role |
+|---|---|---|
+| CLI / entry | `app/src/main.rs`, `app/src/report.rs` | subcommands (`run`, `inspect`, CUDA/native bench), execution reports |
+| Mach-O loading | `app/src/macho.rs`, `app/src/package.rs` | IPA (zip) unpacking, Mach-O parse, segments, chained fixups, LC_SYMTAB binds |
+| Loader + modelled imports | `app/src/loader.rs`, `app/src/loader/guest_memory.rs` | image loading, guest memory (256MiB stack reserve), trampolines; ~286 modelled imports incl. the **thread registry** (Section 4) |
+| Reference interpreter | `app/src/cpu.rs`, `app/src/cpu/policy.rs` | A64 interpreter; trace mode; per-thread contexts; return policies for modelled imports |
+| Native translator | `app/src/translator.rs`, `app/src/translator/state.rs` | ARM64→x86-64 lowering, register cache, budget gate, SIMD |
+| Dynamic engine | `app/src/translator/engine.rs`, `app/src/translator/engine/tests.rs` | block cache, chaining via linkage slots, dispatcher, import callouts, **thread scheduler** |
+| ISA helpers | `app/src/isa.rs`, `app/src/isa_tables.rs`, `app/src/arm64/` | decode tables, logical-immediate masks, shared `expand_simd_imm` |
+| x86-64 encoder | `app/src/x86_64/` | instruction encoding, executable memory (`exec_mem.rs`, all `unsafe` isolated there) |
+| Host window | `app/src/window.rs`, `app/src/window_stub.rs`, `app/src/window_x11.rs` | Win32/X11 viewport, render-layer snapshots, window smoke |
+| Device identity | `app/src/profile.rs` | `DeviceProfile` — single source of truth for device identity/geometry/traits |
+
+Guest image bases for the sample app: main binary `0x100000000`,
+MobileVLCKit `0x102400000`, NodeMobile `0x108c00000`. Heap ≈ `0x1012e8xxx`,
+island trampolines ≈ `0x1022xxxxx`, modelled main stack ≈ `0x11bceeXXX`.
+
+## 3. Build, test, run
+
+```
+cargo fmt --check
+cargo clippy --all-targets -- -D warnings
+cargo test            # 113 tests, all passing at HEAD
+
+cargo build --release
+# Native backend (DynEngine):
+target\release\ipa-simulator.exe run --native --max-instructions 80000000 samples\Stremio-2.1.4-29-plain.ipa
+# Reference interpreter (trace + GUI smoke):
+target\release\ipa-simulator.exe run --trace --gui --window-smoke --max-calls N samples\Stremio-2.1.4-29-plain.ipa
+```
+
+Sample fixtures (IPA + fonts) are Git LFS objects — run `git lfs pull`
+after cloning. Sample app facts: `Stremio.SceneDelegate` at `0x100f037c8`,
+AppDelegate `0x100f03620`; embedded `stremio-core` is v0.69.2
+(commit `087dbe0f504c9f37db5002894cd4270ec6dbcbad`) statically linked into
+the main binary; guest Rust std thread-spawn trampoline start routine at
+`0x1006e4ca0`.
+
+## 4. Work completed — cycles 1–14 (43 commits on `main`)
+
+| Cycle | Commit | Result |
+|---|---|---|
+| 1–3 | various | Mach-O loader, A64 interpreter, ARM64→x86-64 DynEngine (block cache, chaining, budget gate), deterministic import coverage to the genuine Stremio abort path; SBFM/UBFM opc swap fix; SP/ZR + exclusive first-divergence fixes |
+| 4 | `056aeab` etc. | Clippy cleanup, bitfield goldens, cycle-4 report; `shared_weak_count` modelling in both backends |
+| 5 | `c2d72ba` | Preserve Win64 callee-saved xmm6–xmm15 in translated blocks |
+| 6 | `beff6c0` | libc++ SSO raw-size model resolves `PerProcessOptions` CHECK; native Stremio advances into `didFinishLaunching`; follow-ups preserve Win64 RSI/RDI, remove a fabricated witness write, characterize the Swift error-box blocker |
+| 7 | `74a2e60` | Swift error-box, witness instantiation, real canonical metadata via access functions, Optional VW + `String(describing:)`; native completes the `didFinishLaunching` catch path (`_exit(0)`, fallback 0) |
+| 8 | `5e9cac1` | Swift 6 String `(_countAndFlags, _object)` layout everywhere (size-guard root cause), `__DataStorage` model with x20-self getters, Data bridges, existential typerefs, TLS fast-thunk semantics, dyld image APIs; `LaunchParameters` serializes (40B); Stremio runs through Firebase/Rust startup to guest `_exit(0)` |
+| 9 | `a15d677` | Centralized `DeviceProfile` (iPhone19,7 / iOS 27.2, verified) as identity/geometry/traits source of truth; profile-derived Win32+X11 viewports; modelled `UIApplicationMain` lifecycle (will/didFinish gates, scene connect, root-VC appearance, bounded run-loop pumping with virtual clock); parity 56,729 calls |
+| 10 | `48f18a9` | Persistent `UIApplicationMain` lifecycle + scene connect on manifest presence; real guest IMP dispatch via `objc_msgSend`/`Super` in both backends — SceneDelegate `willConnect` body executes and creates a key window; modelled `_swift_once`, `_objc_autoreleaseReturnValue`, `_swift_dynamicCastClassUnconditional`, `_swift_getObjectType`, `_StringGuts.grow`, `String.append`; `UIColor colorNamed:` from Assets.car (documented fallback); parity 56,845 calls |
+| 11 | `bc8995b` | Traced core-init failure to root causes and fixed: `_objc_msgSendSuper2` lookup start (objc4), CSINC semantics (ARM pseudocode), `class_name` isa deref, `NSData initWithData:` copy, `String.append`/`_StringGuts.grow` self in x20, `__error`/`_strerror_r`, `clock_gettime` Darwin ids, barrier hint decode, interpreter logical-shift mask. Recovered guest error: *"Core initialization failed with error: Other error: System language is required"*. Core-init error path cleared; parity 56,723 into std thread machinery |
+| 12 | `b4aabcb` | Exact corruption trace at `0xb4cac0` (`str x8,[sp,#0x110]` at `0xb3e1ec`); `clock_gettime` corrected to Apple's exact enum `{0,4,5,6,8,9,12,16}` + EINVAL; `DMB/DSB/ISB` as distinct `Decoded::Barrier`. Cycle-12 "UIKit stack-leftovers" hypothesis later superseded by Cycle 13 |
+| 13 | `f57a051` | **Root cause found:** AND-immediate SP handling discarded in both backends (`and sp,x9,#~0x7f` frame alignment lost, collapsing guest frames). Fixed per ARM pseudocode (Rd=31 SP zero-extended for AND/ORR/EOR, ZR for ANDS; Rn=31 ZR in all forms) with regression tests. SIMD ZIP/UZP/TRN permute family; `_posix_memalign`; GCD dispatch semaphores; `pthread_attr_*`; `pthread_create` handle probe — guest reaches std spawn trampoline (`0x1006e4ca0`) then spins awaiting spawned-thread work (native 56,785 callouts) |
+| 14 | `8322971` | **Cooperative guest threading runtime in both backends** (details below) + AdvSIMDExpandImm fix + engine budget-gate loop fix. New endpoint: guest tokio nested-runtime panic (Section 5) |
+
+### Cycle 14 in detail (current HEAD)
+
+- **Loader thread registry** (single source of truth shared by both
+  backends): `GuestThreadInfo` handles, start routine/arg, detached flag,
+  exit value; per-thread stacks carved below the 64MiB main reserve
+  (`next_thread_stack_top`); per-thread TLS blocks keyed by
+  `(descriptor, handle)`; per-thread errno cells; mutex/condvar/join/
+  dispatch-semaphore blocking state machines (`BlockKey`/
+  `BlockOutcome`) with ownership/token transfer on wake; deterministic
+  rotation (main first, then creation order).
+- **Engine scheduler** (`translator/engine.rs`): per-thread `ThreadCtx`
+  snapshots of `GuestState` + callback stack + `ui_launch`; 100,000
+  instruction quantum (`THREAD_SLICE_INSTRS`) enforced through the existing
+  per-block budget gate (`EXIT_BUDGET`); blocking modelled calls suspend
+  via `pending_block`; thread exit via sentinel address 0 with
+  `THREAD_EXIT_MARKER` completion.
+- **Interpreter scheduler** (`cpu.rs`): mirrored `InterpCtx` snapshots
+  (regs/vec_regs/sp/pc/flags/host_frames), quantum by executed-instruction
+  delta in `run_trace`, blocking switches via
+  `take_pending_block`/`take_pending_exit`/`take_resume_code`,
+  `FrameCompletion::ThreadExit`, `TraceStop::Deadlock`.
+- **Modelled imports added** (both backends; policy table 280 → 286):
+  `_pthread_mutex_*`, `_pthread_cond_*` (incl. `timedwait`),
+  `_pthread_join`, `_pthread_detach`, `_pthread_self`, `_pthread_equal`,
+  `_pthread_threadid_np`, `_pthread_setname_np`/`_pthread_getname_np`,
+  `_pthread_exit`, `_dispatch_semaphore_*`, `_posix_memalign`,
+  `__tlv_atexit` registration (TLS destructor *invocation* at thread exit
+  is still the documented pending mechanism).
+- **AdvSIMDExpandImm fix** (both backends via shared
+  `crate::isa::expand_simd_imm` in `isa.rs`): cmode=1110/op=1 is the
+  per-bit-replicated 64-bit MVNI form (imm8 bit *b* → `0xFF` byte *b*);
+  MVNI inversion applies **after** expansion, within the element width.
+  `movi v2.2d,#-1` (word `0x6F07E7E2`) previously produced V2=0, so the
+  hashbrown control-byte probe in std Thread-clone (`0xb3d95c`) never saw
+  an EMPTY group and spun forever.
+- **Budget-gate loop fix** (latent engine defect): label 0 was marked
+  *after* the budget gate, so a self-branch / loop header at block start
+  jumped straight to the first instruction, bypassed `EXIT_BUDGET`, and
+  spun in host code forever (found by the engine quantum integration
+  test). Label 0 now binds at block entry (before the gate); mid-block
+  backward targets emit their own gate that fallthrough jumps over
+  (exit resumes at the header PC). Regression:
+  `engine_self_branch_respects_budget`.
+- **New tests (113 total, all passing):** loader TLS/errno isolation,
+  mutex block/wakeup, join + semaphore handoff, engine and interpreter
+  spawned-thread-under-quantum integration, engine self-branch budget.
+
+Current verification state at HEAD: `cargo fmt --check` clean;
+`cargo clippy --all-targets -- -D warnings` clean; `cargo test` 113/113;
+73 `unsafe` blocks/fns all with `// SAFETY:`; zero `todo!`/
+`unimplemented!`; zero TEMP traps; `fallback_count 0`.
+
+## 5. Exact stopping point (where execution ends now)
+
+Both backends now **actually run spawned guest threads** and reach the
+same new endpoint: a genuine guest Rust panic inside tokio during
+`stremio-core` initialization on the **main thread**.
+
+**Guest panic message** (string at file offset `0xca125e`, VA
+`0x100ca125e`; location string `tokio-1.52.1/src/runtime/scheduler/multi_thread/mod.rs`
+at file offset `0xbebf0f`):
+
+> "Cannot start a runtime from within a runtime. This happens because a
+> function (like `block_on`) attempted to block the current thread while
+> the thread is being used to drive asynchronous tasks."
+
+**Native backend endpoint** (`run --native --max-instructions 80000000`):
+
+```
+outcome: unsupported import __Unwind_RaiseException at pc 0x100b9399c
+blocks_compiled: 5340
+cache_hits: 112310
+cache_misses: 5340
+dispatcher_entries: 174477
+block_entries: 117650
+callouts: 56827
+instructions_weighted: 748052
+fallback_count: 0
+```
+
+**Interpreter endpoint** (`run --trace --gui --window-smoke`):
+`stop_reason: memory-fault`, `calls: 56831`,
+`instructions_executed: 1176285`, memory fault at pc `0x100b74c68`
+accessing `0x0`; stderr ends with
+`fatal runtime error: failed to initiate panic, error 0, aborting`.
+(I.e. the interpreter attempts the same unwind the native backend refuses
+loudly, and faults; the guest-visible stopping point is identical.)
+
+**Trace evidence chain** (interpreter trace, events 56782–56831):
+
+- Event 56782: `_pthread_create` spawns the first tokio worker
+  (start routine `0x1006e4ca0`, the std spawn trampoline).
+- After that, **no stub import executes on the spawned worker's stack**
+  before the panic — all events remain on main-thread stacks
+  (sp ≈ `0x11bcee520` / `0x11bceda00` region).
+- Events 56784–56792: main-thread std hashbrown/mutex guard cleanup.
+- Events 56793–56796: TLS thunks + `__tlv_bootstrap(0x100f25048)`
+  (tokio context TLS area).
+- Event 56797: `_objc_getClass` begins panic/NSException formatting;
+  events 56802–56810 copy the panic file path and message;
+  events 56811–56823 build the `NSException`/log path;
+  event 56827: `__Unwind_RaiseException`; event 56831: `_abort`.
+
+**Working hypothesis** (to be proven next cycle): a modelled primitive
+returns `Ready` synchronously where real async I/O would return
+`Pending`, so the main thread polls the core-init future synchronously
+all the way into a nested `block_on` call (which tokio forbids from
+within a runtime context) instead of parking while the worker drives
+the future. Alternative hypotheses to check with evidence: worker
+starvation under the quantum, or tokio CONTEXT TLS aliasing between
+threads in our `(descriptor, handle)` keying.
+
+**Still unimplemented (loud failure by design):**
+`__Unwind_RaiseException` (both backends; interpreter faults when
+attempting it). **Pending mechanisms:** TLS destructors registered via
+`__tlv_atexit` are not yet invoked at thread exit. `DMB/DSB/ISB` lower
+to nop — sound under cooperative scheduling (guest threads never run
+simultaneously on the host thread), documented limitation if true
+parallel execution is ever introduced. First genuine guest frame:
+**not yet achieved** — the host window still shows only the
+profile-aspect splash.
+
+## 6. Next steps (Cycle 15 plan — resume here)
+
+1. **Locate the nested `block_on` call site** in the guest binary:
+   zword xrefs on the panic string (VA `0x100ca125e`) / decompile the
+   enclosing tokio `block_on` path and its caller in `stremio-core` init.
+   Identify which thread executes it and under what guard.
+2. **Audit modelled async completions on the init path**: list every
+   modelled primitive between the spawn (trace event ≈56782) and the
+   panic that can return synchronously (dispatch-semaphore waits with
+   timeout, `pthread_cond_timedwait`, clock/poll-style calls, mutex
+   trylock results) and compare against what real Darwin async would
+   return (`Pending`/block). Fix the *divergent* one at its semantically
+   correct point in `loader.rs` (both backends inherit it) — never by
+   forcing the guest branch.
+3. **Check the worker-starvation / TLS-aliasing hypotheses** against the
+   same evidence: confirm whether the worker receives quanta after
+   56782, and whether tokio's CONTEXT TLS block for main and worker are
+   distinct in our keying.
+4. Add regression tests at loader/engine/interpreter level for the fixed
+   primitive; re-run native + interpreter parity at the new endpoint.
+5. Continue evidence-driven modelled imports toward the first genuine
+   guest frame; keep `fallback_count 0` throughout.
+6. Per-cycle: update `docs/TECHNICAL_REFERENCES.md`,
+   `docs/IMPLEMENTATION_REPORT.md` (Cycle 15), `app/spec/SPEC.md`
+   (Phase-47), run all gates, commit and push to `main`.
+
+## 7. Key references
+
+See `docs/TECHNICAL_REFERENCES.md` for the full per-cycle citation list
+(ARM DDI0487/AAPCS64, Apple objc4/dyld/libpthread sources, Rust std
+sources, Swift 6.0.3 ABI, Libc `_time.h`). Latest additions (Cycle 14):
+AdvSIMD modified-immediate pseudocode (`AdvSIMDExpandImm`), libpthread
+mutex/condvar/join + dyld TLS keying semantics, tokio 1.52.1
+multi_thread scheduler `block_on` context rules.
