@@ -1710,6 +1710,7 @@ mod tests {
         // Word builders mirroring the DDI0487 encoding layout:
         // size[31:30] 001000[29:24] o2[23] L[22] o1[21] Rs[20:16]
         // o0[15] Rt2[14:10] Rn[9:5] Rt[4:0].
+        #[allow(clippy::too_many_arguments)] // raw encoding fields, test-only
         fn w(
             size: u32,
             o2: u32,

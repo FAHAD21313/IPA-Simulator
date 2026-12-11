@@ -5058,7 +5058,7 @@ mod tests {
     fn cas32_rs_writeback_interpreter() {
         use crate::arm64::synth;
         use crate::macho::MachO;
-        let mut w = vec![
+        let w = vec![
             synth::mov_reg(5, 0),
             synth::movz(false, 0x3344, 0, 1),
             synth::movk(false, 0x1122, 1, 1),
@@ -5123,7 +5123,7 @@ mod tests {
     fn exclusive_cross_thread_interference_interpreter() {
         use crate::arm64::synth;
         use crate::macho::MachO;
-        let mut main_w = vec![
+        let main_w = vec![
             synth::mov_reg(5, 0),
             synth::add_sub_imm(true, false, false, 64, false, 5, 5),
             synth::ldst_unsigned(3, 1, 0, 5, 1),

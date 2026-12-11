@@ -210,8 +210,28 @@ byte-identical, bench medians within noise). Remaining loader/cpu
 audit + debt D1–D8 in `module-inventory.md`. Endpoint unchanged
 (Section 5); Tokio behavioural cycle resumes next.
 
+### Cycle 18 (specification-driven atomic correctness — completed)
+
+Behavioural fixes from independent review against DDI0487: CAS
+writeback register corrected to Rs in both backends (was Rt);
+exclusive-pair element sizes corrected (size 2 = 32-bit, size 3 =
+64-bit); CASP classification corrected and implemented (was
+unsupported/misclassified); LDAR/STLR family recognised (guest
+LDARB on init path); exclusive-monitor reservations implemented
+per-thread (128-byte granule, CLREX, failed-STXR-no-store,
+switch clearing) in both backends; interpreter quantum-switch
+defect for spawned threads found via the interference test and
+fixed. 11 new specification-derived tests (124 total). Endpoint
+byte-identical in both backends (full interpreter GUI trace
+re-verified). Further reviewed defects **recorded, not fixed**:
+SD-8..SD-17 in `docs/architecture/semantic-defects.md` (Darwin
+ETIMEDOUT/strerror, detach-state constants + int write, host
+sleep, premature once marking, HFA returns, TLS/heap limits,
+protection validation, CCRandom PRNG). Architecture unchanged
+(refactoring baseline preserved).
+
 Current verification state at HEAD: `cargo fmt --check` clean;
-`cargo clippy --all-targets -- -D warnings` clean; `cargo test` 113/113;
+`cargo clippy --all-targets -- -D warnings` clean; `cargo test` 124/124;
 73 `unsafe` blocks/fns all with `// SAFETY:`; zero `todo!`/
 `unimplemented!`; zero TEMP traps; `fallback_count 0`.
 

@@ -104,3 +104,142 @@ re-validation — do not fold into structural commits.
   panic path). Modelling unwind is a major subsystem (exception
   frames, personality routines, landing pads) — tracked as the
   post-refactoring roadmap item, not a defect to paper over.
+
+## Recorded by the Cycle-18 independent review (not fixed in Cycle 18)
+
+The following were confirmed by source review at `cfc5537` and are
+recorded here for subsequent targeted cycles, per instructions. No
+behaviour was changed for any of them in Cycle 18.
+
+## SD-8: ETIMEDOUT value and `strerror_r` table use Linux numbering
+
+- **Where:** `loader/threads.rs` (`cond_wait_common` returns
+  `BlockOutcome::Done(110)`; `expire_timed_waiter` queues resume
+  code 110); `loader.rs::strerror_r` table.
+- **Defect:** Darwin `ETIMEDOUT` is **60**, not Linux 110. The
+  `strerror_r` table likewise mixes Linux numbering/texts (e.g.
+  errnum 11 documented as "Resource temporarily unavailable" —
+  Linux EAGAIN; Darwin 11 is EDEADLK, Darwin EAGAIN is 35) and has
+  no Darwin ETIMEDOUT (60) entry.
+- **Risk:** guest code comparing against `ETIMEDOUT` (60) sees a
+  wrong code; `strerror` text mismatches for several errnos.
+- **Fix direction:** switch timed-wait outcomes to 60 and rebuild the
+  table from Darwin `sys/syscall.h` errno values + texts; audit
+  other returned errno constants for Linux/Darwin mixing.
+
+## SD-9: pthread detach-state constants use Linux values
+
+- **Where:** `loader/threads.rs::pthread_create` derives
+  `joinable = attr_detach.get(attr).unwrap_or(0) == 0`;
+  `pthread_attr_setdetachstate` stores the raw guest value.
+- **Defect:** Darwin `PTHREAD_CREATE_JOINABLE` is **1** and
+  `PTHREAD_CREATE_DETACHED` is **2** (Linux: 0/1). A Darwin guest
+  passing JOINABLE (1) through a modelled attr is misread as
+  detached; the modelled default (absent attr) conflates the two
+  conventions.
+- **Fix direction:** store/interpret values in Darwin constants
+  (joinable iff == 1, detached iff == 2, invalid otherwise ->
+  EINVAL from setdetachstate), together with SD-4/SD-10.
+
+## SD-10: `pthread_attr_getdetachstate` writes u64 instead of int
+
+- **Where:** interpreter arm writes `write_u64(regs[1], 0)`;
+  engine arm writes `write_u64(b, value)`.
+- **Defect:** Darwin signature is `int pthread_attr_getdetachstate(
+  const pthread_attr_t *, int *)` — a 4-byte write. Writing 8 bytes
+  corrupts the adjacent guest field.
+- **Fix direction:** write 4 bytes (u32) in both backends as part of
+  the SD-4/SD-9 behavioural fix.
+
+## SD-11: guest sleep suspends the entire host execution thread
+
+- **Where:** `loader/darwin.rs::guest_sleep_ns` calls host
+  `std::thread::sleep`.
+- **Defect:** `_nanosleep`/`usleep`-style guest sleeps block the
+  single host thread running both backends, freezing all guest
+  threads and the host window pump instead of descheduling only
+  the sleeping guest thread.
+- **Fix direction:** model sleep as a timed block on the virtual
+  clock (wake at deadline via the scheduler), never host-sleep.
+
+## SD-12: once-initialization marked complete before callbacks finish
+
+- **Where:** engine `_pthread_once` (translator/engine.rs) sets
+  `__state = 1` and records `once_done` before jumping to the init
+  routine; engine `_dispatch_once_f` writes the `~0` token before
+  the jump (comment admits "mark the token before the jump");
+  interpreter `_pthread_once` likewise writes `__state = 1` before
+  jumping (its `dispatch_once_f` correctly completes via
+  `FrameCompletion::DispatchOnceToken` after the callback).
+- **Defect:** a re-entrant once-call from inside the init routine
+  (or a second thread racing initialization) observes "done"
+  prematurely. Correct semantics: state stays "in progress" until
+  the init routine returns, then becomes done.
+- **Fix direction:** two-phase state (in-progress while callback
+  runs; done at completion frame), mirroring the interpreter's
+  dispatch_once completion path, in both backends.
+
+## SD-13: HFA struct returns assumed to be sret (CGRect/UIEdgeInsets)
+
+- **Where:** modelled `objc_msg_send` returns for `frame`/`bounds`
+  (and similar geometry selectors) write through the x8 sret
+  pointer.
+- **Defect:** per AAPCS64, homogeneous floating-point aggregates
+  (HFA) of up to 4 members — including `CGRect` (4 doubles) and
+  `UIEdgeInsets` (4 doubles) — are returned in FP registers
+  v0–v3, **not** via sret. Only non-HFA composites use x8.
+  Guests reading v0–v3 see zeros; guests expecting sret writes for
+  HFA types read uninitialized stack.
+- **Fix direction:** classify modelled return types; deliver HFA
+  results in v0..v3 (and scalar FP in v0), reserve sret for
+  non-HFA composites. Audit all frame/bounds/insets accessors.
+
+## SD-14: fixed 64-byte TLS blocks; process-global pending Swift metadata
+
+- **Where:** `loader/threads.rs::tlv_block_for` allocates a fixed
+  64-byte zeroed block per (descriptor, thread) regardless of the
+  dyld template size; `SwiftState.pending_access`
+  (`loader/swift_meta.rs`) is a single process-global queue.
+- **Defect:** TLS variables larger than 64 bytes overflow into
+  adjacent modelled allocations. Pending metadata-access
+  completions are not keyed by guest thread, so concurrent
+  threads can consume each other's completions.
+- **Fix direction:** size TLS blocks from the descriptor template
+  (`__thread_data` size); key pending metadata completions by
+  thread handle.
+
+## SD-15: guest heap is fixed-size and `free` is a no-op
+
+- **Where:** `loader/guest_memory.rs` (`HEAP_CAPACITY` bump region),
+  `host_malloc`/`host_free` in `loader.rs` (frees are leaked by
+  design, documented in code).
+- **Defect:** long-running guests exhaust the fixed heap; address
+  reuse patterns (free-then-malloc returning the same block) never
+  occur, so use-after-free bugs in guest code are masked and
+  allocator-behaviour-dependent code diverges.
+- **Fix direction:** free-list allocator over the same arena with
+  size-class reuse; capacity growth policy decided explicitly.
+
+## SD-16: native memory-protection enforcement is unvalidated
+
+- **Where:** `freeze_protection` (dyld post-load protections) in
+  `loader/guest_memory.rs`; interpreter reads/writes check the
+  protected ranges, but translated native accesses go through the
+  flat guest buffer with bounds checks only.
+- **Defect:** a guest write to a protected page (e.g. `__DATA_CONST`
+  after freeze) is caught by the interpreter but silently succeeds
+  in the native backend — backend divergence on memory faults.
+- **Fix direction:** independent validation cycle: fault-injection
+  tests per backend (protected write/read/exec) and a native-side
+  guard mechanism (or explicit documented divergence with tests).
+
+## SD-17: `CCRandomGenerateBytes` uses a deterministic non-cryptographic PRNG
+
+- **Where:** `loader.rs::cc_random_generate_bytes` advances a
+  fixed-seed LCG (`random_state` seeded `0x853C_49E6_748F_EA9B`).
+- **Defect:** output is fully deterministic across runs and is not
+  cryptographically suitable; guest code using it for keys/nonces
+  gets predictable bytes (and identical streams after every restart).
+- **Fix direction:** seed from host OS entropy (platform crypto
+  APIs via the platform boundary) while keeping test reproducibility
+  behind an explicit test-only seed.

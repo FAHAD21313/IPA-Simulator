@@ -233,6 +233,25 @@ not simulated capabilities.
 - Rust reference `type-layout.html` / `MaybeUninit`
   documentation for the clone-struct padding analysis.
 
+## Cycle 18 references
+
+- ARM A-profile A64 ISA (DDI0487) instruction pseudocode,
+  consulted directly per instruction: CAS/CASA/CASL/CASAL
+  (`X{regsize}(s) = ZeroExtend(data)` — loaded value returns in
+  Rs, Rt is the conditionally-stored operand), CASB/CASH
+  (8/16-bit forms, regsize 32 writeback), CASP/CASPA/CASPL/CASPAL
+  (o2=0,o1=1,Rt2=11111, bit31=0, even Rs/Rt else UNDEF),
+  LDXP/STXP (elsize = 32<<sz, size field 10/11), LDAR/STLR
+  (o2=1,o1=0, Rs=Rt2=11111; plain acquire/release load/store),
+  CLREX (clear exclusive monitor), exclusive-monitor semantics
+  (`SetExclusiveMonitors` granule marking, implementation-defined
+  spurious failure allowances). Mirror consulted:
+  https://www.scs.stanford.edu/~zyedidia/arm64/ (CAS/CASB/CASP/
+  LDXP/LDAR/STLR pages, 2026-03_rel).
+- ARM DDI0602 / AAPCS64 (abi-aa): HFA (homogeneous floating-point
+  aggregate) return rules cited for the recorded CGRect/
+  UIEdgeInsets sret-vs-v0..v3 defect (SD-13, not fixed here).
+
 ## Cycle 14 references
 
 - ARM A-profile A64 ISA (DDI0487), AdvSIMD modified-immediate

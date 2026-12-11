@@ -1398,3 +1398,85 @@ preserved by construction, execution still owed (D5).
   `unsafe` with `// SAFETY:`, zero `todo!`/`unimplemented!`, TEMP
   traps absent, `fallback_count 0`.
 
+## Cycle 18 - specification-driven ARM64 atomic correctness (CAS/CASP/exclusives)
+
+Behavioural cycle correcting confirmed shared defects found by
+independent review of `cfc5537`, against ARM DDI0487 pseudocode
+(CAS, CASB, CASP, LDXP, LDAR/STLR pages consulted directly).
+Correct semantics were given precedence over endpoint preservation;
+the Stremio endpoint in fact did not move (see below).
+
+- **CAS result register (both backends):** the loaded value was
+  written to Rt; DDI0487 writes it to **Rs**, zero-extended to
+  regsize (32 for 8/16/32-bit forms, 64 for 64-bit), Rt holding the
+  desired value unchanged. Fixed in interpreter (`cpu.rs`) and
+  translator (`translator.rs`, incl. register-cache bookkeeping:
+  writeback now notes Rs residency). Decoder CAS classification no
+  longer excludes Rs=31 (XZR is a valid compare register; writeback
+  discarded). CASB/CASH (size 00/01) share the CAS path with
+  1/2-byte compare/store and correctly masked operands.
+- **Exclusive pair decoding:** size=2 now means 32-bit elements,
+  size=3 means 64-bit elements (was inverted: 0->4). Sizes 00/01
+  for pairs are reserved (decoder `Reserved`, interpreter
+  unsupported). CASP classification corrected per spec
+  (o2=0,o1=1,Rt2=11111, bit31=0, even Rs/Rt else UNDEF; Rt2!=11111
+  with o2=1 is reserved) and implemented in both backends (was
+  rejected/misclassified as pair-exclusive). o2=1,o1=0 recognised
+  as the LDAR/STLR family (Rs=Rt2=11111 required): plain
+  load/store with no reservation or status — the guest executes
+  LDARB on the init path (word `0x08dffe88`), which initially
+  misclassified as reserved and moved the endpoint to 54,779
+  callouts until the LDAR/STLR classification was added; endpoint
+  then restored byte-identically (below).
+- **Exclusive monitor:** cooperative threading invalidated the old
+  always-succeed assumption. Implemented per-thread reservations
+  over a 128-byte granule: load-exclusive (incl. LDAXR/LDXP) sets
+  the reservation; store-exclusive succeeds only on granule match
+  (clearing it, no store + status 1 on failure); CLREX (new
+  `Decoded::Clrex`, exact-word decode ahead of the barrier mask)
+  clears it; any guest-thread switch clears all reservations
+  (engine `save_ctx`/`load_ctx`, interpreter `save_ctx`/`load_ctx`)
+  — an implementation-defined monitor policy permitted by DDI0487
+  that also deterministically covers cross-thread interfering
+  stores under cooperative scheduling. State lives in
+  `GuestState.excl_reservation` (tagged granule|1) and the
+  interpreter's per-thread snapshot.
+- **Interpreter quantum defect found by the interference test:**
+  the slice-expiry switch required `host_frames.is_empty()`, but
+  spawned threads always carry their ThreadExit sentinel frame,
+  so a spinning spawned thread could never be preempted. The gate
+  now switches when every live frame is a ThreadExit completion
+  (UiStage/DispatchOnce frames still block switching).
+- **Tests (11 new, 124 total, all passing):** specification-derived,
+  not parity-only — CAS32 success/failure (Rs writeback, Rt
+  untouched, memory semantics), CASB byte compare + zero-extended
+  writeback, CASP64 pair compare/store/writeback, LDXR/STXR success
+  vs CLREX failure, LDXP/STXP 32- and 64-bit element sizes with
+  zero-extension, deterministic cross-thread interference
+  (flag-coordinated quantum switch + interfering store => STXR
+  status 1 and no store) in both backends, and decoder
+  classification/reserved-encoding tests. Pre-existing
+  `exclusive_ldxr_stxr_refcount_loop` still passes under strict
+  reservations.
+- **Endpoint (honest report):** unchanged in both backends after
+  the LDAR/STLR classification fix — native: unsupported
+  `__Unwind_RaiseException` pc `0x100b9399c`, 56,827 callouts,
+  748,052 weighted, `fallback_count 0`; interpreter (full GUI
+  trace re-run): 56,831 calls / 1,176,285 instructions, memory
+  fault pc `0x100b74c68`. (Mid-cycle, the corrected CASP/LDAR
+  classification briefly moved the native endpoint to an
+  undecodable word at 54,779 callouts until LDARB was classified
+  correctly; final state is the byte-identical baseline.)
+- **Recorded, not fixed (per instructions):** SD-8..SD-17 in
+  `docs/architecture/semantic-defects.md` — Darwin ETIMEDOUT=60
+  (code returns Linux 110; `strerror_r` table mixes Linux
+  numbering), PTHREAD_CREATE_JOINABLE=1/DETACHED=2 constants,
+  `pthread_attr_getdetachstate` u64-vs-int write, host-thread
+  guest sleep, premature once-completion marking, CGRect/
+  UIEdgeInsets HFA-vs-sret returns, fixed 64-byte TLS blocks +
+  process-global pending Swift metadata, fixed guest heap with
+  no-op free, unvalidated native memory-protection enforcement,
+  deterministic CCRandomGenerateBytes PRNG.
+- Gates: fmt/clippy (`-D warnings`) clean, 124/124 tests, zero
+  fallback in all runs, no TEMP traps.
+
