@@ -282,36 +282,102 @@ pub(super) fn lower_simd_three_same(
                 store_lane(buf, rd, off, esize, Reg::Rax);
             }
             (0b01110, false) => {
-                // SABD with saturation on overflow.
-                load_lane_sx(buf, Reg::Rax, rn, off, esize);
-                load_lane_sx(buf, Reg::Rcx, rm, off, esize);
-                buf.alu_reg(AluOp::Sub, Operand::Reg(Reg::Rax), Reg::Rcx, wop);
-                let sat_label = ctx.fresh_label();
-                let done_label = ctx.fresh_label();
-                buf.jcc_label(Cc::O, sat_label);
-                buf.alu_imm(AluOp::Cmp, Reg::Rax, 0, wop);
-                buf.jcc_label(Cc::Ns, done_label);
-                buf.neg_reg(Reg::Rax, wop);
-                buf.jmp_label(done_label);
-                buf.mark_label(sat_label);
+                // SABD: |Rn-Rm| as unsigned element-width value (no
+                // saturation: -128 vs 127 in 8-bit gives 0xFF).
+                // Order operands signed via cmov, then subtract.
+                load_lane(buf, Reg::Rax, rn, off, esize);
+                load_lane(buf, Reg::Rcx, rm, off, esize);
+                buf.mov_reg(Reg::R8, Operand::Reg(Reg::Rax), OpSize::Q);
+                buf.alu_reg(AluOp::Cmp, Operand::Reg(Reg::Rax), Reg::Rcx, wop);
+                buf.cmovcc(Cc::L, Reg::Rax, Reg::Rcx);
+                buf.cmovcc(Cc::G, Reg::R8, Reg::Rcx);
+                buf.alu_reg(AluOp::Sub, Operand::Reg(Reg::Rax), Reg::R8, wop);
+                ctx.cache.invalidate_host(Reg::R8);
+                store_lane(buf, rd, off, esize, Reg::Rax);
+            }
+            (0b01110, true) => {
+                // UABD: |Rn-Rm| unsigned (must actually subtract).
+                load_lane(buf, Reg::Rax, rn, off, esize);
+                load_lane(buf, Reg::Rcx, rm, off, esize);
+                buf.mov_reg(Reg::R8, Operand::Reg(Reg::Rax), OpSize::Q);
+                buf.alu_reg(AluOp::Cmp, Operand::Reg(Reg::Rax), Reg::Rcx, wop);
+                buf.cmovcc(Cc::B, Reg::Rax, Reg::Rcx);
+                buf.cmovcc(Cc::A, Reg::R8, Reg::Rcx);
+                buf.alu_reg(AluOp::Sub, Operand::Reg(Reg::Rax), Reg::R8, wop);
+                ctx.cache.invalidate_host(Reg::R8);
+                store_lane(buf, rd, off, esize, Reg::Rax);
+            }
+            (0b01111, false) => {
+                // SABA: saturating signed accumulate of |Rn-Rm|.
+                load_lane(buf, Reg::Rdx, rd, off, esize);
+                load_lane(buf, Reg::Rax, rn, off, esize);
+                load_lane(buf, Reg::Rcx, rm, off, esize);
+                buf.mov_reg(Reg::R8, Operand::Reg(Reg::Rax), OpSize::Q);
+                buf.alu_reg(AluOp::Cmp, Operand::Reg(Reg::Rax), Reg::Rcx, wop);
+                buf.cmovcc(Cc::L, Reg::Rax, Reg::Rcx);
+                buf.cmovcc(Cc::G, Reg::R8, Reg::Rcx);
+                buf.alu_reg(AluOp::Sub, Operand::Reg(Reg::Rax), Reg::R8, wop);
+                ctx.cache.invalidate_host(Reg::R8);
+                if esize < 64 {
+                    buf.shift_imm(ShiftOp::Shl, Reg::Rdx, (64 - esize) as u8, OpSize::Q);
+                    buf.shift_imm(ShiftOp::Sar, Reg::Rdx, (64 - esize) as u8, OpSize::Q);
+                }
+                buf.alu_reg(AluOp::Add, Operand::Reg(Reg::Rdx), Reg::Rax, OpSize::Q);
                 let maxpos: i64 = if esize >= 64 {
                     i64::MAX
                 } else {
                     ((1u64 << (esize - 1)) - 1) as i64
                 };
-                buf.mov_imm(Reg::Rax, maxpos, OpSize::Q);
+                let done_label = ctx.fresh_label();
+                buf.mov_imm(Reg::R8, maxpos, OpSize::Q);
+                buf.alu_reg(AluOp::Cmp, Operand::Reg(Reg::Rdx), Reg::R8, OpSize::Q);
+                buf.jcc_label(Cc::Le, done_label);
+                buf.mov_reg(Reg::Rdx, Operand::Reg(Reg::R8), OpSize::Q);
                 buf.mark_label(done_label);
-                store_lane(buf, rd, off, esize, Reg::Rax);
+                ctx.cache.invalidate_host(Reg::R8);
+                store_lane(buf, rd, off, esize, Reg::Rdx);
+                if rd != 31 {
+                    ctx.cache.note_store(rd, false, Reg::Rdx);
+                } else {
+                    ctx.cache.invalidate_host(Reg::Rdx);
+                }
             }
-            (0b01110, true) => {
+            (0b01111, true) => {
+                // UABA: saturating unsigned accumulate of |Rn-Rm|.
+                load_lane(buf, Reg::Rdx, rd, off, esize);
                 load_lane(buf, Reg::Rax, rn, off, esize);
                 load_lane(buf, Reg::Rcx, rm, off, esize);
+                buf.mov_reg(Reg::R8, Operand::Reg(Reg::Rax), OpSize::Q);
                 buf.alu_reg(AluOp::Cmp, Operand::Reg(Reg::Rax), Reg::Rcx, wop);
+                buf.cmovcc(Cc::B, Reg::Rax, Reg::Rcx);
+                buf.cmovcc(Cc::A, Reg::R8, Reg::Rcx);
+                buf.alu_reg(AluOp::Sub, Operand::Reg(Reg::Rax), Reg::R8, wop);
+                ctx.cache.invalidate_host(Reg::R8);
+                buf.alu_reg(AluOp::Add, Operand::Reg(Reg::Rdx), Reg::Rax, OpSize::Q);
                 let done_label = ctx.fresh_label();
-                buf.jcc_label(Cc::Ae, done_label);
-                buf.neg_reg(Reg::Rax, wop);
+                let sat_label = ctx.fresh_label();
+                if esize >= 64 {
+                    buf.jcc_label(Cc::B, sat_label);
+                    buf.jmp_label(done_label);
+                    buf.mark_label(sat_label);
+                    buf.mov_imm(Reg::Rdx, -1, OpSize::Q);
+                } else {
+                    let maxu = (1u64 << esize) - 1;
+                    buf.mov_imm(Reg::R8, maxu as i64, OpSize::Q);
+                    buf.alu_reg(AluOp::Cmp, Operand::Reg(Reg::Rdx), Reg::R8, OpSize::Q);
+                    buf.jcc_label(Cc::A, sat_label);
+                    buf.jmp_label(done_label);
+                    buf.mark_label(sat_label);
+                    buf.mov_reg(Reg::Rdx, Operand::Reg(Reg::R8), OpSize::Q);
+                    ctx.cache.invalidate_host(Reg::R8);
+                }
                 buf.mark_label(done_label);
-                store_lane(buf, rd, off, esize, Reg::Rax);
+                store_lane(buf, rd, off, esize, Reg::Rdx);
+                if rd != 31 {
+                    ctx.cache.note_store(rd, false, Reg::Rdx);
+                } else {
+                    ctx.cache.invalidate_host(Reg::Rdx);
+                }
             }
             (0b01000, _) => {
                 // SSHL (u=0) / USHL (u=1): shift amount from rm lane (signed).

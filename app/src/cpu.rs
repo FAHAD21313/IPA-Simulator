@@ -1907,13 +1907,20 @@ impl Interpreter {
                         (0b01100, true) => x.max(y),
                         (0b01101, false) => sx(x).min(sx(y)) as u64,
                         (0b01101, true) => x.min(y),
-                        (0b01110, false) => {
-                            let v = (sx(x) - sx(y)).abs();
-                            sat_s(v)
-                        }
+                        // SABD: full unsigned element-width absolute
+                        // difference (no saturation of the difference).
+                        (0b01110, false) => (sx(x) - sx(y)).abs() as u64,
                         (0b01110, true) => x.abs_diff(y),
-                        (0b01111, false) => d.wrapping_add(sat_s((sx(x) - sx(y)).abs())),
-                        (0b01111, true) => d.wrapping_add(x.abs_diff(y)),
+                        // SABA: saturating signed accumulate of the diff.
+                        (0b01111, false) => {
+                            let temp = (sx(x) - sx(y)).abs();
+                            let max = (1i128 << (esize - 1)) - 1;
+                            (sx(d) + temp).min(max) as u64
+                        }
+                        // UABA: saturating unsigned accumulate.
+                        (0b01111, true) => {
+                            ((d as u128 + x.abs_diff(y) as u128).min(mask128)) as u64
+                        }
                         (0b10110, false) => {
                             let v = (sx(x) * sx(y)) << 1;
                             sat_s(v >> esize)
@@ -5591,5 +5598,58 @@ mod tests {
         let w = [ext_bits23, synth::ret()];
         let out = run_words(&w);
         assert_eq!(out.stop_reason, TraceStop::UnsupportedInstruction);
+    }
+
+    #[test]
+    fn sabd_uabd_saba_uaba_extremes_interpreter() {
+        use crate::arm64::synth;
+        use crate::macho::MachO;
+        fn w3(u: bool, opcode: u32, rm: u32, rn: u32, rd: u32) -> u32 {
+            (1 << 30)
+                | (u32::from(u) << 29)
+                | (0b01110 << 24)
+                | (1 << 21)
+                | (rm << 16)
+                | (opcode << 11)
+                | (1 << 10)
+                | (rn << 5)
+                | rd
+        }
+        let p16 = |a: [u8; 16]| u128::from_le_bytes(a);
+        let words = [
+            w3(false, 0b01110, 1, 0, 2),
+            w3(true, 0b01110, 1, 0, 3),
+            w3(false, 0b01111, 1, 0, 4),
+            w3(true, 0b01111, 1, 0, 5),
+            synth::ret(),
+        ];
+        let macho = MachO::parse(crate::translator::bench::synth_macho(&words), "synth")
+            .expect("synth macho");
+        let entry = macho.entry_point();
+        let image = crate::loader::load_images(&macho, "synth", &[]).expect("load synth");
+        let mut interp = Interpreter::new(image, entry, None);
+        interp.vec_regs[0] = p16([
+            0x80, 0x7F, 0x80, 10, 0, 100, 0xFF, 1, 0, 0, 0, 0, 0, 0, 0, 0,
+        ]);
+        interp.vec_regs[1] = p16([0x7F, 0x80, 100, 200, 0, 100, 1, 1, 0, 0, 0, 0, 0, 0, 0, 0]);
+        interp.vec_regs[4] = p16([100, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]);
+        interp.vec_regs[5] = p16([200, 10, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]);
+        let _ = interp.run_trace(10000);
+        assert_eq!(
+            interp.vec_regs[2],
+            p16([255, 255, 228, 66, 0, 0, 2, 0, 0, 0, 0, 0, 0, 0, 0, 0])
+        );
+        assert_eq!(
+            interp.vec_regs[3],
+            p16([1, 1, 28, 190, 0, 0, 254, 0, 0, 0, 0, 0, 0, 0, 0, 0])
+        );
+        assert_eq!(
+            interp.vec_regs[4],
+            p16([127, 127, 127, 66, 0, 0, 2, 0, 0, 0, 0, 0, 0, 0, 0, 0])
+        );
+        assert_eq!(
+            interp.vec_regs[5],
+            p16([201, 11, 28, 190, 0, 0, 254, 0, 0, 0, 0, 0, 0, 0, 0, 0])
+        );
     }
 }

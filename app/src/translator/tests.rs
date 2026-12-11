@@ -1063,3 +1063,65 @@ fn translated_block_preserves_callee_saved_xmm() {
     }
     assert_eq!(out, sent);
 }
+
+#[test]
+fn sabd_uabd_saba_uaba_extremes() {
+    // Cycle-20: 8-bit lanes. SABD must not saturate the difference
+    // (-128 vs 127 -> 0xFF); UABD must actually subtract;
+    // SABA/UABA saturate the ACCUMULATION only.
+    fn w3(q: bool, u: bool, size: u32, opcode: u32, rm: u32, rn: u32, rd: u32) -> u32 {
+        (u32::from(q) << 30)
+            | (u32::from(u) << 29)
+            | (0b01110 << 24)
+            | (size << 22)
+            | (1 << 21)
+            | (rm << 16)
+            | (opcode << 11)
+            | (1 << 10)
+            | (rn << 5)
+            | rd
+    }
+    let p16 = |a: [u8; 16]| u128::from_le_bytes(a);
+    let sabd = w3(true, false, 0, 0b01110, 1, 0, 2);
+    let uabd = w3(true, true, 0, 0b01110, 1, 0, 3);
+    let saba = w3(true, false, 0, 0b01111, 1, 0, 4);
+    let uaba = w3(true, true, 0, 0b01111, 1, 0, 5);
+    let words = [sabd, uabd, saba, uaba, synth::ret()];
+    let mut st = GuestState::default();
+    // Rn lanes (signed): -128, 127, -128, 10, 0, 100, -1, 1, then zeros
+    st.v[0] = p16([
+        0x80, 0x7F, 0x80, 10, 0, 100, 0xFF, 1, 0, 0, 0, 0, 0, 0, 0, 0,
+    ]);
+    // Rm lanes: 127, -128, 100, 200-as-u8, 0, 100, 1, 1, ...
+    st.v[1] = p16([0x7F, 0x80, 100, 200, 0, 100, 1, 1, 0, 0, 0, 0, 0, 0, 0, 0]);
+    // Accumulator for SABA (v4 preset via Rd load) / UABA (v5):
+    // SABA lane0 acc=100 -> +255 saturates to 127. UABA lane0
+    // acc=200, |10-200|=190 -> 390 saturates to 255.
+    st.v[4] = p16([100, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]);
+    st.v[5] = p16([200, 10, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]);
+    let mut mem = fresh_mem();
+    run(&words, &mut st, &mut mem);
+    // SABD: |−128−127|=255, |127−(−128)|=255, |−128−100|=228,
+    // |10−(−56)|=66, 0, 0, |−1−1|=2, 0
+    assert_eq!(
+        st.v[2],
+        p16([255, 255, 228, 66, 0, 0, 2, 0, 0, 0, 0, 0, 0, 0, 0, 0])
+    );
+    // UABD: |128−127|=1 (unsigned bytes 0x80 vs 0x7F), |127−128|=1,
+    // |128−100|=28, |10−200|=190, 0, 0, |255−1|=254, 0
+    assert_eq!(
+        st.v[3],
+        p16([1, 1, 28, 190, 0, 0, 254, 0, 0, 0, 0, 0, 0, 0, 0, 0])
+    );
+    // SABA: lane0 saturates 100+255 -> 127; lane1: 0+255 -> 127;
+    // lane2: 0+228 -> 127; lane3: 0+66 -> 66
+    assert_eq!(
+        st.v[4],
+        p16([127, 127, 127, 66, 0, 0, 2, 0, 0, 0, 0, 0, 0, 0, 0, 0])
+    );
+    // UABA: lane0: 200+|128-127|=201; lane1: 10+1=11; lane3: 0+190
+    assert_eq!(
+        st.v[5],
+        p16([201, 11, 28, 190, 0, 0, 254, 0, 0, 0, 0, 0, 0, 0, 0, 0])
+    );
+}
