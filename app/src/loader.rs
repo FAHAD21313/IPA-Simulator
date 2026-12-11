@@ -843,6 +843,9 @@ pub struct LoadedImage {
     /// Raw Assets.car bytes of the bundle (set by the host after
     /// loading; used for named-color resolution).
     pub assets_car: Vec<u8>,
+    /// Darwin `__error()` cell: address of the modelled errno
+    /// word (lazily allocated, zero-initialised).
+    errno_cell: u64,
     user_defaults_singleton: Option<u64>,
     tlv_storage: BTreeMap<u64, u64>,
     malloc_sizes: BTreeMap<u64, u64>,
@@ -1290,6 +1293,7 @@ pub fn load_images(
         window_scene: BTreeMap::new(),
         config_delegate_class: BTreeMap::new(),
         assets_car: Vec::new(),
+        errno_cell: 0,
         user_defaults_singleton: None,
         tlv_storage: BTreeMap::new(),
         malloc_sizes: BTreeMap::new(),
@@ -2033,9 +2037,12 @@ impl LoadedImage {
         Some(class)
     }
 
-    fn class_name(&self, class_va: u64) -> Option<String> {
-        let isa = self.memory.read_u64(class_va).ok()?;
-        if isa == 0 {
+    fn class_name(&self, object: u64) -> Option<String> {
+        // `object` may be an instance, a class, or a metaclass: the
+        // isa word leads to a class/metaclass whose rw data carries
+        // the name at +24 (metaclass rw name = class name).
+        let class_va = self.memory.read_u64(object).ok()?;
+        if class_va == 0 {
             return None;
         }
         let data_bits = self.memory.read_u64(class_va + 32).ok()?;
@@ -2220,6 +2227,55 @@ impl LoadedImage {
         self.memory.write_u64(array + 32, word0).ok();
         self.memory.write_u64(array + 40, word1).ok();
         Some(array)
+    }
+
+    /// `__error()`: Darwin errno accessor; returns the address of
+    /// the single modelled errno cell (allocated once).
+    pub fn errno_ptr(&mut self) -> u64 {
+        if self.errno_cell == 0 {
+            self.errno_cell = self.alloc(8, 8).unwrap_or(0);
+        }
+        self.errno_cell
+    }
+
+    /// `strerror_r(errnum, buf, buflen)`: XSI variant; writes the
+    /// Darwin strerror text for `errnum` into `buf` and returns 0,
+    /// or ERANGE (34) when the buffer is too small (truncated text
+    /// still written, NUL-terminated when buflen > 0).
+    pub fn strerror_r(&mut self, errnum: u64, buf: u64, buflen: u64) -> u64 {
+        let text: String = match errnum {
+            0 => "Undefined error: 0".to_string(),
+            1 => "Operation not permitted".to_string(),
+            2 => "No such file or directory".to_string(),
+            3 => "No such process".to_string(),
+            4 => "Interrupted system call".to_string(),
+            5 => "Input/output error".to_string(),
+            6 => "Device not configured".to_string(),
+            9 => "Bad file descriptor".to_string(),
+            11 => "Resource temporarily unavailable".to_string(),
+            12 => "Cannot allocate memory".to_string(),
+            13 => "Permission denied".to_string(),
+            17 => "File exists".to_string(),
+            20 => "Not a directory".to_string(),
+            21 => "Is a directory".to_string(),
+            22 => "Invalid argument".to_string(),
+            28 => "No space left on device".to_string(),
+            30 => "Read-only file system".to_string(),
+            34 => "Result too large".to_string(),
+            36 => "File name too long".to_string(),
+            39 => "Directory not empty".to_string(),
+            40 => "Too many levels of symbolic links".to_string(),
+            other => format!("Unknown error: {other}"),
+        };
+        if buf == 0 || buflen == 0 {
+            return 34;
+        }
+        let bytes = text.as_bytes();
+        let cap = (buflen as usize).saturating_sub(1);
+        let n = bytes.len().min(cap);
+        self.memory.write_bytes(buf, &bytes[..n]).ok();
+        self.memory.write_bytes(buf + n as u64, &[0]).ok();
+        if bytes.len() > cap { 34 } else { 0 }
     }
 
     /// `__tlv_bootstrap(descriptor)`: dyld TLS bootstrap. Allocate
@@ -3666,7 +3722,7 @@ impl LoadedImage {
     /// `_StringGuts.grow(additionalCapacity)`: reallocate the
     /// string's storage to hold `count + additional` code units,
     /// preserving contents and count (Swift 6.0.3 layout at the
-    /// inout struct pointer in x8). The new storage uses the
+    /// inout struct pointer in x20). The new storage uses the
     /// immortal-literal encoding (bytes at masked-address + 32).
     pub fn string_guts_grow(&mut self, struct_ptr: u64, additional: u64) {
         if struct_ptr == 0 {
@@ -3873,11 +3929,19 @@ impl LoadedImage {
         }
         let (sec, nsec): (i64, u64) = match clk {
             0 => self.wall_clock(),
-            1..=7 => {
+            // Darwin clock ids 1..=8 (VIRTUAL, PROF, MONOTONIC,
+            // UPTIME_RAW, MONOTONIC_RAW, MONOTONIC_RAW_APPROX,
+            // PROCESS_CPUTIME_ID, THREAD_CPUTIME_ID): monotonic
+            // family in this single-threaded model.
+            1..=8 => {
                 let ns = self.mach_time_ns();
                 ((ns / 1_000_000_000) as i64, ns % 1_000_000_000)
             }
-            _ => return u64::MAX,
+            _ => {
+                let cell = self.errno_ptr();
+                self.memory.write_u64(cell, 22).ok(); // EINVAL
+                return u64::MAX;
+            }
         };
         self.memory.write_u64(tp, sec as u64).ok();
         self.memory.write_u64(tp + 8, nsec).ok();
@@ -4362,6 +4426,25 @@ impl LoadedImage {
             }
             "bytes" if self.class_name(receiver).as_deref() == Some("NSData") => {
                 self.memory.read_u64(receiver + 16).unwrap_or(0)
+            }
+            "initWithData:" if self.class_name(receiver).as_deref() == Some("NSData") => {
+                // NSData initWithData:: copy bytes+length from the
+                // argument modelled NSData ({isa, refcount, bytes*,
+                // len} layout) into this fresh instance.
+                if arg2 != 0 {
+                    let len = self.memory.read_u64(arg2 + 24).unwrap_or(0);
+                    let src = self.memory.read_u64(arg2 + 16).unwrap_or(0);
+                    if len <= 1_048_576
+                        && src != 0
+                        && let Ok(bytes) = self.memory.read_bytes(src, len as usize)
+                        && let Some(buffer) = self.alloc(len.max(1), 8)
+                    {
+                        self.memory.write_bytes(buffer, &bytes).ok();
+                        self.memory.write_u64(receiver + 16, buffer).ok();
+                        self.memory.write_u64(receiver + 24, len).ok();
+                    }
+                }
+                receiver
             }
             "initWithBytes:length:encoding:" | "initWithBytes:length:" => {
                 // NSString initWithBytes (UTF-8 encoding 4): copy the

@@ -235,6 +235,27 @@ fn branch_cond_not_taken_falls_through() {
 }
 
 #[test]
+fn csinc_true_branch_is_rn_false_branch_is_rm_plus_one() {
+    // CSINC (op=0, op2=1): cond ? Rn : Rm+1 (ARM pseudocode).
+    // Regression: both backends previously swapped the operands
+    // (and the translator dropped the increment), corrupting
+    // std::time::Timespec::new validation in the guest.
+    for (cmp_imm, want) in [(20u32, 10u64), (19u32, 21u64)] {
+        let words = [
+            synth::movz(true, 10, 0, 0),
+            synth::movz(true, 20, 0, 1),
+            synth::add_sub_imm(true, true, true, cmp_imm, false, 1, 31), // cmp x1,#imm
+            synth::csel(true, 0, 1, 1, 0, 0, 2),                         // csinc x2,x0,x1,eq
+            synth::ret(),
+        ];
+        let mut st = GuestState::default();
+        let mut mem = fresh_mem();
+        run(&words, &mut st, &mut mem);
+        assert_eq!(st.x[2], want, "cmp_imm={cmp_imm}");
+    }
+}
+
+#[test]
 fn csel_selects_on_condition() {
     let words = [
         synth::movz(true, 10, 0, 0),

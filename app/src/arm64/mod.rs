@@ -1092,6 +1092,12 @@ pub fn decode(word: u32) -> Result<Decoded, DecodeError> {
         return Ok(Decoded::Hint);
     }
 
+    // Barrier space (DMB/DSB/ISB, CRn=0011): also lowered as nop in the
+    // single-threaded model (no other thread can observe ordering).
+    if word & 0xFFFF_F01F == 0xD503_301F {
+        return Ok(Decoded::Hint);
+    }
+
     // Load/store pair (GPR): opc 101 V=0 mode L imm7 Rt2 Rn Rt
     if word & 0x3E00_0000 == 0x2800_0000 {
         let opc = (word >> 30) & 0x3;
@@ -1584,6 +1590,16 @@ mod tests {
     fn reserved_movwide_hw_rejected_for_32bit() {
         let w = synth::movz(false, 1, 2, 0);
         assert!(matches!(decode(w), Err(DecodeError::Reserved { .. })));
+    }
+
+    #[test]
+    fn barrier_instructions_decode_as_hint() {
+        // DMB ISHLD / DSB ISH / ISB: barrier space (CRn=0011) must
+        // decode as Hint (lowered as nop in the single-threaded
+        // model), not as Unsupported.
+        assert_eq!(decode(0xD503_39BF).unwrap(), Decoded::Hint); // dmb ishld
+        assert_eq!(decode(0xD503_3B9F).unwrap(), Decoded::Hint); // dsb ish
+        assert_eq!(decode(0xD503_30FF).unwrap(), Decoded::Hint); // isb
     }
 
     #[test]

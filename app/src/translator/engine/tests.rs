@@ -1127,6 +1127,72 @@ fn device_profile_identity_and_window() {
 /// contents/count, and `String.append` concatenates through the
 /// Swift 6 pair encoding (scene-connect string building).
 #[test]
+fn init_with_data_copies_bytes_and_length() {
+    // Regression: NSData initWithData: fell through to the generic
+    // init arm, leaving the receiver empty; Rust core init then
+    // deserialized an empty config. It must copy bytes+length from
+    // the argument modelled NSData into an independent buffer.
+    let (mut image, _entry) = image_from_words(&[synth::ret()]);
+    let isa = image.external_class("NSData").expect("NSData class");
+    let make_nsdata = |image: &mut LoadedImage, bytes: &[u8]| -> u64 {
+        let buf = image.host_malloc(bytes.len().max(1) as u64);
+        image.memory.write_bytes(buf, bytes).expect("buf");
+        let obj = image.host_malloc(32);
+        image.memory.write_u64(obj, isa).expect("isa");
+        image.memory.write_u64(obj + 16, buf).expect("bytes ptr");
+        image
+            .memory
+            .write_u64(obj + 24, bytes.len() as u64)
+            .expect("len");
+        obj
+    };
+    let src = make_nsdata(&mut image, b"hello-config");
+    let dst = make_nsdata(&mut image, b"");
+    let name_ptr = image.host_malloc(32);
+    image
+        .memory
+        .write_bytes(name_ptr, b"initWithData:\0")
+        .expect("sel name");
+    let sel = image.sel_register_name(name_ptr);
+    let ret = image.objc_msg_send(dst, sel, false, [0.0; 4], 0, src, 0, 0, 0);
+    assert_eq!(ret, dst);
+    assert_eq!(image.memory.read_u64(dst + 24).expect("dst len"), 12);
+    let dst_buf = image.memory.read_u64(dst + 16).expect("dst buf");
+    assert_ne!(dst_buf, image.memory.read_u64(src + 16).expect("src buf"));
+    let copied = image.memory.read_bytes(dst_buf, 12).expect("dst bytes");
+    assert_eq!(copied, b"hello-config");
+    // Independent copy: mutating the source afterwards does not
+    // affect the destination.
+    let src_buf = image.memory.read_u64(src + 16).expect("src buf");
+    image
+        .memory
+        .write_bytes(src_buf, b"HELLO-CONFIG")
+        .expect("mutate");
+    let copied2 = image.memory.read_bytes(dst_buf, 12).expect("dst bytes2");
+    assert_eq!(copied2, b"hello-config");
+}
+
+#[test]
+fn clock_gettime_accepts_darwin_monotonic_ids() {
+    // Regression: Darwin CLOCK_THREAD_CPUTIME_ID (8) returned -1,
+    // making Rust std's Timespec::new unwrap panic. Valid ids
+    // 0..=8 write a valid {sec>=0, 0<=nsec<1e9} timespec; unknown
+    // ids fail with errno EINVAL (22).
+    let (mut image, _entry) = image_from_words(&[synth::ret()]);
+    let tp = image.host_malloc(16);
+    for clk in [0u64, 3, 8] {
+        assert_eq!(image.write_timespec(clk, tp), 0, "clk={clk}");
+        let sec = image.memory.read_u64(tp).expect("sec") as i64;
+        let nsec = image.memory.read_u64(tp + 8).expect("nsec");
+        assert!(sec >= 0, "clk={clk} sec={sec}");
+        assert!(nsec < 1_000_000_000, "clk={clk} nsec={nsec}");
+    }
+    assert_eq!(image.write_timespec(99, tp), u64::MAX);
+    let cell = image.errno_ptr();
+    assert_eq!(image.memory.read_u64(cell).expect("errno"), 22);
+}
+
+#[test]
 fn string_append_and_grow() {
     let (mut image, _entry) = image_from_words(&[synth::ret()]);
     let src = image.host_malloc(16);

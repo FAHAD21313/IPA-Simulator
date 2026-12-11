@@ -997,3 +997,60 @@ CFRunLoop/DispatchQueue.main/safeAreaInsets documentation).
   zero `todo!`/`unimplemented!`, all TEMP trap diagnostics
   stripped.
 
+## Cycle 11 - tracing the core-initialization failure to its root causes
+
+- Recovered the guest's actual error by trapping the catch
+  block's `String.append` (inout self is in x20, not x8 - see
+  below): `Core initialization failed with error: Other
+  error: System language is required`. The embedded
+  stremio-core version was identified from guest cargo
+  checkout paths as v0.69.2 (commit `087dbe0...`, apple-
+  upstream); `EnvError::Other` formats exactly that string.
+- Root-cause chain for the language error: the Swift config
+  (machine `arm64`, language `en-US`, OS 27.2.0 - all correct)
+  was bridged to `NSData` correctly, but modelled
+  `initWithData:` fell through to the generic init arm and
+  produced an EMPTY `NSData`, so Rust deserialized an empty
+  config and reported the language missing. Two modelled
+  bugs compounded it: `class_name` never dereferenced the
+  isa word (all instance class guards, including `NSData`
+  length/bytes, were dead), and `initWithData:` had no arm
+  at all. Both fixed; `initWithData:` now copies bytes+len.
+- `_objc_msgSendSuper2` semantics fixed in both backends per
+  Apple objc4 (`objc-msg-arm.s`): Super searches from
+  super->class inclusive, Super2 starts at
+  super->class->superclass. This was the proximate cause of
+  the cycle-10 trap (the error VC's `super.init` found its
+  own unimplemented-initializer IMP).
+- `String.append` / `_StringGuts.grow` inout-self pointer is
+  x20 (proven at guest call sites; cycle-10 used x8 and
+  silently no-oped). Both backends corrected.
+- CSINC semantics fixed in translator lowering and
+  interpreter (ARM pseudocode: `cond ? Rn : Rm+1`); both had
+  swapped operands (translator also dropped the increment).
+  This corrupted Rust std `Timespec::new` validation once
+  `clock_gettime` started succeeding.
+- Modelled `__error` (persistent errno cell, `EINVAL` set on
+  unknown clock ids) and `_strerror_r` (Darwin texts);
+  `clock_gettime` accepts Darwin ids 0..=8 (guest std passes
+  8); DMB/DSB/ISB decode as Hint in translator and
+  interpreter; interpreter logical-shifted-register mask
+  fixed (`0x1F00_0000`) so ROR/ASR forms execute.
+- Result: the core-initialization error path is cleared -
+  no `TRAPERR`, no ErrorVC construction. Execution proceeds
+  through Rust core init into std thread machinery and ends
+  at a guest memory fault in Thread-clone code (pc
+  0x100b4cac0) where a struct field overwritten with a
+  `tv_nsec` value is dereferenced as a pointer under modelled
+  stack/TLS history. Native and interpreter agree exactly
+  (56,723 calls, same fault pc, `fallback_count 0`). The
+  first genuine guest frame is still pending; the next
+  investigation is the modelled stack/TLS history divergence
+  in std thread creation. `__Unwind_RaiseException` remains
+  an explicit loud failure when reached.
+- Gates: `cargo fmt --check`, `cargo clippy --all-targets
+  -- -D warnings`, `cargo test` 101/101 (new barrier-decode,
+  CSINC translator+interpreter, `initWithData:` copy, and
+  clock-id regressions), no new `unsafe`, zero
+  `todo!`/`unimplemented!`, all TEMP traps stripped.
+

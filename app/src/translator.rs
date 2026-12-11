@@ -826,7 +826,9 @@ fn translate_instr(
             match kind {
                 CselKind::Sel => load_guest_c(buf, &mut ctx.cache, Reg::Rax, rm, false),
                 CselKind::Inc => {
-                    load_guest_c(buf, &mut ctx.cache, Reg::Rax, rn, false);
+                    // CSINC false-branch: Rm + 1 (ARM pseudocode:
+                    // cond ? Rn : Rm+1).
+                    load_guest_c(buf, &mut ctx.cache, Reg::Rax, rm, false);
                     buf.alu_imm(AluOp::Add, Reg::Rax, 1, size(sf));
                 }
                 CselKind::Inv => {
@@ -845,7 +847,8 @@ fn translate_instr(
                 CselKind::Sel | CselKind::Inv | CselKind::Neg => {
                     load_guest_c(buf, &mut ctx.cache, Reg::Rax, rn, false)
                 }
-                CselKind::Inc => load_guest_c(buf, &mut ctx.cache, Reg::Rax, rm, false),
+                // CSINC true-branch: Rn (no increment).
+                CselKind::Inc => load_guest_c(buf, &mut ctx.cache, Reg::Rax, rn, false),
             }
             buf.mark_label(done_label);
             if !sf {

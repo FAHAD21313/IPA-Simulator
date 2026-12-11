@@ -926,6 +926,8 @@ impl DynEngine {
         let (a, b, c) = (state.x[0], state.x[1], state.x[2]);
         let img = &mut self.ctx.image;
         let result: u64 = match symbol {
+            "___error" => img.errno_ptr(),
+            "_strerror_r" => img.strerror_r(a, b, c),
             "_exit" => return ImportAction::Exit((a & 0xFF) as i32),
             "_abort" => return ImportAction::Exit(134),
             // Minimal libc++ iostream model for guest-owned stream
@@ -1400,7 +1402,17 @@ impl DynEngine {
                 // Super dispatch: receiver/class from the objc_super
                 // struct in x0; guest IMPs run first when present.
                 let sup_obj = img.memory.read_u64(a).unwrap_or(0);
-                let sup_cls = img.memory.read_u64(a + 8).unwrap_or(0);
+                let super_field = img.memory.read_u64(a + 8).unwrap_or(0);
+                // Apple objc4 (objc-msg-arm.s): _objc_msgSendSuper
+                // searches from super->class inclusive, while
+                // _objc_msgSendSuper2's field is the SUBCLASS of the
+                // class to search - lookup starts at
+                // super->class->superclass.
+                let sup_cls = if symbol == "_objc_msgSendSuper2" {
+                    img.memory.read_u64(super_field + 8).unwrap_or(0)
+                } else {
+                    super_field
+                };
                 if let Some(sel_name) = img.memory.read_cstring(b)
                     && sup_cls != 0
                     && let Some((imp, _sel)) = img.find_imp(sup_cls, &sel_name)
@@ -1489,11 +1501,11 @@ impl DynEngine {
             "_swift_bridgeObjectRetain_n" => a,
             "_swift_getObjectType" => img.swift_get_object_type(a),
             "_$sSS6appendyySSF" => {
-                img.string_append(state.x[8], a, b);
+                img.string_append(state.x[20], a, b);
                 0
             }
             "_$ss11_StringGutsV4growyySiF" => {
-                img.string_guts_grow(state.x[8], a);
+                img.string_guts_grow(state.x[20], a);
                 0
             }
             "_swift_once" => {

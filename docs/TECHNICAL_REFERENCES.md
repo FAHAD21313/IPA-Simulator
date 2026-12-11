@@ -158,6 +158,41 @@ not simulated capabilities.
   in `IMPLEMENTATION_REPORT.md` on the exact payload base
   still being backlog.
 
+## Cycle 11 references
+
+- Apple objc4 `runtime/Messengers.subproj/objc-msg-arm.s`
+  (opensource-apple mirror): `_objc_msgSendSuper` searches
+  from `super->class` inclusive ("the class to search"), while
+  `_objc_msgSendSuper2` first loads `super->class->superclass`
+  ("SUBCLASS of the class to search") before lookup.
+- ARM A-profile A64 ISA (CSINC): pseudocode
+  `if ConditionHolds(cond) then result = X[n] else result =
+  X[m] + 1` (the increment is on the FALSE branch only).
+- Swift stdlib `AssertCommon.swift`: `_unimplementedInitializer`
+  prints "when an unimplemented initializer gets called by the
+  Objective-C runtime" via
+  `_swift_stdlib_reportUnimplementedInitializer` then traps.
+- Apple Developer Documentation (JSON endpoints):
+  `uikit/uiviewcontroller/init(nibname:bundle:)` (designated
+  initializer; storyboards use init(coder:) instead).
+- stremio-core v0.69.2 (embedded commit
+  `087dbe0f504c9f37db5002894cd4270ec6dbcbad`, "Merge v0.69.2
+  into apple-upstream", recovered from guest cargo-checkout
+  paths): `src/runtime/env.rs` (`EnvError::Other` message
+  format `Other error: {message}`), `src/models/ctx/error.rs`,
+  `src/types/profile/settings.rs`.
+- Rust std `library/std/src/sys/pal/unix/time.rs`
+  (nightly-aarch64-apple-darwin toolchain in guest):
+  `Timespec::now` unwraps `cvt(clock_gettime(...))` then
+  `Timespec::new(tv_sec, tv_nsec).unwrap()`; `Timespec::new`
+  Apple compensation and `InvalidData "invalid timestamp"`.
+- Darwin/libSystem: `__error()` errno cell, `strerror_r`
+  XSI semantics, clock ids 0..=8 (`sys/time.h`:
+  REALTIME/VIRTUAL/PROF/MONOTONIC/UPTIME_RAW/
+  MONOTONIC_RAW/MONOTONIC_RAW_APPROX/PROCESS_CPUTIME_ID/
+  THREAD_CPUTIME_ID), barrier encodings DMB/DSB/ISB
+  (CRn=0011 hint space).
+
 ## Earlier cycles (still load-bearing)
 
 - Swift 6.0.3 `Metadata.h`/`ProtocolConformance.cpp` (witness

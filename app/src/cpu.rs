@@ -2138,6 +2138,12 @@ impl Interpreter {
             return Ok(());
         }
 
+        // Barrier space (DMB/DSB/ISB): no-ops in the single-threaded
+        // model (no other thread can observe ordering).
+        if word & 0xFFFF_F01F == 0xD503_301F {
+            return Ok(());
+        }
+
         // Advanced SIMD miscellaneous (unary): REV/CNT/CLS/CLZ/ABS/
         // NEG/saturating abs-neg, SADDLP/UADALP pairwise-long,
         // narrowing/widening shifts, and vector float conversions,
@@ -2960,11 +2966,8 @@ impl Interpreter {
                     }
                 }
                 (0, true) => {
-                    if taken {
-                        b
-                    } else {
-                        a.wrapping_add(1)
-                    }
+                    // CSINC: cond ? Rn : Rm+1 (ARM pseudocode).
+                    if taken { a } else { b.wrapping_add(1) }
                 }
                 (1, false) => {
                     if taken {
@@ -3096,7 +3099,7 @@ impl Interpreter {
 
         // Logical shifted register (AND/ORR/EOR/ANDS, MOV reg via ORR).
         // Encoding bits 28:23 are 010100 (e.g. ORR X = 0xAA00_0000).
-        if word & 0x1F80_0000 == 0x0A00_0000 {
+        if word & 0x1F00_0000 == 0x0A00_0000 {
             let sf = word >> 31 == 1;
             let opc = (word >> 29) & 0x3;
             let shift_type = (word >> 22) & 0x3;
@@ -3531,10 +3534,17 @@ impl CpuBackend for Interpreter {
                             // through to the general modelled arm.
                             let is_super = action_symbol != "_objc_msgSend";
                             let (recv_obj, recv_cls) = if is_super {
-                                (
-                                    self.image.memory.read_u64(regs[0]).unwrap_or(0),
-                                    self.image.memory.read_u64(regs[0] + 8).unwrap_or(0),
-                                )
+                                // _objc_msgSendSuper2: super->class is
+                                // the SUBCLASS of the class to search
+                                // (Apple objc4 objc-msg-arm.s); step to
+                                // its superclass before lookup.
+                                let field = self.image.memory.read_u64(regs[0] + 8).unwrap_or(0);
+                                let cls = if action_symbol == "_objc_msgSendSuper2" {
+                                    self.image.memory.read_u64(field + 8).unwrap_or(0)
+                                } else {
+                                    field
+                                };
+                                (self.image.memory.read_u64(regs[0]).unwrap_or(0), cls)
                             } else {
                                 (regs[0], self.image.memory.read_u64(regs[0]).unwrap_or(0))
                             };
@@ -4001,12 +4011,16 @@ impl CpuBackend for Interpreter {
                                 "_swift_getObjectType" => {
                                     Some(self.image.swift_get_object_type(regs[0]))
                                 }
+                                "___error" => Some(self.image.errno_ptr()),
+                                "_strerror_r" => {
+                                    Some(self.image.strerror_r(regs[0], regs[1], regs[2]))
+                                }
                                 "_$sSS6appendyySSF" => {
-                                    self.image.string_append(self.x[8], regs[0], regs[1]);
+                                    self.image.string_append(self.x[20], regs[0], regs[1]);
                                     Some(0)
                                 }
                                 "_$ss11_StringGutsV4growyySiF" => {
-                                    self.image.string_guts_grow(self.x[8], regs[0]);
+                                    self.image.string_guts_grow(self.x[20], regs[0]);
                                     Some(0)
                                 }
                                 "_swift_dynamicCastClassUnconditional" => Some(
@@ -4973,6 +4987,30 @@ mod tests {
             ReturnPolicy::Implemented
         );
         assert_eq!(return_policy_for("_hello_external"), ReturnPolicy::Zero);
+    }
+
+    #[test]
+    fn csinc_semantics_match_arm_pseudocode() {
+        // CSINC: cond ? Rn : Rm+1. Regression: the interpreter
+        // previously swapped the operands.
+        use crate::arm64::synth;
+        use crate::macho::MachO;
+        for (cmp_imm, want) in [(20u32, 10u64), (19u32, 21u64)] {
+            let words = [
+                synth::movz(true, 10, 0, 0),
+                synth::movz(true, 20, 0, 1),
+                synth::add_sub_imm(true, true, true, cmp_imm, false, 1, 31),
+                synth::csel(true, 0, 1, 1, 0, 0, 2), // csinc x2,x0,x1,eq
+                synth::ret(),
+            ];
+            let macho = MachO::parse(crate::translator::bench::synth_macho(&words), "synth")
+                .expect("synth macho");
+            let entry = macho.entry_point();
+            let image = crate::loader::load_images(&macho, "synth", &[]).expect("load synth");
+            let mut interp = Interpreter::new(image, entry, None);
+            let _ = interp.run_trace(10);
+            assert_eq!(interp.x[2], want, "cmp_imm={cmp_imm}");
+        }
     }
 
     #[test]
