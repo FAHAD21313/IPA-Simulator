@@ -5,15 +5,15 @@
 //! a translated block is a native function
 //! `extern "system" fn(state: *mut GuestState, mem_base: *const u8, mem_va: u64) -> u64`
 //! (SysV: rdi/rsi/rdx; Win64: rcx/rdx/r8 — the prologue moves the argument
-//! registers into callee-saved `rbx`/`r12`/`r13`, which it preserves).
+//! registers into callee-saved `rbx`/`r12`/`r13`, which it preserves, and
+//! saves/restores callee-saved `xmm6`–`xmm15` around the body because the
+//! FP/SIMD lowering uses the whole XMM file as scratch).
 //! Guest registers live in [`GuestState`]; the baseline lowering loads
 //! operands into host scratch registers (`rax`/`rcx`/`rdx`/`r8`–`r11`,
 //! all caller-saved and clobberable under the internal convention) per
 //! instruction — no interpreter calls are emitted, ever. Guest memory
-//! accesses are translated as `mem_base + (guest_va - mem_va)` and are
-//! unchecked in native code: the caller guarantees every access lies
-//! inside `[mem_va, mem_va + mem_len)` (the slice's documented invariant;
-//! fault-recovery mapping is the fast-engine milestone).
+//! accesses are translated as `mem_base + (guest_va - mem_va)`; in engine
+//! mode every access is bounds-checked against `[mem_va, mem_va + mem_len)`.
 //!
 //! Returns: guest `x0` in `rax`. Side effect on exit: `state.pc` is the
 //! guest return address (RET) or the block end PC (fallthrough/branch-to-end).
@@ -76,6 +76,8 @@ pub struct GuestInstr {
     pub word: u32,
 }
 
+// SAFETY: only called with pointers to generated code whose signature
+// matches this type; callers uphold the state/mem contract.
 type NativeFn = unsafe extern "system" fn(*mut GuestState, *const u8, u64, u64) -> u64;
 
 /// Engine exit codes returned in rax by engine-mode blocks.
@@ -127,9 +129,12 @@ impl LowerCtx {
     pub(super) fn flush_flags(&mut self, buf: &mut CodeBuffer) {
         if let Some(invert) = self.flags_pending.take() {
             emit_capture_flags(buf, invert);
-            // Capture uses rcx/rdx as temps (rax is preserved).
+            // Capture uses rcx/rdx/r8/r9/r10 as temps (rax is preserved).
             self.cache.invalidate_host(Reg::Rcx);
             self.cache.invalidate_host(Reg::Rdx);
+            self.cache.invalidate_host(Reg::R8);
+            self.cache.invalidate_host(Reg::R9);
+            self.cache.invalidate_host(Reg::R10);
         }
     }
 
@@ -315,6 +320,9 @@ pub(super) fn lower_block_inner(
         buf.mov_reg(MEM_BASE, Operand::Reg(Reg::Rsi), OpSize::Q);
         buf.mov_reg(MEM_VA, Operand::Reg(Reg::Rdx), OpSize::Q);
     }
+    // Preserve callee-saved XMM6..XMM15 (see module contract): the body
+    // may use the whole XMM file as scratch.
+    emit_xmm_saves(&mut buf);
     let entry_disp = buf.len();
     if mode == LowerMode::Engine {
         // Budget gate at the post-prologue entry: chained edges and
@@ -386,6 +394,7 @@ fn emit_return_x0(buf: &mut CodeBuffer) {
         Operand::Mem(Mem::new(STATE, x_disp(0))),
         OpSize::Q,
     );
+    emit_xmm_restores(buf);
     buf.pop_reg(MEM_VA);
     buf.pop_reg(MEM_BASE);
     buf.pop_reg(STATE);
@@ -465,7 +474,9 @@ fn translate_instr(
     };
     // FP/SIMD arms use GPR scratch registers (rax/rcx/rdx/r8) as temps
     // for immediates, masks and lane staging; any cached guest-register
-    // residency in those registers is invalid across them.
+    // residency in those registers is invalid across them. This must
+    // cover every FP/SIMD arm with GPR scratch usage (Dp2/Dp3/Compare
+    // included): a missed arm forwards stale scratch as a guest value.
     if matches!(
         d,
         Decoded::SimdCopy { .. }
@@ -476,6 +487,9 @@ fn translate_instr(
             | Decoded::SimdCmpZero { .. }
             | Decoded::FpConv { .. }
             | Decoded::FpDp1 { .. }
+            | Decoded::FpDp2 { .. }
+            | Decoded::FpDp3 { .. }
+            | Decoded::FpCompare { .. }
             | Decoded::FpMovImm { .. }
     ) {
         ctx.cache.invalidate();
@@ -541,6 +555,8 @@ fn translate_instr(
             store_guest(buf, Reg::Rax, rd, false);
             if rd != 31 {
                 ctx.cache.note_store(rd, false, Reg::Rax);
+            } else {
+                ctx.cache.invalidate_host(Reg::Rax);
             }
             Ok(())
         }
@@ -567,6 +583,8 @@ fn translate_instr(
                 store_guest(buf, Reg::Rax, rd, false);
                 if rd != 31 {
                     ctx.cache.note_store(rd, false, Reg::Rax);
+                } else {
+                    ctx.cache.invalidate_host(Reg::Rax);
                 }
             } else {
                 store_guest(buf, Reg::Rax, rd, true);
@@ -595,6 +613,8 @@ fn translate_instr(
             store_guest(buf, Reg::Rax, rd, false);
             if rd != 31 {
                 ctx.cache.note_store(rd, false, Reg::Rax);
+            } else {
+                ctx.cache.invalidate_host(Reg::Rax);
             }
             Ok(())
         }
@@ -671,6 +691,8 @@ fn translate_instr(
             store_guest(buf, Reg::Rax, rd, sp_aware);
             if rd != 31 || sp_aware {
                 ctx.cache.note_store(rd, sp_aware, Reg::Rax);
+            } else {
+                ctx.cache.invalidate_host(Reg::Rax);
             }
             Ok(())
         }
@@ -718,6 +740,8 @@ fn translate_instr(
                 store_guest(buf, Reg::Rax, rd, false);
                 if rd != 31 {
                     ctx.cache.note_store(rd, false, Reg::Rax);
+                } else {
+                    ctx.cache.invalidate_host(Reg::Rax);
                 }
             } else {
                 store_guest(buf, Reg::Rax, rd, true);
@@ -768,6 +792,8 @@ fn translate_instr(
             store_guest(buf, Reg::Rax, rd, false);
             if rd != 31 {
                 ctx.cache.note_store(rd, false, Reg::Rax);
+            } else {
+                ctx.cache.invalidate_host(Reg::Rax);
             }
             Ok(())
         }
@@ -816,6 +842,8 @@ fn translate_instr(
             store_guest(buf, Reg::Rax, rd, false);
             if rd != 31 {
                 ctx.cache.note_store(rd, false, Reg::Rax);
+            } else {
+                ctx.cache.invalidate_host(Reg::Rax);
             }
             Ok(())
         }
@@ -833,6 +861,8 @@ fn translate_instr(
             store_guest(buf, Reg::Rax, rd, false);
             if rd != 31 {
                 ctx.cache.note_store(rd, false, Reg::Rax);
+            } else {
+                ctx.cache.invalidate_host(Reg::Rax);
             }
             Ok(())
         }
@@ -1256,6 +1286,8 @@ fn translate_instr(
                     store_guest(buf, Reg::Rax, rd, false);
                     if rd != 31 {
                         ctx.cache.note_store(rd, false, Reg::Rax);
+                    } else {
+                        ctx.cache.invalidate_host(Reg::Rax);
                     }
                 }
                 2 => {
@@ -1337,6 +1369,8 @@ fn translate_instr(
                     store_guest(buf, Reg::Rax, rd, false);
                     if rd != 31 {
                         ctx.cache.note_store(rd, false, Reg::Rax);
+                    } else {
+                        ctx.cache.invalidate_host(Reg::Rax);
                     }
                 }
                 _ => return Err(unsupported("FP conversion opcode not in slice")),
@@ -1436,6 +1470,8 @@ fn translate_instr(
                             store_guest(buf, Reg::Rax, rd, false);
                             if rd != 31 {
                                 ctx.cache.note_store(rd, false, Reg::Rax);
+                            } else {
+                                ctx.cache.invalidate_host(Reg::Rax);
                             }
                         }
                         CopyKind::Umov => {
@@ -1443,6 +1479,8 @@ fn translate_instr(
                             store_guest(buf, Reg::Rax, rd, false);
                             if rd != 31 {
                                 ctx.cache.note_store(rd, false, Reg::Rax);
+                            } else {
+                                ctx.cache.invalidate_host(Reg::Rax);
                             }
                         }
                         CopyKind::InsElem => {
@@ -1734,6 +1772,8 @@ fn translate_instr(
             store_guest(buf, Reg::Rax, rd, false);
             if rd != 31 {
                 ctx.cache.note_store(rd, false, Reg::Rax);
+            } else {
+                ctx.cache.invalidate_host(Reg::Rax);
             }
             Ok(())
         }
@@ -1755,6 +1795,8 @@ fn translate_instr(
             store_guest(buf, Reg::Rax, rd, false);
             if rd != 31 {
                 ctx.cache.note_store(rd, false, Reg::Rax);
+            } else {
+                ctx.cache.invalidate_host(Reg::Rax);
             }
             Ok(())
         }
@@ -1862,9 +1904,15 @@ fn translate_instr(
                 }
             }
             buf.mark_label(done_label);
+            // div/shift ops clobbered rcx/rdx scratch; drop any residency
+            // in them before the result store re-notes `rd`.
+            ctx.cache.invalidate_host(Reg::Rcx);
+            ctx.cache.invalidate_host(Reg::Rdx);
             store_guest(buf, Reg::Rax, rd, false);
             if rd != 31 {
                 ctx.cache.note_store(rd, false, Reg::Rax);
+            } else {
+                ctx.cache.invalidate_host(Reg::Rax);
             }
             Ok(())
         }
@@ -1877,9 +1925,14 @@ fn translate_instr(
                 buf.mul_reg(Reg::Rcx, OpSize::Q);
             }
             buf.mov_reg(Reg::Rax, Operand::Reg(Reg::Rdx), OpSize::Q);
+            // mul wrote the high half through rdx; drop stale residency.
+            ctx.cache.invalidate_host(Reg::Rcx);
+            ctx.cache.invalidate_host(Reg::Rdx);
             store_guest(buf, Reg::Rax, rd, false);
             if rd != 31 {
                 ctx.cache.note_store(rd, false, Reg::Rax);
+            } else {
+                ctx.cache.invalidate_host(Reg::Rax);
             }
             Ok(())
         }
@@ -1978,6 +2031,8 @@ fn translate_instr(
                 store_guest(buf, Reg::Rcx, rt, false);
                 if rt != 31 {
                     ctx.cache.note_store(rt, false, Reg::Rcx);
+                } else {
+                    ctx.cache.invalidate_host(Reg::Rcx);
                 }
             } else if load {
                 load_to(buf, Reg::Rcx, addr);
@@ -1987,11 +2042,15 @@ fn translate_instr(
                 store_guest(buf, Reg::Rcx, rt, false);
                 if rt != 31 {
                     ctx.cache.note_store(rt, false, Reg::Rcx);
+                } else {
+                    ctx.cache.invalidate_host(Reg::Rcx);
                 }
                 if pair {
                     store_guest(buf, Reg::Rdx, rt2, false);
                     if rt2 != 31 {
                         ctx.cache.note_store(rt2, false, Reg::Rdx);
+                    } else {
+                        ctx.cache.invalidate_host(Reg::Rdx);
                     }
                 }
             } else {
@@ -2187,6 +2246,8 @@ fn lower_ldst_access(
             store_guest(buf, Reg::Rcx, rt, false);
             if rt != 31 {
                 ctx.cache.note_store(rt, false, Reg::Rcx);
+            } else {
+                ctx.cache.invalidate_host(Reg::Rcx);
             }
         }
         LdStKind::LoadSignExtend64 => {
@@ -2198,6 +2259,8 @@ fn lower_ldst_access(
             store_guest(buf, Reg::Rcx, rt, false);
             if rt != 31 {
                 ctx.cache.note_store(rt, false, Reg::Rcx);
+            } else {
+                ctx.cache.invalidate_host(Reg::Rcx);
             }
         }
     }
@@ -2309,9 +2372,13 @@ fn lower_pair(
             store_guest(buf, Reg::Rdx, rt2, false);
             if rt != 31 && rt != rt2 {
                 ctx.cache.note_store(rt, false, Reg::Rcx);
+            } else {
+                ctx.cache.invalidate_host(Reg::Rcx);
             }
             if rt2 != 31 {
                 ctx.cache.note_store(rt2, false, Reg::Rdx);
+            } else {
+                ctx.cache.invalidate_host(Reg::Rdx);
             }
         } else {
             buf.mov_from(Reg::Rcx, addr0, access_size);
@@ -2320,9 +2387,13 @@ fn lower_pair(
             store_guest(buf, Reg::Rdx, rt2, false);
             if rt != 31 && rt != rt2 {
                 ctx.cache.note_store(rt, false, Reg::Rcx);
+            } else {
+                ctx.cache.invalidate_host(Reg::Rcx);
             }
             if rt2 != 31 {
                 ctx.cache.note_store(rt2, false, Reg::Rdx);
+            } else {
+                ctx.cache.invalidate_host(Reg::Rdx);
             }
         }
     } else if fp {

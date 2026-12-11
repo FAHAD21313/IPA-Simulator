@@ -389,7 +389,7 @@ impl MachO {
                     let start = (sect.addr - seg.vmaddr + seg.fileoff) as usize;
                     let count = (sect.size / 4) as usize;
                     if let Some(bytes) = self.data.get(start..start + count * 4) {
-                        for chunk in bytes.chunks_exact(4) {
+                        for chunk in bytes.as_chunks::<4>().0 {
                             let v = u32::from_le_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]);
                             offsets.push(self.image_base + u64::from(v));
                         }
@@ -407,7 +407,7 @@ impl MachO {
                     let start = (sect.addr - seg.vmaddr + seg.fileoff) as usize;
                     let count = (sect.size / 8) as usize;
                     if let Some(bytes) = self.data.get(start..start + count * 8) {
-                        for chunk in bytes.chunks_exact(8) {
+                        for chunk in bytes.as_chunks::<8>().0 {
                             let mut b = [0u8; 8];
                             b.copy_from_slice(chunk);
                             funcs.push(u64::from_le_bytes(b));

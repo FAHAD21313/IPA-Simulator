@@ -49,6 +49,7 @@ pub(super) fn load_fp_into(buf: &mut CodeBuffer, dst: Reg, vreg: u8, ftype: u32)
 
 /// Load an FP scalar operand from a vector register in guest memory using
 /// a register-register move form (src is an XMM register number alias).
+#[allow(dead_code)]
 pub(super) fn load_fp_into_reg(buf: &mut CodeBuffer, dst: Reg, src_xmm: Reg, ftype: u32) {
     match ftype {
         0 => buf.movss_load(dst, Operand::Reg(src_xmm)),
@@ -80,6 +81,54 @@ pub(super) fn store_v128(buf: &mut CodeBuffer, vreg: u8, lo: Reg, hi: Reg) {
 pub(super) const STATE: Reg = Reg::Rbx;
 pub(super) const MEM_BASE: Reg = Reg::R12;
 pub(super) const MEM_VA: Reg = Reg::R13;
+
+/// Bytes of stack reserved in a block prologue for xmm6..xmm15 saves.
+pub(super) const XMM_SAVE_BYTES: i64 = 160;
+
+/// XMM register by encoding index (the `Reg` enum doubles as the index).
+pub(super) fn xmm_reg(idx: u32) -> Reg {
+    match idx {
+        0 => Reg::Rax,
+        1 => Reg::Rcx,
+        2 => Reg::Rdx,
+        3 => Reg::Rbx,
+        4 => Reg::Rsp,
+        5 => Reg::Rbp,
+        6 => Reg::Rsi,
+        7 => Reg::Rdi,
+        8 => Reg::R8,
+        9 => Reg::R9,
+        10 => Reg::R10,
+        11 => Reg::R11,
+        12 => Reg::R12,
+        13 => Reg::R13,
+        14 => Reg::R14,
+        _ => Reg::R15,
+    }
+}
+
+/// Save callee-saved XMM6..XMM15 (Win64 ABI) into a freshly reserved
+/// stack area. FP/SIMD lowering uses the full XMM file as scratch; the
+/// host dispatcher (and any Rust code it calls) relies on the ABI
+/// contract that these registers survive a call, so every translated
+/// block must preserve them. On SysV they are caller-saved and the
+/// save/restore is harmless.
+pub(super) fn emit_xmm_saves(buf: &mut CodeBuffer) {
+    buf.alu_imm(AluOp::Sub, Reg::Rsp, XMM_SAVE_BYTES, OpSize::Q);
+    for i in 0..10u32 {
+        let slot = Operand::Mem(Mem::new(Reg::Rsp, (i * 16) as i32));
+        buf.movups_store(slot, xmm_reg(6 + i));
+    }
+}
+
+/// Restore XMM6..XMM15 saved by `emit_xmm_saves` and release the area.
+pub(super) fn emit_xmm_restores(buf: &mut CodeBuffer) {
+    for i in 0..10u32 {
+        let slot = Operand::Mem(Mem::new(Reg::Rsp, (i * 16) as i32));
+        buf.movups_load(xmm_reg(6 + i), slot);
+    }
+    buf.alu_imm(AluOp::Add, Reg::Rsp, XMM_SAVE_BYTES, OpSize::Q);
+}
 pub(super) fn size(sf: bool) -> OpSize {
     if sf { OpSize::Q } else { OpSize::D }
 }

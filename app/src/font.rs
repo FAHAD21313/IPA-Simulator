@@ -338,10 +338,7 @@ impl FontData {
             // Composite glyph: component XY offsets (and uniform scale).
             let mut contours = Vec::new();
             let mut pos = 10usize;
-            loop {
-                let Some(flags) = be_u16(g, pos) else {
-                    break;
-                };
+            while let Some(flags) = be_u16(g, pos) {
                 pos += 2;
                 let Some(comp_gid) = be_u16(g, pos) else {
                     break;

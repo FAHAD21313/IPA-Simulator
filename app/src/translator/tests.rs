@@ -752,3 +752,69 @@ fn simd_modimm_does_not_stale_register_cache() {
     blk.execute(&mut st, mem.as_mut_ptr());
     assert_eq!(st.x[0], 0x77);
 }
+
+/// Regression (Win64 callee-saved XMM): translated blocks must preserve
+/// xmm6..xmm15 across execution. The FP/SIMD lowering stages operands
+/// through those registers (FpCompare via xmm7, three-source vector
+/// loads' high halves via xmm8); without prologue saves the dispatcher
+/// resumes with corrupted constants held in callee-saved XMM registers
+/// (hashbrown's EMPTY broadcast in xmm7), which hung native Stremio in
+/// `cache.get` after the MobileVLCKit trig block.
+#[cfg(target_arch = "x86_64")]
+#[test]
+fn translated_block_preserves_callee_saved_xmm() {
+    use std::arch::asm;
+    // FpDp3/FpCompare encodings from the MobileVLCKit trig body.
+    let words = [
+        0x1e22_0104,
+        0x1e27_0165,
+        0x1e25_0884,
+        0x9e67_0190,
+        0x1f60_90a6,
+    ];
+    let mut st = GuestState::default();
+    st.v[1] = 0x3FF0_0000_0000_0000u128;
+    st.v[2] = 0x4000_0000_0000_0000u128;
+    let mut mem = fresh_mem();
+    let mut sent = [0u128; 10];
+    for (i, s) in sent.iter_mut().enumerate() {
+        *s = 0x5A5A_0000_0000_0001u128 | ((i as u128) << 64) | ((i as u128) << 8);
+    }
+    // SAFETY: sentinel array is 16-byte aligned (u128) with 10 lanes.
+    unsafe {
+        asm!(
+            "movups xmm6, [{p}]",
+            "movups xmm7, [{p} + 16]",
+            "movups xmm8, [{p} + 32]",
+            "movups xmm9, [{p} + 48]",
+            "movups xmm10, [{p} + 64]",
+            "movups xmm11, [{p} + 80]",
+            "movups xmm12, [{p} + 96]",
+            "movups xmm13, [{p} + 112]",
+            "movups xmm14, [{p} + 128]",
+            "movups xmm15, [{p} + 144]",
+            p = in(reg) sent.as_ptr(),
+            options(nostack)
+        );
+    }
+    run(&words, &mut st, &mut mem);
+    let mut out = [0u128; 10];
+    // SAFETY: out array is 16-byte aligned (u128) with 10 lanes.
+    unsafe {
+        asm!(
+            "movups [{p}], xmm6",
+            "movups [{p} + 16], xmm7",
+            "movups [{p} + 32], xmm8",
+            "movups [{p} + 48], xmm9",
+            "movups [{p} + 64], xmm10",
+            "movups [{p} + 80], xmm11",
+            "movups [{p} + 96], xmm12",
+            "movups [{p} + 112], xmm13",
+            "movups [{p} + 128], xmm14",
+            "movups [{p} + 144], xmm15",
+            p = in(reg) out.as_mut_ptr(),
+            options(nostack)
+        );
+    }
+    assert_eq!(out, sent);
+}

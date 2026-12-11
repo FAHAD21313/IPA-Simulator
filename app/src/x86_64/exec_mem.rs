@@ -32,6 +32,8 @@ mod platform {
     const MAP_PRIVATE: c_int = 0x02;
     const MAP_ANONYMOUS: c_int = 0x20;
 
+    // SAFETY: FFI declarations only; each call site upholds the
+    // pointer/length invariants documented on the platform wrappers.
     unsafe extern "C" {
         fn mmap(
             addr: *mut c_void,
@@ -98,6 +100,8 @@ mod platform {
     const PAGE_READWRITE: u32 = 0x04;
     const PAGE_EXECUTE_READ: u32 = 0x20;
 
+    // SAFETY: FFI declarations only; each call site upholds the
+    // pointer/length invariants documented on the platform wrappers.
     unsafe extern "system" {
         fn VirtualAlloc(
             addr: *mut c_void,
@@ -140,9 +144,10 @@ mod platform {
         } else {
             PAGE_READWRITE
         };
-        // SAFETY: ptr/len describe the region allocated above.
-        let ok =
-            unsafe { VirtualProtect(ptr.as_ptr() as *mut c_void, len, new_protect, &mut old) != 0 };
+        let ok = {
+            // SAFETY: ptr/len describe the region allocated above.
+            unsafe { VirtualProtect(ptr.as_ptr() as *mut c_void, len, new_protect, &mut old) != 0 }
+        };
         if ok && rx {
             // SAFETY: own-process cache flush for the published region.
             unsafe {

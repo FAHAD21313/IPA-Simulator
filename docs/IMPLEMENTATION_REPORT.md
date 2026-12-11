@@ -450,3 +450,86 @@ loudly at the guest CHECK with fallback_count 0.
 Commits this cycle are local only (not pushed), in logical stages:
 binds/SP-ZR/exclusives → defined symbols → FCCMP/varargs/parity →
 GUI X11 → goldens → SBFM swap → shared_weak_count → docs.
+
+## Cycle 5 (Windows native hang root-caused and fixed)
+
+### Symptom
+Native (DynEngine) Stremio on Windows hung nondeterministically: chained
+runs timed out in/around the MobileVLCKit trig-loop blocks
+(0x102a1ad80/0x102a1ad94/0x102a1ae64); compiled block bytes, slot values
+and the import prefix were identical across hang/success runs. Replacing
+the engine HashMaps with BTreeMap had masked the hang (20/20), pointing
+away from map iteration and toward a host-side corruption or ABI issue.
+
+### Capture (in-process watchdog, since removed)
+An env-gated watchdog thread sampled the engine thread on stagnation
+(suspend + GetThreadContext) and dumped RIP/registers/stack/GuestState
+plus the HashMap control-byte array. Findings across runs:
+- Guest pc frozen at 0x102a1ae64 right after block 0x102a1ad94 exited
+  fallthrough; budget essentially untouched (1999926/2000000).
+- Host RIP looped in DynEngine::run inside the inlined hashbrown find
+  for cache.get(&0x102a1ae64) (key in rsi): the EMPTY-group check
+  (pcmpeqb xmm1, xmm7 against a 0xFF broadcast held in callee-saved
+  xmm7 by the Rust compiler) never fired, so probing wrapped forever.
+- The control-byte array itself was healthy (EMPTY bytes present,
+  mirror group intact) -- the comparison constant was wrong, not the table.
+
+### Root cause
+Win64 ABI: xmm6-xmm15 are callee-saved. The FP/SIMD lowering stages
+operands through them (FpCompare via xmm7, load_v128 high halves via
+xmm8, sign-op constants via xmm6/xmm7) under an internal convention that
+only promised preservation of rbx/r12/r13. Translated blocks therefore
+clobbered the dispatcher's callee-saved XMM file; the next hashbrown
+find compared control bytes against FP garbage instead of 0xFF and
+probed forever. SysV (Linux) marks all XMM caller-saved, which is why
+upstream Linux runs never hung. BTreeMap masked it by changing
+register allocation in 
+un.
+
+### Fix (general, no app-specific behaviour)
+- 	ranslator/state.rs: emit_xmm_saves / emit_xmm_restores --
+  prologue reserves 160 bytes and stores xmm6-xmm15; epilogue (legacy
+  return path and the shared arena exit stub, now generated via
+  CodeBuffer instead of a hand-written byte string) restores them.
+  Entry-disp (chained edges) stays after the saves, so chained cycles
+  still pay only the budget gate per block.
+- Retained register-cache correctness fixes from the diagnosis:
+  FpDp2/FpDp3/FpCompare join the scratch-clobber invalidate set;
+  div/shift and mul-high invalidate rcx/rdx residency; stores to a
+  discarded ZR invalidate the host register instead of forwarding
+  stale scratch; flag capture invalidates r8/r9/r10 as well.
+- Regression test 	ranslated_block_preserves_callee_saved_xmm
+  (sentinels in xmm6-xmm15 across a block built from the trig-loop
+  FP encodings). Verified it fails/crashes with the saves disabled.
+- All temporary diagnostics removed (watchdog, gate-log helper,
+  slack/heap canaries, EXEC/PROBE prints, NO_CHAIN toggle);
+  pc_to_label/CodeBuffer labels restored to HashMap (cache/pending
+  were HashMap throughout -- map type was never the cause).
+
+### Verification (this machine, Windows, rustc 1.98.1)
+- Chained native Stremio: 10/10 deterministic to the documented
+  PerProcessOptions CHECK (guest _exit(134), 3240 blocks, ~0.6s).
+- cargo test: 78/78 pass. cargo fmt --check: clean.
+- cargo clippy --all-targets -- -D warnings: clean (also fixed the
+  10 pre-existing Windows warnings and 3 test-target lints in isa.rs).
+- 
+ust-anything spec check: fmt/test/unsafe (78 uses)/placeholders
+  gates pass; clippy gate passes. Remaining failures are the
+  pre-existing golden approvals (58 changed since approval from the
+  disjoint-stack cycle, CRLF-vs-LF recording differences, and the
+  stale run-stremio-exit-text stub-import order) -- re-approval is a
+  user step, unchanged by this cycle (trace outputs unaffected).
+- ench-native: PASS (66.0x vs interpreter on the synthetic workload).
+
+### Next blocker (unchanged, now precisely located)
+OptionsParser<PerProcessOptions>::Implies CHECK as in D6, still stops
+loudly (fallback_count 0). Trap data captured this cycle:
+NodeMobile guest base 0x108c00000 (verified: BL at guest 0x10a205724
+targets 0x10a5f8028, the observed final dispatch pc); noreturn abort
+wrapper at file offset 0x1605700; CHECK call site returns to offset
+0x16054f0; guest frame chain ret sites 0x16054f0 <- 0x16566b8 <-
+0x1655c30 <- 0x16642b0. Next step: breakpoint the dispatcher at the
+CHECK call site (guest 0x10a2054ec), dump this/key and the guest
+options map buckets, and compare the registered key bytes against the
+searched key to isolate insert-vs-find divergence.
+

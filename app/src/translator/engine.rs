@@ -33,10 +33,11 @@ mod tests;
 pub const MAX_BLOCK_INSTRS: usize = 64;
 const ARENA_CAP: usize = 8 * 1024 * 1024;
 
-/// Arena offset of the shared exit epilogue stub
-/// (`pop r13; pop r12; pop rbx; ret` — mirrors the prologue pushes).
+/// Arena offset of the shared exit epilogue stub (restores the XMM
+/// callee-saved file saved by the prologue, then
+/// `pop r13; pop r12; pop rbx; ret` — mirrors the prologue pushes).
+/// The stub bytes are generated with `CodeBuffer` in `DynEngine::new`.
 const EPI_OFF: usize = 0;
-const EPI_BYTES: &[u8] = &[0x41, 0x5D, 0x41, 0x5C, 0x5B, 0xC3];
 
 /// Shared guest-process context: one loaded image plus its memory facts.
 /// Per-thread architectural state lives in `GuestState` (caller-owned).
@@ -263,6 +264,8 @@ pub struct DynEngine {
     pub stats: EngineStats,
 }
 
+// SAFETY: only called with pointers to generated arena code whose
+// signature matches this type; callers uphold the state/mem contract.
 type EngineFn = unsafe extern "system" fn(*mut GuestState, *const u8, u64, u64) -> u64;
 
 enum ImportAction {
@@ -276,8 +279,14 @@ impl DynEngine {
         let ctx = GuestProcessCtx::new(image);
         let mut arena = CodeArena::new(ARENA_CAP).map_err(EngineOutcome::InternalError)?;
         // Publish the shared epilogue stub at offset 0, then go RX.
+        let mut epi = crate::x86_64::CodeBuffer::new();
+        crate::translator::state::emit_xmm_restores(&mut epi);
+        epi.pop_reg(crate::x86_64::Reg::R13);
+        epi.pop_reg(crate::x86_64::Reg::R12);
+        epi.pop_reg(crate::x86_64::Reg::Rbx);
+        epi.ret();
         arena
-            .append(EPI_BYTES)
+            .append(epi.as_bytes())
             .map_err(EngineOutcome::InternalError)?;
         arena.set_rx(true).map_err(EngineOutcome::InternalError)?;
         Ok(DynEngine {

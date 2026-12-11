@@ -202,6 +202,7 @@ impl Interpreter {
         self.instruction_limit = limit;
     }
 
+    #[allow(dead_code)]
     pub fn instruction_limit(&self) -> u64 {
         self.instruction_limit
     }

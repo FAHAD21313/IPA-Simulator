@@ -2209,7 +2209,9 @@ impl LoadedImage {
     /// Code units of the wide `std::string` object at `addr`.
     pub fn cpp_wstring_read(&self, addr: u64) -> Vec<u32> {
         let raw = self.cpp_string_read_raw(addr, 4);
-        raw.chunks_exact(4)
+        raw.as_chunks::<4>()
+            .0
+            .iter()
             .map(|c| u32::from_le_bytes([c[0], c[1], c[2], c[3]]))
             .collect()
     }
@@ -2256,17 +2258,16 @@ impl LoadedImage {
             }
             return Some(sret);
         }
-        let (wide, suffix) = if let Some(s) =
-            symbol.strip_prefix("__ZNSt3__112basic_stringIcNS_11char_traitsIcEENS_9allocatorIcEEE")
-        {
-            (false, s)
-        } else if let Some(s) =
-            symbol.strip_prefix("__ZNSt3__112basic_stringIwNS_11char_traitsIwEENS_9allocatorIwEEE")
-        {
-            (true, s)
-        } else {
-            return None;
-        };
+        let (wide, suffix) = symbol
+            .strip_prefix("__ZNSt3__112basic_stringIcNS_11char_traitsIcEENS_9allocatorIcEEE")
+            .map(|s| (false, s))
+            .or_else(|| {
+                symbol
+                    .strip_prefix(
+                        "__ZNSt3__112basic_stringIwNS_11char_traitsIwEENS_9allocatorIwEEE",
+                    )
+                    .map(|s| (true, s))
+            })?;
         let this = regs[0];
         if wide {
             return match suffix {

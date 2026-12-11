@@ -43,6 +43,8 @@ struct PollFd {
 }
 
 #[link(name = "X11")]
+// SAFETY: FFI declarations only; call sites pass the live display
+// handle and buffers sized for the X11 requests documented above.
 unsafe extern "C" {
     fn XOpenDisplay(display_name: *const c_char) -> *mut Display;
     fn XCloseDisplay(display: *mut Display) -> c_int;
@@ -88,6 +90,7 @@ unsafe extern "C" {
     ) -> c_int;
 }
 
+// SAFETY: FFI declaration only; the call site passes a valid pollfd.
 unsafe extern "C" {
     fn poll(fds: *mut PollFd, nfds: u64, timeout: c_int) -> c_int;
 }
@@ -237,6 +240,8 @@ fn drain_events_locked(st: &mut X11State) -> bool {
             EV_CONFIGURE_NOTIFY => {
                 // width/height at byte offsets 56/60 (XConfigureEvent).
                 let bytes = event.as_slice();
+                // SAFETY: `event` is a [u64; 24] (192-byte) XEvent buffer
+                // filled by XNextEvent above; offsets 56/60 stay in bounds.
                 let raw = unsafe { std::slice::from_raw_parts(bytes.as_ptr().cast::<u8>(), 192) };
                 let w = i32::from_le_bytes(raw[56..60].try_into().unwrap());
                 let h = i32::from_le_bytes(raw[60..64].try_into().unwrap());
@@ -292,8 +297,10 @@ pub fn pump_messages_for(secs: f64) -> bool {
             return CLOSED.load(Ordering::SeqCst);
         }
         let remaining_ms = (deadline - now).as_millis().min(16) as c_int;
+        // SAFETY: st.display is the live display opened by show_window.
+        let fd = unsafe { XConnectionNumber(st.display) };
         let mut pfd = PollFd {
-            fd: unsafe { XConnectionNumber(st.display) },
+            fd,
             events: 0x1, // POLLIN
             revents: 0,
         };

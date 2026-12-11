@@ -198,8 +198,10 @@ fn run_native_inner(
     if gui {
         engine.config.pump = Some(window::pump_nonblocking);
     }
-    let mut state = translator::GuestState::default();
-    state.sp = engine.ctx().image.memory.stack_top();
+    let mut state = translator::GuestState {
+        sp: engine.ctx().image.memory.stack_top(),
+        ..Default::default()
+    };
     let report = |engine: &DynEngine, outcome: &EngineOutcome| {
         let s = &engine.stats;
         format!(

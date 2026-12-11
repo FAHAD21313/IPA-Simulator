@@ -1112,3 +1112,4 @@ type in errors is the first slice's type otherwise.
 - [x] Phase-33 cooperative UI pumping: timer/display-link guest callbacks between host message slices, RunInMode timer firing, smoke-bounded slices
 - [x] Phase-34 libdispatch + Swift Concurrency: queue singletons/creation, block execution (async/sync/after, main-queue FIFO), MainActor executor singleton and isCurrentExecutor
 - [x] Phase-35 multi-image framework loading: slid segment/fixup/bind relocation above the island arena, merged binds, per-image stub ranges
+- [x] Phase-37 native determinism fix (cycle 5): Win64 callee-saved xmm6-xmm15 preservation in translated blocks (prologue/epilogue saves), register-cache invalidation batch (FpDp2/Dp3/Compare scratch, div/shift/mul rcx-rdx, ZR-discard, flag-capture r8-r10); chained Stremio deterministic 10/10 to the PerProcessOptions CHECK; regression test 	ranslated_block_preserves_callee_saved_xmm
