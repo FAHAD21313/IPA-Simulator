@@ -1210,3 +1210,64 @@ CFRunLoop/DispatchQueue.main/safeAreaInsets documentation).
   carries `// SAFETY:`, zero `todo!`/`unimplemented!`, TEMP
   traps stripped, `fallback_count 0`.
 
+## Cycle 15 - controlled architectural refactoring (behaviour-preserving decomposition)
+
+Per `docs/MASTER_ARCHITECTURE_DIRECTIVE.md` §4/§5/§17-§18/§24 and the
+owner's refactoring-before-compatibility instruction. Full audit:
+`docs/architecture/module-inventory.md`; decision record:
+`docs/decisions/ADR-0007-module-decomposition.md`. Architecture docs
+`overview.md`/`dependency-graph.md` were stale (cycle-2 era) and are
+updated; `docs/PROJECT_STATUS.md` source map updated.
+
+- Audit findings: `loader.rs` 7,180 lines (loading+memory+ObjC+Swift
+  metadata+UIKit+CG/CA+threading+libc), `cpu.rs` 5,455 (interpreter+
+  dispatch+UI lifecycle+runloop+scheduler), `translator.rs` 4,330,
+  `engine.rs` 2,337. `arm64/mod.rs` (decoder), `isa.rs`, `x86_64/mod.rs`,
+  `window.rs` retained whole as cohesive cores (directive §5);
+  `isa_tables.rs` (22,170) generated/exempt.
+- Duplication register (documented, mitigated by loader-owned
+  semantics, unification deferred as debt D1): modelled-import dispatch
+  tables in interpreter `run_trace` and engine `handle_import`;
+  scheduler snapshots per backend over the shared loader registry;
+  UI-launch stage machines mirrored per backend. `cpu.rs`
+  sign_extend/width_mask wrappers audited as 1-line delegations to
+  `isa::` (retained intentionally).
+- Experimental remnants kept and labelled: `LowerMode::Legacy` legacy
+  translator API (tests/bench only), `window_stub` platform stub
+  (ADR-0002), bounded guest-trace diagnostics (§23).
+- Undocumented assumptions documented in the inventory: barrier-nop
+  soundness under cooperative scheduling, 100k quantum/rotation,
+  TLS-destructor pending mechanism, Mach semaphore non-blocking
+  deviation, modelled stack layout, dispatch-semaphore timed-wait
+  immediate-timeout semantics, `__Unwind_RaiseException` loud failure.
+- Seven extraction commits (structural only, one subsystem each,
+  public paths preserved via re-exports, visibility widened only to
+  `pub(super)` where the parent calls in):
+  1. `loader/threads.rs` (863 lines): registry types, errno/TLS,
+     mutex/condvar/join, Mach+dispatch semaphores.
+  2. `loader/objc.rs` (520): modelled `objc_msgSend` core.
+  3. `cpu/ui_launch.rs` (368): interpreter UIKit launch lifecycle.
+  4. `cpu/scheduler.rs` (102): interpreter thread scheduling.
+  5-6. `translator/engine/scheduler.rs` + `ui_launch.rs`.
+  7. `translator/ldst.rs` (362): load/store lowering helpers.
+  Resulting sizes: loader.rs 5,842; cpu.rs 5,027; translator.rs 3,983;
+  engine.rs ~1,980. Remaining >1,000-line files are justified cohesive
+  cores or tracked debt (D2 Swift-metadata cluster, D3 FP/SIMD helper
+  clusters, D6 deferred workspace split).
+- Validation **after every extraction**: `cargo test --release`
+  113/113 pass; Stremio native endpoint byte-identical statistics
+  (outcome `__Unwind_RaiseException` pc 0x100b9399c, callouts 56,827,
+  instructions_weighted 748,052, blocks_compiled 5,340,
+  `fallback_count 0`) — no measurable performance regression.
+  Linux: not executed in this Windows environment; preserved by
+  construction (no cfg-boundary crossings, pure module moves) and
+  recorded as owed validation (directive §15, debt D5). No Windows
+  behaviour changed.
+- Endpoint unchanged: guest tokio nested-runtime panic during core
+  init (see Cycle 14 / PROJECT_STATUS §5). Roadmap resumes from the
+  Tokio blocker next (evidence audit of synchronous modelled
+  completions on the init path), as a *separate behavioural* cycle.
+- Gates: fmt/clippy (`-D warnings`) clean, 113/113 tests, every
+  `unsafe` with `// SAFETY:`, zero `todo!`/`unimplemented!`, TEMP
+  traps absent, `fallback_count 0`.
+

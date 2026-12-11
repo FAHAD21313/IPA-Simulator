@@ -46,10 +46,10 @@ Workspace member `app`, pinned toolchain 1.98.1 (`rust-toolchain.toml`).
 |---|---|---|
 | CLI / entry | `app/src/main.rs`, `app/src/report.rs` | subcommands (`run`, `inspect`, CUDA/native bench), execution reports |
 | Mach-O loading | `app/src/macho.rs`, `app/src/package.rs` | IPA (zip) unpacking, Mach-O parse, segments, chained fixups, LC_SYMTAB binds |
-| Loader + modelled imports | `app/src/loader.rs`, `app/src/loader/guest_memory.rs` | image loading, guest memory (256MiB stack reserve), trampolines; ~286 modelled imports incl. the **thread registry** (Section 4) |
-| Reference interpreter | `app/src/cpu.rs`, `app/src/cpu/policy.rs` | A64 interpreter; trace mode; per-thread contexts; return policies for modelled imports |
-| Native translator | `app/src/translator.rs`, `app/src/translator/state.rs` | ARM64→x86-64 lowering, register cache, budget gate, SIMD |
-| Dynamic engine | `app/src/translator/engine.rs`, `app/src/translator/engine/tests.rs` | block cache, chaining via linkage slots, dispatcher, import callouts, **thread scheduler** |
+| Loader + modelled imports | `app/src/loader.rs`, `app/src/loader/guest_memory.rs`, `app/src/loader/threads.rs`, `app/src/loader/objc.rs` | image loading, guest memory (256MiB stack reserve), trampolines; ~286 modelled imports incl. the **thread registry** (`loader/threads.rs`) and ObjC core (`loader/objc.rs`) — extracted in the Cycle-15 refactoring (ADR-0007) |
+| Reference interpreter | `app/src/cpu.rs`, `app/src/cpu/policy.rs`, `app/src/cpu/ui_launch.rs`, `app/src/cpu/scheduler.rs` | A64 interpreter; trace mode; per-thread contexts; return policies for modelled imports; UIKit launch lifecycle + thread scheduler extracted Cycle 15 |
+| Native translator | `app/src/translator.rs`, `app/src/translator/state.rs`, `app/src/translator/ldst.rs` | ARM64→x86-64 lowering, register cache, budget gate, SIMD; load/store lowering extracted Cycle 15 |
+| Dynamic engine | `app/src/translator/engine.rs`, `app/src/translator/engine/scheduler.rs`, `app/src/translator/engine/ui_launch.rs`, `app/src/translator/engine/tests.rs` | block cache, chaining via linkage slots, dispatcher, import callouts, **thread scheduler** + UI launch (extracted Cycle 15) |
 | ISA helpers | `app/src/isa.rs`, `app/src/isa_tables.rs`, `app/src/arm64/` | decode tables, logical-immediate masks, shared `expand_simd_imm` |
 | x86-64 encoder | `app/src/x86_64/` | instruction encoding, executable memory (`exec_mem.rs`, all `unsafe` isolated there) |
 | Host window | `app/src/window.rs`, `app/src/window_stub.rs`, `app/src/window_x11.rs` | Win32/X11 viewport, render-layer snapshots, window smoke |
@@ -143,6 +143,22 @@ the main binary; guest Rust std thread-spawn trampoline start routine at
 - **New tests (113 total, all passing):** loader TLS/errno isolation,
   mutex block/wakeup, join + semaphore handoff, engine and interpreter
   spawned-thread-under-quantum integration, engine self-branch budget.
+
+### Cycle 15 (architectural refactoring — completed before resuming the roadmap)
+
+Controlled decomposition per `docs/MASTER_ARCHITECTURE_DIRECTIVE.md`
+§4/§5/§17–§18, recorded in `docs/decisions/ADR-0007-module-decomposition.md`
+with a full audit in `docs/architecture/module-inventory.md` (oversized
+modules, duplicated mechanisms, mixed responsibilities, experimental
+remnants, undocumented assumptions — now documented, debt register
+D1–D6). Seven behaviour-preserving extraction commits, each validated
+(113/113 tests + identical Stremio native endpoint statistics +
+`fallback_count 0`): `loader/threads.rs`, `loader/objc.rs`,
+`cpu/ui_launch.rs`, `cpu/scheduler.rs`, `translator/engine/scheduler.rs`,
+`translator/engine/ui_launch.rs`, `translator/ldst.rs`. Architecture
+docs (`overview.md`, `dependency-graph.md`) and this source map updated.
+No behavioural change: the stopping point in Section 5 is unchanged.
+Roadmap resumes from the Tokio blocker (Section 6) with Cycle 15b.
 
 Current verification state at HEAD: `cargo fmt --check` clean;
 `cargo clippy --all-targets -- -D warnings` clean; `cargo test` 113/113;

@@ -73,3 +73,26 @@ its output are archived under `docs/performance/`).
 - `loader::guest_memory` is dependency-free (std only).
 - `cpu::policy` depends only on `error`.
 - Workspace: root virtual manifest, single member `app` (no crate split yet).
+
+## Cycle-15 additions (module decomposition, ADR-0007)
+
+Child modules added inside existing parents — dependency direction is
+parent-storage → child-behaviour only, graph remains acyclic:
+
+- `loader::threads` (thread registry/TLS/errno/sync primitives) and
+  `loader::objc` (modelled `objc_msgSend` core): depend on
+  `loader` storage types (`LoadedImage` fields) and std only.
+  `loader` re-exports their public paths; no other module changed.
+- `cpu::ui_launch`, `cpu::scheduler`: depend on `cpu` storage types
+  (`Interpreter` fields, `HostCallFrame`, `UiLaunchState`) and
+  `loader` public API. `cpu::policy` unchanged.
+- `translator::engine::scheduler`, `translator::engine::ui_launch`:
+  depend on `translator::engine` storage (`ThreadCtx`, `UiLaunch`,
+  callback stack) and `loader` public API.
+- `translator::ldst`: depends on `translator` types (`LowerCtx`,
+  `GuestState` via `state`) and `x86_64` encoder API; re-exported
+  into the parent namespace (glob `use`), call sites unchanged.
+
+Layering rules unchanged; the §4 workspace/crate split remains
+deferred until these boundaries are proven stable (debt D6 in
+`module-inventory.md`).

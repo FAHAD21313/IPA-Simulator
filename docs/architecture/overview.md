@@ -11,21 +11,39 @@ app/src/
   main.rs       CLI (inspect/run/bench-native), mode wiring
   package.rs    IPA(ZIP) -> bundle + main/framework executables      [verified]
   macho.rs      Mach-O/fat parser                                    [verified]
-  loader.rs     guest memory, fixups/binds/rebases, trampolines,
-                fabricated runtimes, CG/CA capture models, msgSend   [partial]
+  loader.rs     image loading, fixups/binds/rebases, trampolines,
+                guest memory re-export, modelled runtime state       [partial]
+  loader/guest_memory.rs  flat guest memory + stack reserve layout   [verified]
+  loader/threads.rs       guest threading subsystem: registry, TLS,
+                          errno, mutex/condvar/join/semaphores       [verified]
+  loader/objc.rs          modelled ObjC runtime core (objc_msgSend)  [verified]
   cpu.rs        reference A64 interpreter + trace/import dispatch    [verified as reference]
-  isa.rs        A64 semantic helpers                                 [verified]
+  cpu/policy.rs return policies + implemented-symbol table (286)     [verified]
+  cpu/ui_launch.rs        interpreter UIKit launch lifecycle         [verified]
+  cpu/scheduler.rs        interpreter guest-thread scheduling        [verified]
+  isa.rs        A64 semantic helpers (shared by both backends)       [verified]
   isa_tables.rs GENERATED decode-name table (diagnostics only)
   arm64/        structured semantic decoder (translator frontend)    [verified, slice]
-  translator.rs baseline ARM64->x86-64 lowering + GuestState         [verified, slice]
+  translator.rs ARM64->x86-64 lowering core + GuestState             [verified, slice]
+  translator/state.rs     GuestState + register cache                [verified]
+  translator/ldst.rs      load/store lowering helpers                [verified]
+  translator/engine.rs    DynEngine: discovery/cache/dispatcher      [verified]
+  translator/engine/scheduler.rs  engine guest-thread scheduling     [verified]
+  translator/engine/ui_launch.rs  engine UIKit launch lifecycle      [verified]
   translator/bench.rs  bench-native harness                          [verified]
   x86_64/       custom encoder + executable memory (Win/Linux)       [verified, slice]
   window.rs     Win32/GDI host window (Windows only)                 [implemented]
-  window_stub.rs no-window stub for non-Windows (same API)           [verified]
+  window_x11.rs X11 host window (Linux only, behind window cfg)      [implemented]
+  window_stub.rs no-window stub for other platforms (same API)       [verified]
   font.rs       pure-Rust TrueType rasterizer                        [verified]
   report.rs     text/JSON output                                     [verified]
   error.rs      structured errors + exit codes                       [verified]
+  profile.rs    DeviceProfile: device identity/geometry source       [verified]
 ```
+
+Decomposition rationale, audit findings, duplication register, and
+deferred extractions: `docs/decisions/ADR-0007-module-decomposition.md`
+and `docs/architecture/module-inventory.md`.
 
 The parts above marked *partial* are analysed in `ENGINEERING_AUDIT.md`
 (repo root; snapshot in `docs/ENGINEERING_AUDIT.md`). This cycle did not
@@ -83,7 +101,17 @@ unchanged. This cycle adds 22 tests (42 total) and changes no golden.
 - New engine stack: `translator::engine::DynEngine` (discovery, cache,
   chaining via `CodeArena` linkage slots, dispatcher, import callouts),
   driven by `GuestProcessCtx` (one `LoadedImage`) + per-run `GuestState`.
-- `cpu.rs` interpreter core and `loader.rs` runtime/capture bodies remain
-  large by design this cycle; their further split is roadmap M1 work.
-  The interpreter remains the IPA driver for `run`; the engine is used by
-  `bench-native` and the Gate-E fixture test until M4 integration.
+
+## Cycle-15 refactoring update (2026-12-11)
+
+Behaviour-preserving decomposition completed (ADR-0007 steps 1–7, one
+commit each, validated per step: 113/113 tests + identical Stremio
+native endpoint statistics): `loader::threads`, `loader::objc`,
+`cpu::ui_launch`, `cpu::scheduler`, `translator::engine::scheduler`,
+`translator::engine::ui_launch`, `translator::ldst`. Parent modules
+remain storage/ownership roots; children own behaviour. By this cycle
+both backends drive the IPA (`run` interpreter trace mode and
+`run --native` DynEngine) with native/interpreter parity at the
+current endpoint (guest tokio panic during core init;
+`docs/PROJECT_STATUS.md` §5). Remaining large files are justified
+cohesive cores — see `module-inventory.md` debt register (D1–D6).
