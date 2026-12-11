@@ -693,7 +693,6 @@ impl DynEngine {
             // unsupported), so every key reads as NULL in this
             // single-threaded engine.
             "_pthread_getspecific" => 0,
-            "_pthread_attr_init" => img.pthread_attr_init(a),
             "_pthread_attr_destroy" => 0,
             "_pthread_attr_setdetachstate" => img.pthread_attr_setdetachstate(a, b),
             "_pthread_attr_setstacksize"
@@ -1405,68 +1404,13 @@ impl DynEngine {
                 img.memory.write_bytes(a + 4, &1u32.to_le_bytes()).ok();
                 0
             }
-            // Single-threaded engine invariant: no guest thread can
-            // contend, so lock/unlock are no-ops over zero-initialised
-            // storage (interpreter parity). cond_wait returns as a
-            // spurious wakeup, which POSIX permits.
-            "_pthread_mutex_init" => img.mutex_init(a, b),
-            "_pthread_cond_init" => {
-                img.mem_set(a, 0, 64);
-                0
-            }
-            "_pthread_mutexattr_init" => {
-                img.mem_set(a, 0, 8);
-                0
-            }
-            "_pthread_rwlock_init" => {
-                img.mem_set(a, 0, 72);
-                0
-            }
-            "_pthread_rwlockattr_init" => {
-                img.mem_set(a, 0, 24);
-                0
-            }
-            "_pthread_rwlock_rdlock"
-            | "_pthread_rwlock_wrlock"
-            | "_pthread_rwlock_unlock"
-            | "_pthread_rwlock_tryrdlock"
-            | "_pthread_rwlock_trywrlock"
-            | "_pthread_rwlock_destroy"
-            | "_pthread_rwlockattr_destroy"
-            | "_pthread_rwlockattr_setkind_np" => 0,
-            "_pthread_mutex_lock" => match img.mutex_lock(a) {
-                crate::loader::BlockOutcome::Done(c) => c,
-                crate::loader::BlockOutcome::Blocked => 0,
-            },
-            "_pthread_mutex_unlock" => img.mutex_unlock(a),
-            "_pthread_mutex_trylock" => img.mutex_trylock(a),
-            "_pthread_mutex_destroy" => img.mutex_destroy(a),
-            "_pthread_mutexattr_settype" => img.mutexattr_settype(a, b as u32),
-            "_pthread_mutexattr_destroy" | "_pthread_cond_destroy" => 0,
-            "_pthread_cond_signal" => img.cond_signal(a),
-            "_pthread_cond_broadcast" => img.cond_broadcast(a),
-            "_pthread_cond_wait" => match img.cond_wait(a, b) {
-                crate::loader::BlockOutcome::Done(c) => c,
-                crate::loader::BlockOutcome::Blocked => 0,
-            },
-            "_pthread_cond_timedwait" => match img.cond_timedwait(a, b) {
-                crate::loader::BlockOutcome::Done(c) => c,
-                crate::loader::BlockOutcome::Blocked => 0,
-            },
-            "_pthread_join" => match img.pthread_join(a, b) {
-                crate::loader::BlockOutcome::Done(c) => c,
-                crate::loader::BlockOutcome::Blocked => 0,
-            },
+            s if crate::loader::LoadedImage::is_modelled_sync_symbol(s) => img
+                .modelled_sync_call(s, [a, b, c, state.x[3]])
+                .unwrap_or(0),
             "_pthread_exit" => {
                 img.thread_exit_current(a);
                 a
             }
-            "_pthread_self" => img.pthread_self(),
-            "_pthread_equal" => u64::from(a == b),
-            "_pthread_detach" => img.pthread_detach(a),
-            "_pthread_threadid_np" => img.pthread_threadid_np(a),
-            "_pthread_setname_np" => img.pthread_setname_np(a, b),
-            "_pthread_getname_np" => img.pthread_getname_np(a, b, c),
             "_printf" | "_fprintf" => {
                 // Darwin variadic: args are stack slots from sp.
                 let fmt_va = if symbol == "_printf" { a } else { b };
@@ -1578,17 +1522,6 @@ impl DynEngine {
                 0
             }
             "_gettimeofday" => img.write_timeval(a, b),
-            "_semaphore_create" => img.semaphore_create(b, state.x[3]),
-            "_semaphore_signal" => img.semaphore_signal(a),
-            "_semaphore_signal_all" => img.semaphore_signal_all(a),
-            "_semaphore_wait" => img.semaphore_wait(a),
-            "_semaphore_destroy" => img.semaphore_destroy(a),
-            "_dispatch_semaphore_create" => img.dispatch_semaphore_create(a as i64),
-            "_dispatch_semaphore_signal" => img.dispatch_semaphore_signal(a),
-            "_dispatch_semaphore_wait" => match img.dispatch_semaphore_wait2(a, b) {
-                crate::loader::BlockOutcome::Done(c) => c,
-                crate::loader::BlockOutcome::Blocked => 0,
-            },
             "_clock_gettime" => img.write_timespec(a, b),
             "_time" => {
                 let secs = img.wall_clock().0 as u64;

@@ -4473,7 +4473,9 @@ impl CpuBackend for Interpreter {
                                     Some(0)
                                 }
                                 "_gettimeofday" => Some(self.image.write_timeval(regs[0], regs[1])),
-                                "_pthread_attr_init" => Some(self.image.pthread_attr_init(regs[0])),
+                                s if crate::loader::LoadedImage::is_modelled_sync_symbol(s) => self
+                                    .image
+                                    .modelled_sync_call(s, [regs[0], regs[1], regs[2], regs[3]]),
                                 "_pthread_attr_destroy"
                                 | "_pthread_attr_setdetachstate"
                                 | "_pthread_attr_setstacksize"
@@ -4491,36 +4493,6 @@ impl CpuBackend for Interpreter {
                                 ),
                                 "__tlv_atexit" => {
                                     Some(self.image.tlv_atexit(regs[0], regs[1], regs[2]))
-                                }
-                                "_pthread_threadid_np" => {
-                                    Some(self.image.pthread_threadid_np(regs[0]))
-                                }
-                                "_pthread_setname_np" => {
-                                    Some(self.image.pthread_setname_np(regs[0], regs[1]))
-                                }
-                                "_pthread_getname_np" => {
-                                    Some(self.image.pthread_getname_np(regs[0], regs[1], regs[2]))
-                                }
-                                "_semaphore_create" => {
-                                    Some(self.image.semaphore_create(regs[1], regs[3]))
-                                }
-                                "_semaphore_signal" => Some(self.image.semaphore_signal(regs[0])),
-                                "_semaphore_signal_all" => {
-                                    Some(self.image.semaphore_signal_all(regs[0]))
-                                }
-                                "_semaphore_wait" => Some(self.image.semaphore_wait(regs[0])),
-                                "_semaphore_destroy" => Some(self.image.semaphore_destroy(regs[0])),
-                                "_dispatch_semaphore_create" => {
-                                    Some(self.image.dispatch_semaphore_create(regs[0] as i64))
-                                }
-                                "_dispatch_semaphore_signal" => {
-                                    Some(self.image.dispatch_semaphore_signal(regs[0]))
-                                }
-                                "_dispatch_semaphore_wait" => {
-                                    match self.image.dispatch_semaphore_wait2(regs[0], regs[1]) {
-                                        crate::loader::BlockOutcome::Done(code) => Some(code),
-                                        crate::loader::BlockOutcome::Blocked => Some(0),
-                                    }
                                 }
                                 "_clock_gettime" => {
                                     Some(self.image.write_timespec(regs[0], regs[1]))
@@ -4714,69 +4686,9 @@ impl CpuBackend for Interpreter {
                                         .ok();
                                     Some(0)
                                 }
-                                "_pthread_mutex_init" => {
-                                    Some(self.image.mutex_init(regs[0], regs[1]))
-                                }
-                                "_pthread_cond_init" => {
-                                    self.image.mem_set(regs[0], 0, 64);
-                                    Some(0)
-                                }
-                                "_pthread_mutexattr_init" => {
-                                    self.image.mem_set(regs[0], 0, 8);
-                                    Some(0)
-                                }
-                                "_pthread_rwlock_init" => {
-                                    self.image.mem_set(regs[0], 0, 72);
-                                    Some(0)
-                                }
-                                "_pthread_rwlockattr_init" => {
-                                    self.image.mem_set(regs[0], 0, 24);
-                                    Some(0)
-                                }
-                                "_pthread_rwlock_rdlock"
-                                | "_pthread_rwlock_wrlock"
-                                | "_pthread_rwlock_unlock"
-                                | "_pthread_rwlock_tryrdlock"
-                                | "_pthread_rwlock_trywrlock"
-                                | "_pthread_rwlock_destroy"
-                                | "_pthread_rwlockattr_destroy"
-                                | "_pthread_rwlockattr_setkind_np" => Some(0),
-                                "_pthread_mutex_lock" => match self.image.mutex_lock(regs[0]) {
-                                    crate::loader::BlockOutcome::Done(c) => Some(c),
-                                    crate::loader::BlockOutcome::Blocked => Some(0),
-                                },
-                                "_pthread_mutex_unlock" => Some(self.image.mutex_unlock(regs[0])),
-                                "_pthread_mutex_trylock" => Some(self.image.mutex_trylock(regs[0])),
-                                "_pthread_mutex_destroy" => Some(self.image.mutex_destroy(regs[0])),
-                                "_pthread_mutexattr_settype" => {
-                                    Some(self.image.mutexattr_settype(regs[0], regs[1] as u32))
-                                }
-                                "_pthread_mutexattr_destroy" | "_pthread_cond_destroy" => Some(0),
-                                "_pthread_cond_signal" => Some(self.image.cond_signal(regs[0])),
-                                "_pthread_cond_broadcast" => {
-                                    Some(self.image.cond_broadcast(regs[0]))
-                                }
-                                "_pthread_cond_wait" => {
-                                    match self.image.cond_wait(regs[0], regs[1]) {
-                                        crate::loader::BlockOutcome::Done(c) => Some(c),
-                                        crate::loader::BlockOutcome::Blocked => Some(0),
-                                    }
-                                }
-                                "_pthread_cond_timedwait" => {
-                                    match self.image.cond_timedwait(regs[0], regs[1]) {
-                                        crate::loader::BlockOutcome::Done(c) => Some(c),
-                                        crate::loader::BlockOutcome::Blocked => Some(0),
-                                    }
-                                }
-                                "_pthread_join" => {
-                                    match self.image.pthread_join(regs[0], regs[1]) {
-                                        crate::loader::BlockOutcome::Done(c) => Some(c),
-                                        crate::loader::BlockOutcome::Blocked => Some(0),
-                                    }
-                                }
-                                "_pthread_self" => Some(self.image.pthread_self()),
-                                "_pthread_equal" => Some(u64::from(regs[0] == regs[1])),
-                                "_pthread_detach" => Some(self.image.pthread_detach(regs[0])),
+                                s if crate::loader::LoadedImage::is_modelled_sync_symbol(s) => self
+                                    .image
+                                    .modelled_sync_call(s, [regs[0], regs[1], regs[2], regs[3]]),
                                 s if crate::loader::is_iostream_ctor_dtor(s) => {
                                     if s.contains("6sentryC1") {
                                         self.image.memory.write_bytes(regs[0] + 8, &[1]).ok();

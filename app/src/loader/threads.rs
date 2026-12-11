@@ -860,4 +860,129 @@ impl LoadedImage {
         self.semaphores.remove(&(sem as u32));
         0
     }
+
+    /// Whether `symbol` belongs to the shared modelled
+    /// synchronisation cluster dispatched through
+    /// `modelled_sync_call` by both backends.
+    pub fn is_modelled_sync_symbol(symbol: &str) -> bool {
+        matches!(
+            symbol,
+            "_pthread_attr_init"
+                | "_pthread_threadid_np"
+                | "_pthread_setname_np"
+                | "_pthread_getname_np"
+                | "_semaphore_create"
+                | "_semaphore_signal"
+                | "_semaphore_signal_all"
+                | "_semaphore_wait"
+                | "_semaphore_destroy"
+                | "_dispatch_semaphore_create"
+                | "_dispatch_semaphore_signal"
+                | "_dispatch_semaphore_wait"
+                | "_pthread_mutex_init"
+                | "_pthread_cond_init"
+                | "_pthread_mutexattr_init"
+                | "_pthread_rwlock_init"
+                | "_pthread_rwlockattr_init"
+                | "_pthread_rwlock_rdlock"
+                | "_pthread_rwlock_wrlock"
+                | "_pthread_rwlock_unlock"
+                | "_pthread_rwlock_tryrdlock"
+                | "_pthread_rwlock_trywrlock"
+                | "_pthread_rwlock_destroy"
+                | "_pthread_rwlockattr_destroy"
+                | "_pthread_rwlockattr_setkind_np"
+                | "_pthread_mutex_lock"
+                | "_pthread_mutex_unlock"
+                | "_pthread_mutex_trylock"
+                | "_pthread_mutex_destroy"
+                | "_pthread_mutexattr_settype"
+                | "_pthread_mutexattr_destroy"
+                | "_pthread_cond_destroy"
+                | "_pthread_cond_signal"
+                | "_pthread_cond_broadcast"
+                | "_pthread_cond_wait"
+                | "_pthread_cond_timedwait"
+                | "_pthread_join"
+                | "_pthread_self"
+                | "_pthread_equal"
+                | "_pthread_detach"
+        )
+    }
+
+    /// Shared modelled semantics for the synchronisation import
+    /// cluster (Cycle 16, debt D1): one implementation used by
+    /// both backends so dispatch cannot diverge. `args` are guest
+    /// x0..x3. Returns None outside the cluster. Blocking
+    /// primitives map Blocked to result 0 here; each backend
+    /// performs the actual suspension from loader pending_block
+    /// state (interpreter post-call check, engine scheduler).
+    /// Deliberately excluded (backend-specific control flow or
+    /// known divergence): _pthread_create, _pthread_exit,
+    /// _pthread_attr_setdetachstate and
+    /// _pthread_attr_getdetachstate (the interpreter currently
+    /// no-ops these while the engine stores the value;
+    /// convergence is a behavioural change for a later cycle,
+    /// see module-inventory debt D1).
+    pub fn modelled_sync_call(&mut self, symbol: &str, args: [u64; 4]) -> Option<u64> {
+        let (a, b, c, d) = (args[0], args[1], args[2], args[3]);
+        let done = |o: BlockOutcome| match o {
+            BlockOutcome::Done(code) => code,
+            BlockOutcome::Blocked => 0,
+        };
+        Some(match symbol {
+            "_pthread_attr_init" => self.pthread_attr_init(a),
+            "_pthread_threadid_np" => self.pthread_threadid_np(a),
+            "_pthread_setname_np" => self.pthread_setname_np(a, b),
+            "_pthread_getname_np" => self.pthread_getname_np(a, b, c),
+            "_semaphore_create" => self.semaphore_create(b, d),
+            "_semaphore_signal" => self.semaphore_signal(a),
+            "_semaphore_signal_all" => self.semaphore_signal_all(a),
+            "_semaphore_wait" => self.semaphore_wait(a),
+            "_semaphore_destroy" => self.semaphore_destroy(a),
+            "_dispatch_semaphore_create" => self.dispatch_semaphore_create(a as i64),
+            "_dispatch_semaphore_signal" => self.dispatch_semaphore_signal(a),
+            "_dispatch_semaphore_wait" => done(self.dispatch_semaphore_wait2(a, b)),
+            "_pthread_mutex_init" => self.mutex_init(a, b),
+            "_pthread_cond_init" => {
+                self.mem_set(a, 0, 64);
+                0
+            }
+            "_pthread_mutexattr_init" => {
+                self.mem_set(a, 0, 8);
+                0
+            }
+            "_pthread_rwlock_init" => {
+                self.mem_set(a, 0, 72);
+                0
+            }
+            "_pthread_rwlockattr_init" => {
+                self.mem_set(a, 0, 24);
+                0
+            }
+            "_pthread_rwlock_rdlock"
+            | "_pthread_rwlock_wrlock"
+            | "_pthread_rwlock_unlock"
+            | "_pthread_rwlock_tryrdlock"
+            | "_pthread_rwlock_trywrlock"
+            | "_pthread_rwlock_destroy"
+            | "_pthread_rwlockattr_destroy"
+            | "_pthread_rwlockattr_setkind_np" => 0,
+            "_pthread_mutex_lock" => done(self.mutex_lock(a)),
+            "_pthread_mutex_unlock" => self.mutex_unlock(a),
+            "_pthread_mutex_trylock" => self.mutex_trylock(a),
+            "_pthread_mutex_destroy" => self.mutex_destroy(a),
+            "_pthread_mutexattr_settype" => self.mutexattr_settype(a, b as u32),
+            "_pthread_mutexattr_destroy" | "_pthread_cond_destroy" => 0,
+            "_pthread_cond_signal" => self.cond_signal(a),
+            "_pthread_cond_broadcast" => self.cond_broadcast(a),
+            "_pthread_cond_wait" => done(self.cond_wait(a, b)),
+            "_pthread_cond_timedwait" => done(self.cond_timedwait(a, b)),
+            "_pthread_join" => done(self.pthread_join(a, b)),
+            "_pthread_self" => self.pthread_self(),
+            "_pthread_equal" => u64::from(a == b),
+            "_pthread_detach" => self.pthread_detach(a),
+            _ => return None,
+        })
+    }
 }

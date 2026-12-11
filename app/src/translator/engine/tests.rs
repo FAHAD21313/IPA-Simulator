@@ -1243,7 +1243,7 @@ fn thread_mutex_block_and_wake() {
     assert_eq!(image.mutex_init(mutex, 0), 0);
     assert_eq!(
         image.mutex_lock(mutex),
-        crate::loader::BlockOutcome::Done(0)
+        crate::loader::threads::BlockOutcome::Done(0)
     );
     let out = image.host_malloc(8);
     assert_eq!(image.pthread_create(out, 0, 0x1000, 0), 0);
@@ -1251,7 +1251,7 @@ fn thread_mutex_block_and_wake() {
     image.set_current_thread(handle);
     assert_eq!(
         image.mutex_lock(mutex),
-        crate::loader::BlockOutcome::Blocked
+        crate::loader::threads::BlockOutcome::Blocked
     );
     assert_eq!(
         image.take_pending_block(),
@@ -1277,7 +1277,7 @@ fn thread_join_and_semaphore_handoff() {
     let retval = image.host_malloc(8);
     assert_eq!(
         image.pthread_join(handle, retval),
-        crate::loader::BlockOutcome::Blocked
+        crate::loader::threads::BlockOutcome::Blocked
     );
     assert_eq!(
         image.take_pending_block(),
@@ -1295,7 +1295,7 @@ fn thread_join_and_semaphore_handoff() {
     assert_ne!(sem, 0);
     assert_eq!(
         image.dispatch_semaphore_wait2(sem, u64::MAX),
-        crate::loader::BlockOutcome::Blocked
+        crate::loader::threads::BlockOutcome::Blocked
     );
     assert_eq!(
         image.take_pending_block(),
@@ -1306,7 +1306,7 @@ fn thread_join_and_semaphore_handoff() {
     // Count unchanged by handoff: next wait still blocks.
     assert_eq!(
         image.dispatch_semaphore_wait2(sem, 0),
-        crate::loader::BlockOutcome::Done(1)
+        crate::loader::threads::BlockOutcome::Done(1)
     );
 }
 

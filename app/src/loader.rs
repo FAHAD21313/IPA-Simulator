@@ -15,7 +15,7 @@ pub use guest_memory::{
     STACK_RESERVE_BYTES,
 };
 use threads::MutexState;
-pub use threads::{BlockKey, BlockOutcome, GuestThreadInfo};
+pub use threads::{BlockKey, GuestThreadInfo};
 
 /// Bind symbols that denote data (classes, metaclasses, protocols, ivar
 /// offsets, the empty cache) rather than callable functions.
