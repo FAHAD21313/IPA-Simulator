@@ -2210,8 +2210,12 @@ fn translate_instr(
                 load_to(buf, Reg::Rcx, addr);
                 load_guest_c(buf, &mut ctx.cache, Reg::Rdx, rs, false);
                 if access < 8 {
+                    // 32-bit AND: imm32 zero-extends the result,
+                    // clearing the upper half. A 64-bit AND with
+                    // imm=0xFFFFFFFF would sign-extend to an
+                    // all-ones mask (Cycle-18.1 defect).
                     let mask = (1u64 << (access * 8)) - 1;
-                    buf.alu_imm(AluOp::And, Reg::Rdx, mask as i64, OpSize::Q);
+                    buf.alu_imm(AluOp::And, Reg::Rdx, mask as i64, OpSize::D);
                 }
                 buf.alu_reg(AluOp::Cmp, Operand::Reg(Reg::Rcx), Reg::Rdx, OpSize::Q);
                 let done_label = ctx.fresh_label();
@@ -2232,9 +2236,10 @@ fn translate_instr(
                 load_guest_c(buf, &mut ctx.cache, Reg::Rdx, rs, false);
                 load_guest_c(buf, &mut ctx.cache, Reg::R9, rs + 1, false);
                 if access < 8 {
+                    // 32-bit ANDs zero-extend (see CAS note above).
                     let mask = (1u64 << (access * 8)) - 1;
-                    buf.alu_imm(AluOp::And, Reg::Rdx, mask as i64, OpSize::Q);
-                    buf.alu_imm(AluOp::And, Reg::R9, mask as i64, OpSize::Q);
+                    buf.alu_imm(AluOp::And, Reg::Rdx, mask as i64, OpSize::D);
+                    buf.alu_imm(AluOp::And, Reg::R9, mask as i64, OpSize::D);
                 }
                 let done_label = ctx.fresh_label();
                 buf.alu_reg(AluOp::Cmp, Operand::Reg(Reg::Rcx), Reg::Rdx, OpSize::Q);

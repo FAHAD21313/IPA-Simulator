@@ -1150,8 +1150,10 @@ pub fn decode(word: u32) -> Result<Decoded, DecodeError> {
         return Ok(Decoded::Hint);
     }
 
-    // CLREX (exact word; would otherwise match the barrier mask).
-    if word == 0xD503_305F {
+    // CLREX: CRm immediate in bits[11:8] (default imm=15 ->
+    // 0xD5033F5F). Mask the imm field out; checked before the
+    // barrier space below, whose mask it also matches.
+    if word & 0xFFFF_F0FF == 0xD503_305F {
         return Ok(Decoded::Clrex);
     }
 
@@ -1258,21 +1260,25 @@ pub fn decode(word: u32) -> Result<Decoded, DecodeError> {
                 return Err(reserved("CAS encoding with Rt2 != 11111"));
             }
             (1 << size_log2, false, true, false, false)
+        } else if o1 && size_log2 >= 2 {
+            // LDXP/STXP pair (size is bits[31:30] = 10/11 here).
+            // Rt2 may legally be 31 (XZR as second register) --
+            // size bits, not Rt2, distinguish pairs from CASP.
+            let access = match size_log2 {
+                2 => 4,
+                3 => 8,
+                _ => unreachable!("size_log2 >= 2 is 2 or 3"),
+            };
+            (access, true, false, false, false)
         } else if o1 && rt2 == 31 {
-            if size_log2 >= 2 {
-                return Err(reserved("CASP encoding with size bit31 set"));
-            }
+            // CASP (bit31=0 here): Rs/Rt must be even.
             if rs % 2 == 1 || rd % 2 == 1 {
                 return Err(reserved("CASP with odd Rs/Rt register"));
             }
             (4 << size_log2, false, false, true, false)
         } else if o1 {
-            let access = match size_log2 {
-                2 => 4,
-                3 => 8,
-                _ => return Err(reserved("load/store exclusive pair size encoding")),
-            };
-            (access, true, false, false, false)
+            // size<2 with Rt2!=11111: neither CASP nor a legal pair.
+            return Err(reserved("exclusive pair encoding with size<2"));
         } else if o2 {
             // LDAR/STLR family: Rs and Rt2 fields are fixed 11111.
             if rs != 31 || rt2 != 31 {
@@ -1803,9 +1809,16 @@ mod tests {
             decode(w(2, 1, 0, 1, 1, 0, 5, 2, 3)).is_err(),
             "CAS Rt2!=11111"
         );
-        assert!(
-            decode(w(2, 0, 0, 1, 2, 0, 31, 5, 4)).is_err(),
-            "CASP bit31 set"
+        // size>=2 with Rt2=31 is a legal LDXP/STXP pair (XZR second
+        // register), not CASP: size bits distinguish the classes
+        // (Cycle-18.1 correction of the earlier CASP-bit31 claim).
+        assert_eq!(
+            excl(w(2, 0, 1, 1, 31, 0, 31, 5, 4)),
+            (4, true, true, false, false, false)
+        );
+        assert_eq!(
+            excl(w(3, 0, 0, 1, 7, 1, 31, 5, 4)),
+            (8, false, true, false, false, false)
         );
         assert!(
             decode(w(0, 0, 0, 1, 3, 0, 31, 5, 4)).is_err(),
@@ -1831,7 +1844,11 @@ mod tests {
             decode(w(0, 1, 1, 0, 31, 1, 4, 20, 8)).is_err(),
             "LDAR Rt2!=11111"
         );
-        // CLREX exact word.
-        assert_eq!(decode(0xD503_305F).unwrap(), Decoded::Clrex);
+        // CLREX: CRm immediate field bits[11:8], all 16 encodings,
+        // default imm=15 -> 0xD5033F5F (Cycle-18.1).
+        for imm in 0..16u32 {
+            assert_eq!(decode(0xD503_305F | (imm << 8)).unwrap(), Decoded::Clrex);
+        }
+        assert_eq!(decode(0xD503_3F5F).unwrap(), Decoded::Clrex);
     }
 }
