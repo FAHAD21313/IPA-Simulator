@@ -759,9 +759,11 @@ impl Interpreter {
                 self.set_reg_zr(rs, old);
                 return Ok(());
             }
-            if o1 && rt2 == 31 {
+            if o1 && rt2 == 31 && size < 2 {
                 // CASP: bit31=0 (size<2), Rs/Rt even (else reserved).
-                if size >= 2 || rs % 2 == 1 || rt % 2 == 1 {
+                // size>=2 with Rt2=31 is LDXP/STXP (XZR second
+                // register), handled by the pair path below.
+                if rs % 2 == 1 || rt % 2 == 1 {
                     return Err(Self::unsupported(word, cur));
                 }
                 let elem = 4usize << size;
@@ -1992,7 +1994,8 @@ impl Interpreter {
         }
 
         // CLREX: clear this thread's exclusive reservation.
-        if word == 0xD503_305F {
+        // CRm immediate in bits[11:8] (default imm=15).
+        if word & 0xFFFF_F0FF == 0xD503_305F {
             self.excl_reservation = None;
             return Ok(());
         }
@@ -5171,5 +5174,45 @@ mod tests {
             0xDEAD_BEEF_CAFE_F00D
         );
         assert_eq!(interp.image.memory.read_u64(cell + 80).expect("status"), 1);
+    }
+
+    #[test]
+    fn cas32_expected_upper_bits_ignored_interpreter() {
+        use crate::arm64::synth;
+        use crate::macho::MachO;
+        let w = vec![
+            synth::mov_reg(5, 0),
+            synth::movz(true, 0x3344, 0, 1),
+            synth::movk(true, 0x1122, 1, 1),
+            synth::movk(true, 0x0000, 2, 1),
+            synth::movk(true, 0xDEAD, 3, 1),
+            synth::movz(false, 0xDEF0, 0, 2),
+            synth::movk(false, 0x9ABC, 1, 2),
+            cas_word_i(2, 1, 2, 5),
+            synth::ldst_unsigned(3, 0, 2, 5, 1),
+            synth::ldst_unsigned(3, 0, 3, 5, 2),
+            synth::ret(),
+        ];
+        let macho =
+            MachO::parse(crate::translator::bench::synth_macho(&w), "synth").expect("synth macho");
+        let entry = macho.entry_point();
+        let mut image = crate::loader::load_images(&macho, "synth", &[]).expect("load synth");
+        let cell = image.host_malloc(64);
+        image.memory.write_u64(cell, 0x1122_3344).expect("seed");
+        let mut interp = Interpreter::new(image, entry, None);
+        interp.x[0] = cell;
+        let _ = interp.run_trace(10000);
+        assert_eq!(
+            interp.image.memory.read_u64(cell).expect("cell"),
+            0x9ABC_DEF0
+        );
+        assert_eq!(
+            interp.image.memory.read_u64(cell + 16).expect("rs"),
+            0x1122_3344
+        );
+        assert_eq!(
+            interp.image.memory.read_u64(cell + 24).expect("rt"),
+            0x9ABC_DEF0
+        );
     }
 }

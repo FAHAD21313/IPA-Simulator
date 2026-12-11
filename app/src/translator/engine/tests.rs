@@ -1607,7 +1607,7 @@ fn ldxr_stxr_success_and_clrex_failure() {
 
     // Failure: CLREX between LDXR and STXR clears the reservation;
     // STXR writes nothing and reports status 1.
-    let mut w = vec![synth::mov_reg(5, 0), ldxr_word(3, 1, 5), 0xD503_305F];
+    let mut w = vec![synth::mov_reg(5, 0), ldxr_word(3, 1, 5), 0xD503_3F5F];
     w.extend(mov64(2, 0xCAFE_F00D));
     w.push(stxr_word(3, 3, 2, 5));
     w.push(str_x(3, 5, 16));
@@ -1718,4 +1718,89 @@ fn exclusive_cross_thread_interference_fails_stxr() {
     );
     assert_eq!(img.memory.read_u64(cell + 80).expect("status"), 1);
     assert_eq!(engine.stats.fallback_count, 0);
+}
+
+#[test]
+fn cas32_expected_upper_bits_are_ignored() {
+    // Cycle-18.1 regression: the compare operand mask must be a
+    // 32-bit AND (zero-extending), not a sign-extended 64-bit AND
+    // with imm32 0xFFFFFFFF (which becomes an all-ones mask).
+    // Rs carries garbage in its upper 32 bits; CAS32 compares only
+    // the low word, and the Rs writeback is zero-extended.
+    let mut w = vec![synth::mov_reg(5, 0)];
+    w.extend(mov64(1, 0xDEAD_0000_1122_3344));
+    w.extend(mov64(2, 0x1234_5678_9ABC_DEF0));
+    w.push(cas_word(2, 1, 2, 5));
+    w.push(str_x(1, 5, 16));
+    w.push(str_x(2, 5, 24));
+    w.push(synth::ret());
+    let (mut image, entry) = image_from_words(&w);
+    let cell = image.host_malloc(64);
+    image.memory.write_u64(cell, 0x1122_3344).expect("seed");
+    let mut engine = DynEngine::new(image).expect("engine");
+    let mut st = GuestState::default();
+    st.x[0] = cell;
+    let _ = engine.run(entry, &mut st);
+    let img = &engine.ctx().image;
+    assert_eq!(img.memory.read_u64(cell).expect("cell"), 0x9ABC_DEF0);
+    assert_eq!(img.memory.read_u64(cell + 16).expect("rs"), 0x1122_3344);
+    assert_eq!(
+        img.memory.read_u64(cell + 24).expect("rt"),
+        0x1234_5678_9ABC_DEF0
+    );
+}
+
+#[test]
+fn casp32_expected_upper_bits_are_ignored() {
+    let mut w = vec![synth::mov_reg(6, 0)];
+    w.extend(mov64(2, 0xAAAA_0000_1111_1111));
+    w.extend(mov64(3, 0xBBBB_0000_2222_2222));
+    w.extend(mov32(4, 0x3333_3333));
+    w.extend(mov32(5, 0x4444_4444));
+    w.push(casp_word(0, 2, 4, 6));
+    w.push(str_x(2, 6, 32));
+    w.push(str_x(3, 6, 40));
+    w.push(synth::ret());
+    let (mut image, entry) = image_from_words(&w);
+    let cell = image.host_malloc(96);
+    image
+        .memory
+        .write_u64(cell, 0x2222_2222_1111_1111)
+        .expect("seed");
+    let mut engine = DynEngine::new(image).expect("engine");
+    let mut st = GuestState::default();
+    st.x[0] = cell;
+    let _ = engine.run(entry, &mut st);
+    let img = &engine.ctx().image;
+    assert_eq!(
+        img.memory.read_u64(cell).expect("pair"),
+        0x4444_4444_3333_3333
+    );
+    assert_eq!(img.memory.read_u64(cell + 32).expect("rs"), 0x1111_1111);
+    assert_eq!(img.memory.read_u64(cell + 40).expect("rs1"), 0x2222_2222);
+}
+
+#[test]
+fn ldxp_stxp_second_register_xzr() {
+    // LDXP/STXP with Rt2=31 (XZR): legal pair encoding (size>=2);
+    // the second element loads to / stores from XZR (discarded/0).
+    let mut w = vec![synth::mov_reg(5, 0), ldxp_word(3, 3, 31, 5)];
+    w.push(str_x(3, 5, 32));
+    w.extend(mov64(4, 0xFEED));
+    w.push(stxp_word(3, 8, 4, 31, 5));
+    w.push(str_x(8, 5, 40));
+    w.push(synth::ret());
+    let (mut image, entry) = image_from_words(&w);
+    let cell = image.host_malloc(96);
+    image.memory.write_u64(cell, 0xABCD).expect("seed lo");
+    image.memory.write_u64(cell + 8, 0x5555).expect("seed hi");
+    let mut engine = DynEngine::new(image).expect("engine");
+    let mut st = GuestState::default();
+    st.x[0] = cell;
+    let _ = engine.run(entry, &mut st);
+    let img = &engine.ctx().image;
+    assert_eq!(img.memory.read_u64(cell + 32).expect("lo"), 0xABCD);
+    assert_eq!(img.memory.read_u64(cell + 40).expect("status"), 0);
+    assert_eq!(img.memory.read_u64(cell).expect("cell lo"), 0xFEED);
+    assert_eq!(img.memory.read_u64(cell + 8).expect("cell hi"), 0);
 }
