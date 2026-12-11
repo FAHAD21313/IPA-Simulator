@@ -1,5 +1,14 @@
 //! Flat guest memory model (extracted from loader.rs; see
 //! `docs/architecture/overview.md` dependency boundaries).
+//!
+//! Ownership contract (Cycle 16): `GuestMemory` is owned solely
+//! by `LoadedImage` in the parent loader module. Loader
+//! subsystems (`threads`, `objc`, `swift_meta`, `uikit`,
+//! `foundation`, `darwin`) and both execution backends access
+//! it only through `LoadedImage` methods/fields — no raw guest
+//! pointers are cached across calls, and the flat arena itself
+//! never moves after load (backends take a base pointer for
+//! translated-code access under the loader borrow).
 
 #[derive(Debug)]
 pub struct MemoryFault {
