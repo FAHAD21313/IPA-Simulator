@@ -87,6 +87,7 @@ fn real_main() -> AppResult<(String, Option<AppError>, Option<i32>)> {
             image.profile = device_profile.clone();
             image.has_scene_configurations = pkg.has_scene_configurations;
             image.scene_delegate_class_name = pkg.scene_delegate_class.clone();
+            image.assets_car = pkg.assets_car_bytes.clone();
             if cli.native {
                 let native_window = cli.gui.then(|| window::WindowConfig {
                     title: pkg.executable.clone(),
@@ -206,6 +207,10 @@ fn run_native_inner(
     }
     if gui {
         engine.config.pump = Some(window::pump_nonblocking);
+        // Interactive GUI runs stay in the modelled UIApplicationMain
+        // run loop until the window closes; smoke/deterministic
+        // runs drain virtual-clock work and return.
+        engine.config.ui_persistent = !window_smoke;
     }
     let mut state = translator::GuestState {
         sp: engine.ctx().image.memory.stack_top(),

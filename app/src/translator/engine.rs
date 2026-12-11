@@ -55,6 +55,10 @@ const PRESERVE_X0: u64 = u64::MAX;
 /// resuming the guest caller.
 const UI_PRESERVE_X0: u64 = u64::MAX - 1;
 
+/// Guest-IMP callback marker: preserve the IMP's x0 return value
+/// verbatim on sentinel return (real objc_msgSend dispatch).
+const GUEST_IMP_PRESERVE_X0: u64 = u64::MAX - 2;
+
 /// UIApplicationMain launch stages (legacy delegate path plus the
 /// scene path when the bundle declares scene configurations).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -79,6 +83,8 @@ struct UiLaunch {
     session: u64,
     scene_delegate: u64,
     scene_delegate_class: u64,
+    options: u64,
+    config_obj: u64,
     caller_lr: u64,
     idle_turns: u32,
     appeared: bool,
@@ -209,6 +215,13 @@ pub struct EngineConfig {
     /// pass a plain function pointer (e.g. `window::pump_nonblocking`).
     pub pump: Option<fn()>,
     pub pump_interval: u64,
+    /// Interactive persistence: the modelled UIApplicationMain
+    /// run loop stays alive (blocking host-pump slices, no
+    /// busy-wait) until the host window closes, mirroring UIKit
+    /// where UIApplicationMain never returns during normal
+    /// execution. False (default deterministic mode): the
+    /// launch pump drains virtual-clock work and then returns.
+    pub ui_persistent: bool,
 }
 
 impl Default for EngineConfig {
@@ -219,6 +232,7 @@ impl Default for EngineConfig {
             max_instructions: u64::MAX,
             pump: None,
             pump_interval: 512,
+            ui_persistent: false,
         }
     }
 }
@@ -452,7 +466,13 @@ impl DynEngine {
     /// (Some) or None when entering a stage for the first time.
     /// Sets `state.pc` to the next guest IMP to run, or finishes
     /// (pc = caller return address, x0 = 0).
-    fn ui_advance(&mut self, state: &mut GuestState, ret_pc: u64, mut result: Option<bool>) {
+    fn ui_advance(
+        &mut self,
+        state: &mut GuestState,
+        ret_pc: u64,
+        mut result: Option<bool>,
+        raw_x0: u64,
+    ) {
         for _ in 0..128 {
             let Some(mut launch) = self.ui_launch.take() else {
                 return;
@@ -510,20 +530,29 @@ impl DynEngine {
                         if let Some(cls) = self.ctx.image.external_class("UISceneSession") {
                             launch.session = self.ctx.image.alloc_object(cls).unwrap_or(0);
                         }
+                        if let Some(cls) = self.ctx.image.external_class("UISceneConnectionOptions")
+                        {
+                            launch.options = self.ctx.image.alloc_object(cls).unwrap_or(0);
+                        }
                     }
-                    if result.is_none()
-                        && let Some((imp, sel)) = self.ctx.image.find_imp(
+                    if result.is_none() {
+                        if let Some((imp, sel)) = self.ctx.image.find_imp(
                             launch.delegate_class,
-                            "application:configurationForConnectingScene:session:",
-                        )
-                    {
-                        self.ui_launch = Some(launch);
-                        let (scene, session) = (
-                            self.ui_launch.as_ref().map_or(0, |u| u.scene),
-                            self.ui_launch.as_ref().map_or(0, |u| u.session),
-                        );
-                        self.ui_jump(state, imp, launch.delegate, sel, scene, session, 0);
-                        return;
+                            "application:configurationForConnectingSceneSession:options:",
+                        ) {
+                            let (session, options) = (launch.session, launch.options);
+                            self.ui_launch = Some(launch);
+                            self.ui_jump(state, imp, launch.delegate, sel, session, options, 0);
+                            return;
+                        }
+                    } else if raw_x0 != 0 {
+                        // Returned UISceneConfiguration object: record
+                        // its delegate class for the connect stage.
+                        launch.config_obj = raw_x0;
+                        let dc = self.ctx.image.config_delegate_class_of(raw_x0);
+                        if dc != 0 {
+                            launch.scene_delegate_class = dc;
+                        }
                     }
                     launch.stage = UiStage::SceneConnect;
                     self.ui_launch = Some(launch);
@@ -532,18 +561,37 @@ impl DynEngine {
                 UiStage::SceneConnect => {
                     if result.is_none() {
                         if launch.scene_delegate == 0 {
-                            let cls = self
-                                .ctx
-                                .image
-                                .scene_delegate_class_name
-                                .clone()
-                                .map(|n| self.ctx.image.objc_class_by_name(&n))
-                                .unwrap_or(0);
+                            // Resolution order: configuration's
+                            // delegateClass, manifest class name,
+                            // then the app delegate itself when it
+                            // implements the scene-delegate method.
+                            let mut cls = launch.scene_delegate_class;
+                            if cls == 0 {
+                                cls = self
+                                    .ctx
+                                    .image
+                                    .scene_delegate_class_name
+                                    .clone()
+                                    .map(|n| self.ctx.image.objc_class_by_name(&n))
+                                    .unwrap_or(0);
+                            }
+                            let mut dlg = 0u64;
                             if cls != 0 {
                                 launch.scene_delegate_class = cls;
-                                launch.scene_delegate =
-                                    self.ctx.image.alloc_object(cls).unwrap_or(0);
+                                dlg = self.ctx.image.alloc_object(cls).unwrap_or(0);
+                            } else if self
+                                .ctx
+                                .image
+                                .find_imp(
+                                    launch.delegate_class,
+                                    "scene:willConnectToSession:options:",
+                                )
+                                .is_some()
+                            {
+                                launch.scene_delegate_class = launch.delegate_class;
+                                dlg = launch.delegate;
                             }
+                            launch.scene_delegate = dlg;
                         }
                         if launch.scene_delegate != 0
                             && let Some((imp, sel)) = self.ctx.image.find_imp(
@@ -551,10 +599,14 @@ impl DynEngine {
                                 "scene:willConnectToSession:options:",
                             )
                         {
-                            let (dlg, scene, session) =
-                                (launch.scene_delegate, launch.scene, launch.session);
+                            let (dlg, scene, session, options) = (
+                                launch.scene_delegate,
+                                launch.scene,
+                                launch.session,
+                                launch.options,
+                            );
                             self.ui_launch = Some(launch);
-                            self.ui_jump(state, imp, dlg, sel, scene, session, 0);
+                            self.ui_jump(state, imp, dlg, sel, scene, session, options);
                             return;
                         }
                     }
@@ -581,7 +633,8 @@ impl DynEngine {
                     };
                     let selname =
                         ["viewDidLoad", "viewWillAppear:", "viewDidAppear:"][step as usize];
-                    if let Some((imp, sel)) = self.ctx.image.find_imp(root, selname) {
+                    let root_class = self.ctx.image.memory.read_u64(root).unwrap_or(0);
+                    if let Some((imp, sel)) = self.ctx.image.find_imp(root_class, selname) {
                         self.ui_launch = Some(launch);
                         self.ui_jump(state, imp, root, sel, 0, 0, 0);
                         return;
@@ -601,6 +654,16 @@ impl DynEngine {
                     launch.idle_turns += 1;
                     let idle = launch.idle_turns;
                     self.ui_launch = Some(launch);
+                    if self.config.ui_persistent {
+                        // Interactive: block briefly on the host
+                        // window (no busy-wait) until it closes;
+                        // UIApplicationMain never returns otherwise.
+                        if crate::window::pump_slice(0.016) {
+                            self.ui_finish(state, ret_pc);
+                            return;
+                        }
+                        continue;
+                    }
                     if self.config.pump.is_some() {
                         if let Some(pump) = self.config.pump {
                             pump();
@@ -973,12 +1036,14 @@ impl DynEngine {
                             session: 0,
                             scene_delegate: 0,
                             scene_delegate_class: 0,
+                            options: 0,
+                            config_obj: 0,
                             caller_lr: state.x[30],
                             idle_turns: 0,
                             appeared: false,
                         });
                         let caller_lr = state.x[30];
-                        self.ui_advance(state, caller_lr, None);
+                        self.ui_advance(state, caller_lr, None, 0);
                         return ImportAction::Continue;
                     }
                     None => 0,
@@ -1303,13 +1368,26 @@ impl DynEngine {
             }
             "_NSStringFromClass" => img.ns_string_from_class(a).unwrap_or(0),
             "_objc_msgSend" => {
+                // Real dispatch first: guest IMPs in the receiver
+                // class method lists run as guest callbacks.
+                if let Some(sel_name) = img.memory.read_cstring(b)
+                    && let Some((imp, _sel)) = img.objc_resolve_imp(a, &sel_name)
+                {
+                    self.callback_stack
+                        .push((state.x[30], GUEST_IMP_PRESERVE_X0));
+                    state.x[30] = GUEST_CALLBACK_SENTINEL;
+                    state.pc = imp;
+                    return ImportAction::Continue;
+                }
                 let fp = [
                     f64::from_bits(state.v[0] as u64),
                     f64::from_bits(state.v[1] as u64),
                     f64::from_bits(state.v[2] as u64),
                     f64::from_bits(state.v[3] as u64),
                 ];
-                let r = img.objc_msg_send(a, b, false, fp, state.x[8], c, state.x[3], state.x[4]);
+                let r = img.objc_msg_send(
+                    a, b, false, fp, state.x[8], c, state.x[3], state.x[4], state.x[5],
+                );
                 if matches!(
                     img.memory.read_cstring(b).as_deref(),
                     Some("pointSize" | "scale" | "nativeScale")
@@ -1319,13 +1397,30 @@ impl DynEngine {
                 r
             }
             "_objc_msgSendSuper2" | "_objc_msgSendSuper" => {
+                // Super dispatch: receiver/class from the objc_super
+                // struct in x0; guest IMPs run first when present.
+                let sup_obj = img.memory.read_u64(a).unwrap_or(0);
+                let sup_cls = img.memory.read_u64(a + 8).unwrap_or(0);
+                if let Some(sel_name) = img.memory.read_cstring(b)
+                    && sup_cls != 0
+                    && let Some((imp, _sel)) = img.find_imp(sup_cls, &sel_name)
+                {
+                    self.callback_stack
+                        .push((state.x[30], GUEST_IMP_PRESERVE_X0));
+                    state.x[0] = sup_obj;
+                    state.x[30] = GUEST_CALLBACK_SENTINEL;
+                    state.pc = imp;
+                    return ImportAction::Continue;
+                }
                 let fp = [
                     f64::from_bits(state.v[0] as u64),
                     f64::from_bits(state.v[1] as u64),
                     f64::from_bits(state.v[2] as u64),
                     f64::from_bits(state.v[3] as u64),
                 ];
-                let r = img.objc_msg_send(a, b, true, fp, state.x[8], c, state.x[3], state.x[4]);
+                let r = img.objc_msg_send(
+                    a, b, true, fp, state.x[8], c, state.x[3], state.x[4], state.x[5],
+                );
                 if matches!(
                     img.memory.read_cstring(b).as_deref(),
                     Some("pointSize" | "scale" | "nativeScale")
@@ -1386,6 +1481,35 @@ impl DynEngine {
             "_dyld_get_image_vmaddr_slide" => img.dyld_image_slide(a),
             "_dyld_get_image_name" => img.dyld_image_name(a),
             "_swift_dynamicCastObjCClass" => img.swift_dynamic_cast_objc_class(a, b),
+            "_objc_autoreleaseReturnValue" => a,
+            "_swift_dynamicCastClassUnconditional" => {
+                img.swift_dynamic_cast_class_unconditional(a, b)
+            }
+            "_$s10Foundation3URLVMa" => img.url_metadata(),
+            "_swift_bridgeObjectRetain_n" => a,
+            "_swift_getObjectType" => img.swift_get_object_type(a),
+            "_$sSS6appendyySSF" => {
+                img.string_append(state.x[8], a, b);
+                0
+            }
+            "_$ss11_StringGutsV4growyySiF" => {
+                img.string_guts_grow(state.x[8], a);
+                0
+            }
+            "_swift_once" => {
+                // swift_once(token, fn, context): run fn(context)
+                // exactly once; token word ~0 marks done.
+                if img.memory.read_u64(a).unwrap_or(u64::MAX) == u64::MAX || b == 0 {
+                    0
+                } else {
+                    img.memory.write_u64(a, u64::MAX).ok();
+                    self.callback_stack.push((state.x[30], 0));
+                    state.x[0] = c;
+                    state.x[30] = GUEST_CALLBACK_SENTINEL;
+                    state.pc = b;
+                    return ImportAction::Continue;
+                }
+            }
             "_$s10Foundation4DataV36_unconditionallyBridgeFromObjectiveCyACSo6NSDataCSgFZ" => {
                 let (w0, w1, w2) = img.data_unconditionally_bridge(a);
                 state.x[1] = w1;
@@ -1875,9 +1999,13 @@ impl DynEngine {
                     Some((0, _)) => return EngineOutcome::MainReturned,
                     Some((ret_pc, ret_val)) => {
                         if ret_val == UI_PRESERVE_X0 {
-                            let result = state.x[0] & 1 == 1;
-                            self.ui_advance(state, ret_pc, Some(result));
+                            let raw = state.x[0];
+                            let result = raw & 1 == 1;
+                            self.ui_advance(state, ret_pc, Some(result), raw);
                             pc = state.pc;
+                        } else if ret_val == GUEST_IMP_PRESERVE_X0 {
+                            state.pc = ret_pc;
+                            pc = ret_pc;
                         } else if ret_val == PRESERVE_X0 {
                             state.x[0] = self.ctx.image.complete_pending_access(state.x[0]);
                             state.pc = ret_pc;

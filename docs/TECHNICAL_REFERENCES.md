@@ -133,6 +133,31 @@ documented for `UIView.safeAreaInsets` on current Pro Max
 hardware; they are reported-identity values in the profile,
 not simulated capabilities.
 
+## Cycle 10 references
+
+- Apple Developer Documentation (JSON endpoints):
+  `uikit/uiapplicationmain` (`UIApplicationMain` never returns
+  during normal execution; the app delegate callbacks and the
+  run loop are driven by it),
+  `uikit/transitioning-to-the-uikit-scene-based-life-cycle`
+  (scene manifest declares scene support; the delegate
+  supplies a `UISceneConfiguration` via
+  `application(_:configurationForConnectingSceneSession:options:)`
+  and the scene delegate builds its window in
+  `scene(_:willConnectToSession:options:)`),
+  `corefoundation/cfrunloop` (run-loop sources, timers,
+  modes; blocking waits until work or a stop condition),
+  `swiftui/uihostingcontroller` (hosting controller used to
+  embed SwiftUI content in a UIKit hierarchy; consulted while
+  following the guest's root-view-controller construction).
+- Assets.car (compiled asset catalog) rendition records:
+  48-byte records with a 20-byte name field, u16 fields, and a
+  u32 data offset at +32, followed by the rendition payload
+  (for colors: color-space i32 + RGBA components). Empirically
+  validated against the sample catalog; see the cycle-10 note
+  in `IMPLEMENTATION_REPORT.md` on the exact payload base
+  still being backlog.
+
 ## Earlier cycles (still load-bearing)
 
 - Swift 6.0.3 `Metadata.h`/`ProtocolConformance.cpp` (witness

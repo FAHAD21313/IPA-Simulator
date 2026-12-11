@@ -920,3 +920,80 @@ CFRunLoop/DispatchQueue.main/safeAreaInsets documentation).
   `// SAFETY:`), zero `todo!`/`unimplemented!`, all TEMP trap
   diagnostics stripped.
 
+## Cycle 10 - persistent lifecycle, scene connection, real guest IMP dispatch
+
+- Scene-based lifecycle is now adopted whenever the
+  `UIApplicationSceneManifest` key is present, even without
+  `UISceneConfigurations` (the sample's manifest declares
+  `UIApplicationSupportsMultipleScenes: False` only). The
+  configuration selector is the corrected
+  `application:configurationForConnectingSceneSession:options:`
+  (not `:session:`), and the delegate class is captured from
+  the returned `UISceneConfiguration` object.
+- Interactive pump is persistent and event-driven: GUI mode
+  blocks in 16 ms slices and finishes only on host-window
+  close; deterministic mode keeps the bounded virtual-clock
+  drain from cycle 9. `UIApplicationMain` never returns
+  during normal execution in interactive mode.
+- Root cause found: neither backend ever dispatched
+  `objc_msgSend` to real guest IMPs - modelled selectors were
+  the only path, so guest method bodies (`init`, setters,
+  view-controller construction) silently returned 0/nil. Both
+  backends now walk the receiver's class method lists first
+  and execute guest IMPs as callbacks (engine
+  `GUEST_IMP_PRESERVE_X0` marker; interpreter
+  `FrameCompletion::PreserveX0`), falling through to modelled
+  selectors for system classes. A generic modelled `init*`
+  arm returns the receiver for system-class initializers
+  whose allocation already happened in `objc_alloc`.
+- Modelled imports added as guest evidence demanded them:
+  `_objc_autoreleaseReturnValue`,
+  `_swift_dynamicCastClassUnconditional`, `_swift_once`
+  (both backends), `_swift_bridgeObjectRetain_n`,
+  `_swift_getObjectType`, the Foundation URL metadata
+  accessor (generic VW modelled-metadata helper),
+  `_StringGuts.grow` (reallocation preserving contents and
+  count under the Swift 6 pair layout) and `String.append`.
+- `UIColor.colorNamed:...` now returns a modelled `UIColor`
+  instead of nil: components are extracted from Assets.car
+  rendition records (20-byte name field, u32 data offset at
+  +32, validated color-space + RGBA payload) when validation
+  succeeds, with a documented system-colour approximation as
+  fallback (the app runs in dark style). Exact CARArchive
+  payload-base resolution for every rendition remains
+  backlog. `CGColor` and `getRed:green:blue:alpha:` read the
+  stored components back.
+- Result: the guest `Stremio.SceneDelegate`
+  `scene:willConnectToSession:options:` IMP now executes its
+  real body and creates a key window. Root-view-controller
+  construction then routes through the guest's
+  `CoreInitializationErrorViewController`, whose
+  `init(nibName:bundle:)` is an unimplemented-initializer
+  trap (`__swift_stdlib_reportUnimplementedInitializer`,
+  strings verified in the binary), reached at call-site
+  pc 0x100b65b5c. Native stops with the loud
+  unsupported-import failure at the stub (0x100b93b4c);
+  `blocks_compiled: 4993`, `callouts: 56845`,
+  `instructions_weighted: 743828`, `fallback_count: 0`.
+  The interpreter in GUI window-smoke mode reaches the
+  identical endpoint with exactly 56,845 calls (last call
+  `__swift_stdlib_reportUnimplementedInitializer` from
+  0x100b65b5c, then the guest BRK), so backend parity holds
+  at the new endpoint. Without the GUI HostWindow policy the
+  interpreter still returns from modelled `UIApplicationMain`
+  immediately (cycle-9 policy) and the guest exits `_exit(0)`
+  after 56,429 calls.
+- The first genuine guest frame is therefore not yet
+  reached: the window exists but its root is the guest's
+  core-initialization error view controller, so the next
+  investigation is why core initialization fails upstream
+  (a nil/error verdict inside the guest startup path) rather
+  than window or pump mechanics. `__Unwind_RaiseException`
+  remains an explicit loud failure.
+- Gates: `cargo fmt --check`, `cargo clippy --all-targets
+  -- -D warnings`, `cargo test` 96/96 (new
+  `string_append_and_grow` regression), no new `unsafe`
+  added this cycle (existing `// SAFETY:` audit unchanged),
+  zero `todo!`/`unimplemented!`, all TEMP trap diagnostics
+  stripped.
+

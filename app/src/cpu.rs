@@ -65,6 +65,8 @@ struct UiLaunchState {
     session: u64,
     scene_delegate: u64,
     scene_delegate_class: u64,
+    options: u64,
+    config_obj: u64,
     caller_lr: u64,
     idle_turns: u32,
 }
@@ -79,6 +81,7 @@ enum FrameCompletion {
     RunInMode,
     InitDone,
     UiStage(UiLaunchState),
+    PreserveX0,
 }
 
 enum UiAdvanceResult {
@@ -319,10 +322,12 @@ impl Interpreter {
             session: 0,
             scene_delegate: 0,
             scene_delegate_class: 0,
+            options: 0,
+            config_obj: 0,
             caller_lr: self.x[30],
             idle_turns: 0,
         };
-        match self.ui_advance_interp(launch, None) {
+        match self.ui_advance_interp(launch, None, 0) {
             UiAdvanceResult::Jumped => UiBegin::Jumped,
             UiAdvanceResult::Finished => UiBegin::ShowNow,
             UiAdvanceResult::WindowFailed => UiBegin::Failed,
@@ -393,6 +398,7 @@ impl Interpreter {
         &mut self,
         mut launch: UiLaunchState,
         mut result: Option<bool>,
+        raw_x0: u64,
     ) -> UiAdvanceResult {
         for _ in 0..128 {
             match launch.stage {
@@ -458,16 +464,33 @@ impl Interpreter {
                         if let Some(cls) = self.image.external_class("UISceneSession") {
                             launch.session = self.image.alloc_object(cls).unwrap_or(0);
                         }
+                        if let Some(cls) = self.image.external_class("UISceneConnectionOptions") {
+                            launch.options = self.image.alloc_object(cls).unwrap_or(0);
+                        }
                     }
-                    if result.is_none()
-                        && let Some((imp, sel)) = self.image.find_imp(
+                    if result.is_none() {
+                        if let Some((imp, sel)) = self.image.find_imp(
                             launch.delegate_class,
-                            "application:configurationForConnectingScene:session:",
-                        )
-                    {
-                        let (scene, session) = (launch.scene, launch.session);
-                        self.ui_jump_interp(launch, imp, launch.delegate, sel, scene, session, 0);
-                        return UiAdvanceResult::Jumped;
+                            "application:configurationForConnectingSceneSession:options:",
+                        ) {
+                            let (session, options) = (launch.session, launch.options);
+                            self.ui_jump_interp(
+                                launch,
+                                imp,
+                                launch.delegate,
+                                sel,
+                                session,
+                                options,
+                                0,
+                            );
+                            return UiAdvanceResult::Jumped;
+                        }
+                    } else if raw_x0 != 0 {
+                        launch.config_obj = raw_x0;
+                        let dc = self.image.config_delegate_class_of(raw_x0);
+                        if dc != 0 {
+                            launch.scene_delegate_class = dc;
+                        }
                     }
                     launch.stage = 3;
                     result = None;
@@ -475,16 +498,31 @@ impl Interpreter {
                 3 => {
                     if result.is_none() {
                         if launch.scene_delegate == 0 {
-                            let cls = self
-                                .image
-                                .scene_delegate_class_name
-                                .clone()
-                                .map(|n| self.image.objc_class_by_name(&n))
-                                .unwrap_or(0);
+                            let mut cls = launch.scene_delegate_class;
+                            if cls == 0 {
+                                cls = self
+                                    .image
+                                    .scene_delegate_class_name
+                                    .clone()
+                                    .map(|n| self.image.objc_class_by_name(&n))
+                                    .unwrap_or(0);
+                            }
+                            let mut dlg = 0u64;
                             if cls != 0 {
                                 launch.scene_delegate_class = cls;
-                                launch.scene_delegate = self.image.alloc_object(cls).unwrap_or(0);
+                                dlg = self.image.alloc_object(cls).unwrap_or(0);
+                            } else if self
+                                .image
+                                .find_imp(
+                                    launch.delegate_class,
+                                    "scene:willConnectToSession:options:",
+                                )
+                                .is_some()
+                            {
+                                launch.scene_delegate_class = launch.delegate_class;
+                                dlg = launch.delegate;
                             }
+                            launch.scene_delegate = dlg;
                         }
                         if launch.scene_delegate != 0
                             && let Some((imp, sel)) = self.image.find_imp(
@@ -492,9 +530,13 @@ impl Interpreter {
                                 "scene:willConnectToSession:options:",
                             )
                         {
-                            let (dlg, scene, session) =
-                                (launch.scene_delegate, launch.scene, launch.session);
-                            self.ui_jump_interp(launch, imp, dlg, sel, scene, session, 0);
+                            let (dlg, scene, session, options) = (
+                                launch.scene_delegate,
+                                launch.scene,
+                                launch.session,
+                                launch.options,
+                            );
+                            self.ui_jump_interp(launch, imp, dlg, sel, scene, session, options);
                             return UiAdvanceResult::Jumped;
                         }
                     }
@@ -518,7 +560,8 @@ impl Interpreter {
                     };
                     let selname = ["viewDidLoad", "viewWillAppear:", "viewDidAppear:"]
                         [launch.appearance_step as usize];
-                    if let Some((imp, sel)) = self.image.find_imp(root, selname) {
+                    let root_class = self.image.memory.read_u64(root).unwrap_or(0);
+                    if let Some((imp, sel)) = self.image.find_imp(root_class, selname) {
                         self.ui_jump_interp(launch, imp, root, sel, 0, 0, 0);
                         return UiAdvanceResult::Jumped;
                     }
@@ -571,6 +614,13 @@ impl Interpreter {
                     }
                     launch.idle_turns += 1;
                     if self.window.is_some() {
+                        let persistent = self.window.as_ref().is_some_and(|c| !c.smoke);
+                        if persistent {
+                            if crate::window::pump_slice(0.016) {
+                                return self.ui_finish_interp(launch);
+                            }
+                            continue;
+                        }
                         crate::window::pump_nonblocking();
                         if !crate::window::window_shown() || launch.idle_turns > 40 {
                             return self.ui_finish_interp(launch);
@@ -3250,8 +3300,11 @@ impl CpuBackend for Interpreter {
                         FrameCompletion::AccessMetadata => {
                             self.x[0] = self.image.complete_pending_access(result);
                         }
+                        FrameCompletion::PreserveX0 => {
+                            // Guest IMP return value already in x0.
+                        }
                         FrameCompletion::UiStage(launch) => {
-                            match self.ui_advance_interp(launch, Some(result & 1 == 1)) {
+                            match self.ui_advance_interp(launch, Some(result & 1 == 1), result) {
                                 UiAdvanceResult::Jumped | UiAdvanceResult::Finished => {}
                                 UiAdvanceResult::WindowFailed => {
                                     let err = AppError::execution("failed to create host window");
@@ -3471,6 +3524,111 @@ impl CpuBackend for Interpreter {
                             }
                         } else if matches!(
                             action_symbol.as_str(),
+                            "_objc_msgSend" | "_objc_msgSendSuper" | "_objc_msgSendSuper2"
+                        ) {
+                            // Real dispatch first: guest IMPs run as
+                            // callbacks; modelled selectors fall
+                            // through to the general modelled arm.
+                            let is_super = action_symbol != "_objc_msgSend";
+                            let (recv_obj, recv_cls) = if is_super {
+                                (
+                                    self.image.memory.read_u64(regs[0]).unwrap_or(0),
+                                    self.image.memory.read_u64(regs[0] + 8).unwrap_or(0),
+                                )
+                            } else {
+                                (regs[0], self.image.memory.read_u64(regs[0]).unwrap_or(0))
+                            };
+                            let resolved = if recv_cls != 0 {
+                                self.image
+                                    .memory
+                                    .read_cstring(regs[1])
+                                    .and_then(|sel| self.image.find_imp(recv_cls, &sel))
+                            } else {
+                                None
+                            };
+                            if let Some((imp, _sel)) = resolved {
+                                self.host_frames.push(HostCallFrame {
+                                    saved_x: self.x,
+                                    saved_sp: self.sp,
+                                    saved_n: self.n,
+                                    saved_z: self.z,
+                                    saved_c: self.c,
+                                    saved_v: self.v,
+                                    saved_pc: lr,
+                                    sentinel: 0,
+                                    completion: FrameCompletion::PreserveX0,
+                                });
+                                self.x[0] = recv_obj;
+                                self.x[30] = 0;
+                                self.pc = imp;
+                                jumped = true;
+                            } else {
+                                // Fall through to modelled dispatch
+                                // below by re-entering the general
+                                // match through the else chain: handled
+                                // by the final else arm, so emulate by
+                                // directly calling the modelled path.
+                                let result = self.image.objc_msg_send(
+                                    regs[0],
+                                    regs[1],
+                                    is_super,
+                                    [
+                                        f64::from_bits(self.vec_regs[0] as u64),
+                                        f64::from_bits(self.vec_regs[1] as u64),
+                                        f64::from_bits(self.vec_regs[2] as u64),
+                                        f64::from_bits(self.vec_regs[3] as u64),
+                                    ],
+                                    self.x[8],
+                                    regs[2],
+                                    self.x[3],
+                                    self.x[4],
+                                    self.x[5],
+                                );
+                                if matches!(
+                                    self.image.memory.read_cstring(regs[1]).as_deref(),
+                                    Some("pointSize" | "scale" | "nativeScale")
+                                ) {
+                                    self.vec_regs[0] = u128::from(result);
+                                }
+                                self.x[0] = result;
+                            }
+                        } else if action_symbol == "_swift_once" {
+                            // swift_once(token, fn, context): run
+                            // fn(context) exactly once; ~0 marks done.
+                            match self.image.memory.read_u64(regs[0]) {
+                                Err(f) => {
+                                    let err = self.fault(branch_pc, f.addr);
+                                    return outcome(
+                                        events,
+                                        TraceStop::MemoryFault,
+                                        self.executed,
+                                        Some(err),
+                                    );
+                                }
+                                Ok(v) if v == u64::MAX || regs[1] == 0 => {
+                                    self.x[0] = 0;
+                                }
+                                Ok(_) => {
+                                    self.image.memory.write_u64(regs[0], u64::MAX).ok();
+                                    self.host_frames.push(HostCallFrame {
+                                        saved_x: self.x,
+                                        saved_sp: self.sp,
+                                        saved_n: self.n,
+                                        saved_z: self.z,
+                                        saved_c: self.c,
+                                        saved_v: self.v,
+                                        saved_pc: lr,
+                                        sentinel: 0,
+                                        completion: FrameCompletion::PthreadOnce,
+                                    });
+                                    self.x[0] = regs[2];
+                                    self.x[30] = 0;
+                                    self.pc = regs[1];
+                                    jumped = true;
+                                }
+                            }
+                        } else if matches!(
+                            action_symbol.as_str(),
                             "_swift_getTypeByMangledNameInContext" | "_swift_getTypeByMangledName"
                         ) {
                             match self.image.resolve_type_by_mangled(regs[0], regs[1]) {
@@ -3621,7 +3779,7 @@ impl CpuBackend for Interpreter {
                                     ];
                                     let result = self.image.objc_msg_send(
                                         regs[0], regs[1], false, fp, self.x[8], regs[2], self.x[3],
-                                        self.x[4],
+                                        self.x[4], self.x[5],
                                     );
                                     if matches!(
                                         self.image.memory.read_cstring(regs[1]).as_deref(),
@@ -3640,7 +3798,7 @@ impl CpuBackend for Interpreter {
                                     ];
                                     let result = self.image.objc_msg_send(
                                         regs[0], regs[1], true, fp, self.x[8], regs[2], self.x[3],
-                                        self.x[4],
+                                        self.x[4], self.x[5],
                                     );
                                     if matches!(
                                         self.image.memory.read_cstring(regs[1]).as_deref(),
@@ -3837,6 +3995,24 @@ impl CpuBackend for Interpreter {
                                     Some(self.image.dyld_image_slide(regs[0]))
                                 }
                                 "_dyld_get_image_name" => Some(self.image.dyld_image_name(regs[0])),
+                                "_objc_autoreleaseReturnValue" => Some(regs[0]),
+                                "_$s10Foundation3URLVMa" => Some(self.image.url_metadata()),
+                                "_swift_bridgeObjectRetain_n" => Some(regs[0]),
+                                "_swift_getObjectType" => {
+                                    Some(self.image.swift_get_object_type(regs[0]))
+                                }
+                                "_$sSS6appendyySSF" => {
+                                    self.image.string_append(self.x[8], regs[0], regs[1]);
+                                    Some(0)
+                                }
+                                "_$ss11_StringGutsV4growyySiF" => {
+                                    self.image.string_guts_grow(self.x[8], regs[0]);
+                                    Some(0)
+                                }
+                                "_swift_dynamicCastClassUnconditional" => Some(
+                                    self.image
+                                        .swift_dynamic_cast_class_unconditional(regs[0], regs[1]),
+                                ),
                                 "_swift_dynamicCastObjCClass" => {
                                     Some(self.image.swift_dynamic_cast_objc_class(regs[0], regs[1]))
                                 }

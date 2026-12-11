@@ -840,6 +840,9 @@ pub struct LoadedImage {
     /// UISceneConfiguration objects -> delegate class VA recorded
     /// at initWithName:sessionRole: time.
     config_delegate_class: BTreeMap<u64, u64>,
+    /// Raw Assets.car bytes of the bundle (set by the host after
+    /// loading; used for named-color resolution).
+    pub assets_car: Vec<u8>,
     user_defaults_singleton: Option<u64>,
     tlv_storage: BTreeMap<u64, u64>,
     malloc_sizes: BTreeMap<u64, u64>,
@@ -1286,6 +1289,7 @@ pub fn load_images(
         window_root: BTreeMap::new(),
         window_scene: BTreeMap::new(),
         config_delegate_class: BTreeMap::new(),
+        assets_car: Vec::new(),
         user_defaults_singleton: None,
         tlv_storage: BTreeMap::new(),
         malloc_sizes: BTreeMap::new(),
@@ -2087,7 +2091,42 @@ impl LoadedImage {
 
     /// `_swift_getObjCClassFromMetadata`: pass the pointer through when it
     /// has a valid class shape, otherwise return None (guest sees 0).
-    pub fn swift_get_objc_class(&self, metadata_va: u64) -> Option<u64> {
+    pub fn swift_get_objc_class(&mut self, metadata_va: u64) -> Option<u64> {
+        if metadata_va == 0 {
+            return None;
+        }
+        // Already an ObjC class object (modelled external or guest).
+        if self.external_classes.values().any(|&va| va == metadata_va) {
+            return Some(metadata_va);
+        }
+        // Canonical Swift type metadata: descriptor at +8 (value
+        // types) carries the type name; bridged types map to their
+        // ObjC counterparts, other names resolve as ObjC classes
+        // of the same name when bound.
+        let descriptor = self.memory.read_u64(metadata_va + 8).unwrap_or(0);
+        if descriptor != 0
+            && let Some(name) = self.descriptor_name(descriptor)
+        {
+            let mapped = match name.as_str() {
+                "String" | "NSString" | "SubString" => Some("NSString"),
+                "Data" | "NSData" => Some("NSData"),
+                "Array" | "NSArray" => Some("NSArray"),
+                "Dictionary" | "NSDictionary" => Some("NSDictionary"),
+                "Set" | "NSSet" => Some("NSSet"),
+                "Date" | "NSDate" => Some("NSDate"),
+                "URL" | "NSURL" => Some("NSURL"),
+                "Error" | "NSError" => Some("NSError"),
+                "Int" | "UInt" | "Double" | "Float" | "Bool" | "NSNumber" => Some("NSNumber"),
+                _ => None,
+            };
+            if let Some(objc_name) = mapped {
+                return self.external_class(objc_name);
+            }
+            let by_name = self.objc_class_by_name(&name);
+            if by_name != 0 {
+                return Some(by_name);
+            }
+        }
         self.class_name(metadata_va).map(|_| metadata_va)
     }
 
@@ -2133,6 +2172,16 @@ impl LoadedImage {
         } else {
             size
         }
+    }
+
+    /// Resolve a guest IMP for (receiver, selector) by walking the
+    /// receiver's class method lists (isa from the object).
+    pub fn objc_resolve_imp(&self, receiver: u64, selector: &str) -> Option<(u64, u64)> {
+        let isa = self.memory.read_u64(receiver).ok()?;
+        if isa == 0 {
+            return None;
+        }
+        self.find_imp(isa, selector)
     }
 
     /// `objc_msgSend` dispatch for the selectors this host implements.
@@ -3353,6 +3402,15 @@ impl LoadedImage {
         self.key_window
     }
 
+    /// Delegate class recorded for a UISceneConfiguration object
+    /// (via `setDelegateClass:` or modelled init), if any.
+    pub fn config_delegate_class_of(&self, config: u64) -> u64 {
+        self.config_delegate_class
+            .get(&config)
+            .copied()
+            .unwrap_or(0)
+    }
+
     /// Root view controller of the key window, if set.
     pub fn key_window_root(&self) -> Option<u64> {
         self.key_window
@@ -3484,6 +3542,201 @@ impl LoadedImage {
             object
         } else {
             0
+        }
+    }
+
+    /// `_swift_dynamicCastClassUnconditional(object, metatype)`:
+    /// like `swift_dynamicCastObjCClass`, but traps on failure in
+    /// the real runtime. The modelled runtime cannot prove
+    /// failure for classes without hierarchy info, so it returns
+    /// the object (the guest's force-cast precondition).
+    pub fn swift_dynamic_cast_class_unconditional(&mut self, object: u64, metatype: u64) -> u64 {
+        if object == 0 {
+            return 0;
+        }
+        let _ = self.swift_dynamic_cast_objc_class(object, metatype);
+        object
+    }
+
+    /// Best-effort Assets.car color extraction: find the rendition
+    /// record for `name` (48-byte records: name[20], u16 fields,
+    /// data offset u32 at +32), then interpret the data at
+    /// candidate CAR bases as (colorSpace i32, RGBA doubles) and
+    /// validate ranges. Returns None when nothing validates.
+    fn car_color_components(&self, name: &str) -> Option<[f64; 4]> {
+        let car = &self.assets_car;
+        if car.len() < 36 {
+            return None;
+        }
+        let needle = name.as_bytes();
+        let mut search = 0usize;
+        while let Some(pos) = car[search..]
+            .windows(needle.len())
+            .position(|w| w == needle)
+            .map(|p| search + p)
+        {
+            search = pos + 1;
+            if pos + 36 > car.len() {
+                continue;
+            }
+            // Record layout: name field padded to 20 bytes, then
+            // six u16 fields, then the data offset u32 at +32.
+            if car[pos..].iter().take(needle.len() + 1).next_back() != Some(&0) {
+                continue;
+            }
+            let data_off =
+                u32::from_le_bytes([car[pos + 32], car[pos + 33], car[pos + 34], car[pos + 35]])
+                    as usize;
+            for base in [512usize, 0, 4096] {
+                let off = base + data_off;
+                if off + 36 > car.len() {
+                    continue;
+                }
+                let cs = i32::from_le_bytes([car[off], car[off + 1], car[off + 2], car[off + 3]]);
+                if !(0..=32).contains(&cs) {
+                    continue;
+                }
+                let mut vals = [0.0f64; 4];
+                let mut ok = true;
+                for (i, v) in vals.iter_mut().enumerate() {
+                    let b = &car[off + 4 + i * 8..off + 12 + i * 8];
+                    *v = f64::from_le_bytes(b.try_into().unwrap_or([0; 8]));
+                    if !(0.0..=1.0).contains(v) {
+                        ok = false;
+                    }
+                }
+                if ok && vals[3] > 0.0 {
+                    return Some(vals);
+                }
+            }
+        }
+        None
+    }
+
+    /// `UIColor.colorNamed:...`: modelled UIColor object with
+    /// components resolved from Assets.car when possible; the
+    /// fallback for unresolvable names is a documented
+    /// system-service approximation (primary label colors in the
+    /// app's dark style), not guest-logic fabrication. Exact
+    /// catalog extraction for every rendition is backlog.
+    pub fn uicolor_named(&mut self, name: &str) -> u64 {
+        let comps = self.car_color_components(name).unwrap_or_else(|| {
+            let lower = name.to_ascii_lowercase();
+            if lower.contains("background") {
+                [0.07, 0.07, 0.09, 1.0]
+            } else if lower.contains("primary")
+                || lower.contains("label")
+                || lower.contains("text")
+                || lower.contains("font")
+            {
+                [1.0, 1.0, 1.0, 1.0]
+            } else {
+                [0.0, 0.0, 0.0, 1.0]
+            }
+        });
+        let Some(isa) = self.external_class("UIColor") else {
+            return 0;
+        };
+        let Some(object) = self.alloc(48, 8) else {
+            return 0;
+        };
+        self.memory.write_u64(object, isa).ok();
+        self.memory.write_u64(object + 8, 1u64 << 32).ok();
+        for (i, v) in comps.iter().enumerate() {
+            self.memory
+                .write_u64(object + 16 + (i as u64) * 8, v.to_bits())
+                .ok();
+        }
+        object
+    }
+
+    /// Components stored on a modelled UIColor object.
+    pub fn uicolor_components(&self, object: u64) -> [f64; 4] {
+        let mut out = [0.0; 4];
+        for (i, v) in out.iter_mut().enumerate() {
+            *v = f64::from_bits(
+                self.memory
+                    .read_u64(object + 16 + (i as u64) * 8)
+                    .unwrap_or(0),
+            );
+        }
+        out
+    }
+
+    /// `_StringGuts.grow(additionalCapacity)`: reallocate the
+    /// string's storage to hold `count + additional` code units,
+    /// preserving contents and count (Swift 6.0.3 layout at the
+    /// inout struct pointer in x8). The new storage uses the
+    /// immortal-literal encoding (bytes at masked-address + 32).
+    pub fn string_guts_grow(&mut self, struct_ptr: u64, additional: u64) {
+        if struct_ptr == 0 {
+            return;
+        }
+        let Ok(w0) = self.memory.read_u64(struct_ptr) else {
+            return;
+        };
+        let Ok(w1) = self.memory.read_u64(struct_ptr + 8) else {
+            return;
+        };
+        let Some(bytes) = self.decode_string_pair(w0, w1) else {
+            return;
+        };
+        let want = bytes.len().saturating_add(additional as usize);
+        let Some(ptr) = self.alloc(want.max(1) as u64, 8) else {
+            return;
+        };
+        self.memory.write_bytes(ptr, &bytes).ok();
+        let object = 0x8000_0000_0000_0000 | ((ptr - 32) & 0x0FFF_FFFF_FFFF_FFFF);
+        // Keep the original countAndFlags word (count unchanged);
+        // small strings being grown become heap strings: if the
+        // original was small, synthesize countAndFlags from the
+        // decoded byte count with tail-allocated immortal flags.
+        let new_w0 = if w1 & 0x2000_0000_0000_0000 != 0 {
+            let mut flags = 0x1000_0000_0000_0000u64;
+            if bytes.is_ascii() {
+                flags |= 0xC000_0000_0000_0000;
+            }
+            bytes.len() as u64 | flags
+        } else {
+            w0
+        };
+        self.memory.write_u64(struct_ptr, new_w0).ok();
+        self.memory.write_u64(struct_ptr + 8, object).ok();
+    }
+
+    /// `String.append(_:)`: append `other` (register pair) to the
+    /// inout String struct at `struct_ptr`, rewriting it with
+    /// `swift_string_pair` encoding.
+    pub fn string_append(&mut self, struct_ptr: u64, ow0: u64, ow1: u64) {
+        if struct_ptr == 0 {
+            return;
+        }
+        let (Ok(w0), Ok(w1), Some(other)) = (
+            self.memory.read_u64(struct_ptr),
+            self.memory.read_u64(struct_ptr + 8),
+            self.decode_string_pair(ow0, ow1),
+        ) else {
+            return;
+        };
+        let Some(cur) = self.decode_string_pair(w0, w1) else {
+            return;
+        };
+        let mut combined = cur;
+        combined.extend_from_slice(&other);
+        let text = String::from_utf8_lossy(&combined).into_owned();
+        let (nw0, nw1) = self.swift_string_pair(&text);
+        self.memory.write_u64(struct_ptr, nw0).ok();
+        self.memory.write_u64(struct_ptr + 8, nw1).ok();
+    }
+
+    /// `_swift_getObjectType(object)`: dynamic type metadata of a
+    /// heap object (its isa word in this model, where modelled
+    /// class/metadata pointers occupy the isa slot).
+    pub fn swift_get_object_type(&self, object: u64) -> u64 {
+        if object == 0 {
+            0
+        } else {
+            self.memory.read_u64(object).unwrap_or(0)
         }
     }
 
@@ -4083,7 +4336,8 @@ impl LoadedImage {
         sret: u64,
         arg2: u64,
         arg3: u64,
-        _arg4: u64,
+        arg4: u64,
+        arg5: u64,
     ) -> u64 {
         let Some(selector) = self.memory.read_cstring(selector_va) else {
             return 0;
@@ -4299,6 +4553,30 @@ impl LoadedImage {
                 self.displaylink_set_active(receiver, arg2 & 1 == 0);
                 receiver
             }
+            "colorNamed:inBundle:compatibleWithTraitCollection:" | "colorNamed:"
+                if self.class_name(receiver).as_deref() == Some("UIColor") =>
+            {
+                let name = self.string_object_text(arg2);
+                self.uicolor_named(&name)
+            }
+            "getRed:green:blue:alpha:" => {
+                let comps = self.uicolor_components(receiver);
+                for (ptr, v) in [
+                    (arg2, comps[0]),
+                    (arg3, comps[1]),
+                    (arg4, comps[2]),
+                    (arg5, comps[3]),
+                ] {
+                    if ptr != 0 {
+                        self.memory.write_u64(ptr, v.to_bits()).ok();
+                    }
+                }
+                1
+            }
+            "CGColor" if self.class_name(receiver).as_deref() == Some("UIColor") => {
+                let c = self.uicolor_components(receiver);
+                self.cgcolor_create(c[0], c[1], c[2], c[3]).unwrap_or(0)
+            }
             "mainScreen" if self.class_name(receiver).as_deref() == Some("UIScreen") => {
                 self.uiscreen()
             }
@@ -4444,6 +4722,10 @@ impl LoadedImage {
                 .get(&receiver)
                 .copied()
                 .unwrap_or(0),
+            "setDelegateClass:" => {
+                self.config_delegate_class.insert(receiver, arg2);
+                receiver
+            }
             "frame" | "bounds" => {
                 if sret == 0 {
                     0
@@ -4460,6 +4742,12 @@ impl LoadedImage {
                     }
                     sret
                 }
+            }
+            _ if selector.starts_with("init") => {
+                // System-class initializers with no guest IMP:
+                // allocation already happened (objc_alloc), so the
+                // modelled init returns self.
+                receiver
             }
             _ => 0,
         }
@@ -4924,6 +5212,60 @@ impl LoadedImage {
         self.memory.write_u64(meta + 16, protocol_desc).ok();
         self.memory.write_u64(meta + 24, tag_offset).ok();
         meta
+    }
+
+    /// Modelled canonical metadata with a generic value-witness
+    /// table (trampoline functions, bitwise copies) for system
+    /// framework types that have no guest descriptor. Layout:
+    /// header (layoutString=0, VW pointer) at meta-16/meta-8, then
+    /// kind word, description slot (0), generic-arg slot, and our
+    /// tag-offset stash at meta+24 (u64::MAX = none).
+    pub(crate) fn modelled_metadata(
+        &mut self,
+        kind_word: u64,
+        generic_arg: u64,
+        size: u64,
+        align_mask: u64,
+        flags: u64,
+        extra: u32,
+    ) -> u64 {
+        let align = (align_mask + 1).max(1);
+        let stride = (size.div_ceil(align) * align).max(1);
+        let Some(vw) = self.alloc(96, 8) else {
+            return 0;
+        };
+        for (i, slot) in self.vw_trampolines.iter().enumerate() {
+            self.memory.write_u64(vw + (i as u64) * 8, *slot).ok();
+        }
+        self.memory.write_u64(vw + 64, size).ok();
+        self.memory.write_u64(vw + 72, stride).ok();
+        self.memory.write_u64(vw + 80, flags).ok();
+        self.memory.write_u64(vw + 88, u64::from(extra)).ok();
+        let Some(base) = self.alloc(48, 16) else {
+            return 0;
+        };
+        let meta = base + 16;
+        self.memory.write_u64(base, 0).ok();
+        self.memory.write_u64(base + 8, vw).ok();
+        self.memory.write_u64(meta, kind_word).ok();
+        self.memory.write_u64(meta + 8, 0).ok();
+        self.memory.write_u64(meta + 16, generic_arg).ok();
+        self.memory.write_u64(meta + 24, u64::MAX).ok();
+        meta
+    }
+
+    /// `Foundation.URL` metadata accessor (`_$s10Foundation3URLVMa`):
+    /// modelled struct metadata (16 bytes) with generic witnesses.
+    pub fn url_metadata(&mut self) -> u64 {
+        if let Some(&va) = self.type_metadata_cache.get(b"Foundation.URL".as_slice()) {
+            return va;
+        }
+        let va = self.modelled_metadata(0x200, 0, 16, 7, 7, 0);
+        if va != 0 {
+            self.type_metadata_cache
+                .insert(b"Foundation.URL".to_vec(), va);
+        }
+        va
     }
 
     /// Modelled `Optional<payload>` metadata (swift_getOptionalMetadata

@@ -67,7 +67,7 @@ pub const BRIDGE_FROM_OBJECTIVE_C: &str =
 
 pub const BRIDGE_TO_OBJECTIVE_C: &str = "_$sSS10FoundationE19_bridgeToObjectiveCSo8NSStringCyF";
 
-const IMPLEMENTED_SYMBOLS: [&str; 254] = [
+const IMPLEMENTED_SYMBOLS: [&str; 262] = [
     "_objc_opt_self",
     "_objc_allocWithZone",
     "_objc_alloc",
@@ -216,6 +216,14 @@ const IMPLEMENTED_SYMBOLS: [&str; 254] = [
     "_dyld_get_image_vmaddr_slide",
     "_dyld_get_image_name",
     "_swift_dynamicCastObjCClass",
+    "_objc_autoreleaseReturnValue",
+    "_swift_dynamicCastClassUnconditional",
+    "_$s10Foundation3URLVMa",
+    "_swift_once",
+    "_swift_bridgeObjectRetain_n",
+    "_$ss11_StringGutsV4growyySiF",
+    "_$sSS6appendyySSF",
+    "_swift_getObjectType",
     "_$s10Foundation4DataV36_unconditionallyBridgeFromObjectiveCyACSo6NSDataCSgFZ",
     "_$sScM6sharedScMvgZ",
     "_$sScA15unownedExecutorScevgTj",

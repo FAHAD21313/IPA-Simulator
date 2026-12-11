@@ -24,6 +24,8 @@ pub struct Package {
     pub has_scene_configurations: bool,
     /// Default scene configuration's delegate class name, if any.
     pub scene_delegate_class: Option<String>,
+    /// Raw Assets.car bytes (empty when the bundle has none).
+    pub assets_car_bytes: Vec<u8>,
 }
 
 fn plist_string(dict: &plist::Dictionary, key: &str) -> Option<String> {
@@ -120,21 +122,29 @@ pub fn load_package(path: &str) -> AppResult<Package> {
         plist_string(dict, "CFBundleExecutable").ok_or_else(|| AppError::NoBundle {
             path: path.to_string(),
         })?;
-    // Scene manifest: UIApplicationSceneManifest.UISceneConfigurations
-    // maps configuration names to dicts with UISceneDelegateClassName.
-    let (has_scene_configurations, scene_delegate_class) = dict
+    // Scene manifest: presence of UIApplicationSceneManifest opts
+    // the app into the scene-based life cycle (UIKit then calls
+    // configurationForConnectingScene even when no configurations
+    // are listed, e.g. Stremio). UISceneConfigurations, when
+    // present, maps names to dicts with UISceneDelegateClassName.
+    let manifest = dict
         .get("UIApplicationSceneManifest")
-        .and_then(Value::as_dictionary)
-        .and_then(|m| m.get("UISceneConfigurations"))
-        .and_then(Value::as_dictionary)
-        .map(|configs| {
-            let delegate = configs
-                .values()
-                .filter_map(Value::as_dictionary)
-                .find_map(|c| plist_string(c, "UISceneDelegateClassName"));
-            (!configs.is_empty(), delegate)
-        })
-        .unwrap_or((false, None));
+        .and_then(Value::as_dictionary);
+    let (has_scene_configurations, scene_delegate_class) = match manifest {
+        Some(m) => {
+            let delegate = m
+                .get("UISceneConfigurations")
+                .and_then(Value::as_dictionary)
+                .and_then(|configs| {
+                    configs
+                        .values()
+                        .filter_map(Value::as_dictionary)
+                        .find_map(|c| plist_string(c, "UISceneDelegateClassName"))
+                });
+            (true, delegate)
+        }
+        None => (false, None),
+    };
     let mut pkg = Package {
         bundle_id: plist_string(dict, "CFBundleIdentifier").unwrap_or_default(),
         version: plist_string(dict, "CFBundleShortVersionString").unwrap_or_default(),
@@ -146,7 +156,10 @@ pub fn load_package(path: &str) -> AppResult<Package> {
         executable: executable.clone(),
         has_scene_configurations,
         scene_delegate_class,
+        assets_car_bytes: Vec::new(),
     };
+    pkg.assets_car_bytes =
+        read_entry(&mut archive, &format!("{app_dir}/Assets.car")).unwrap_or_default();
     pkg.executable_bytes = read_entry(&mut archive, &format!("{app_dir}/{executable}"))?;
     let mut binaries = Vec::new();
     for fw in &pkg.embedded_frameworks {

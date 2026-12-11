@@ -1070,39 +1070,39 @@ fn device_profile_identity_and_window() {
     // ProcessInfo version from the profile (27.2.0).
     let pi_cls = image.external_class("NSProcessInfo").expect("pi class");
     let pi_sel = sel(&mut image, "processInfo");
-    let pi = image.objc_msg_send(pi_cls, pi_sel, false, fp, 0, 0, 0, 0);
+    let pi = image.objc_msg_send(pi_cls, pi_sel, false, fp, 0, 0, 0, 0, 0);
     assert_ne!(pi, 0);
     let sret = image.host_malloc(32);
     let ver_sel = sel(&mut image, "operatingSystemVersion");
-    image.objc_msg_send(pi, ver_sel, false, fp, sret, 0, 0, 0);
+    image.objc_msg_send(pi, ver_sel, false, fp, sret, 0, 0, 0, 0);
     assert_eq!(image.memory.read_u64(sret).expect("major"), 27);
     assert_eq!(image.memory.read_u64(sret + 8).expect("minor"), 2);
     assert_eq!(image.memory.read_u64(sret + 16).expect("patch"), 0);
     // UIScreen: bounds/scale/nativeBounds/refresh from the profile.
     let screen = image.uiscreen();
     let bounds_sel = sel(&mut image, "bounds");
-    image.objc_msg_send(screen, bounds_sel, false, fp, sret, 0, 0, 0);
+    image.objc_msg_send(screen, bounds_sel, false, fp, sret, 0, 0, 0, 0);
     let vals: Vec<f64> = (0..4)
         .map(|i| f64::from_bits(image.memory.read_u64(sret + i * 8).expect("bound")))
         .collect();
     assert_eq!(vals, vec![0.0, 0.0, 440.0, 956.0]);
     let scale_sel = sel(&mut image, "scale");
     assert_eq!(
-        image.objc_msg_send(screen, scale_sel, false, fp, 0, 0, 0, 0),
+        image.objc_msg_send(screen, scale_sel, false, fp, 0, 0, 0, 0, 0),
         3.0f64.to_bits()
     );
     let fps_sel = sel(&mut image, "maximumFramesPerSecond");
     assert_eq!(
-        image.objc_msg_send(screen, fps_sel, false, fp, 0, 0, 0, 0),
+        image.objc_msg_send(screen, fps_sel, false, fp, 0, 0, 0, 0, 0),
         120
     );
     // UIDevice identity strings.
     let dev_cls = image.external_class("UIDevice").expect("dev class");
     let cur_sel = sel(&mut image, "currentDevice");
-    let dev = image.objc_msg_send(dev_cls, cur_sel, false, fp, 0, 0, 0, 0);
+    let dev = image.objc_msg_send(dev_cls, cur_sel, false, fp, 0, 0, 0, 0, 0);
     assert_ne!(dev, 0);
     let ver_str_sel = sel(&mut image, "systemVersion");
-    let ver_str = image.objc_msg_send(dev, ver_str_sel, false, fp, 0, 0, 0, 0);
+    let ver_str = image.objc_msg_send(dev, ver_str_sel, false, fp, 0, 0, 0, 0, 0);
     assert_eq!(image.string_object_text(ver_str), "27.2");
     // UIWindow tracking: initWithFrame -> root VC -> key window.
     let win_cls = image.external_class("UIWindow").expect("window class");
@@ -1110,17 +1110,55 @@ fn device_profile_identity_and_window() {
     let init_sel = sel(&mut image, "initWithFrame:");
     let frame_fp = [0.0, 0.0, 440.0, 956.0];
     assert_eq!(
-        image.objc_msg_send(win, init_sel, false, frame_fp, 0, 0, 0, 0),
+        image.objc_msg_send(win, init_sel, false, frame_fp, 0, 0, 0, 0, 0),
         win
     );
     let vc_cls = image.external_class("UIViewController").expect("vc class");
     let vc = image.alloc_object(vc_cls).expect("vc");
     let root_sel = sel(&mut image, "setRootViewController:");
-    image.objc_msg_send(win, root_sel, false, fp, 0, vc, 0, 0);
+    image.objc_msg_send(win, root_sel, false, fp, 0, vc, 0, 0, 0);
     let key_sel = sel(&mut image, "makeKeyAndVisible");
-    image.objc_msg_send(win, key_sel, false, fp, 0, 0, 0, 0);
+    image.objc_msg_send(win, key_sel, false, fp, 0, 0, 0, 0, 0);
     assert_eq!(image.key_window(), Some(win));
     assert_eq!(image.key_window_root(), Some(vc));
+}
+
+/// Regression: `_StringGuts.grow` reallocates preserving
+/// contents/count, and `String.append` concatenates through the
+/// Swift 6 pair encoding (scene-connect string building).
+#[test]
+fn string_append_and_grow() {
+    let (mut image, _entry) = image_from_words(&[synth::ret()]);
+    let src = image.host_malloc(16);
+    image.memory.write_bytes(src, b"hel").expect("src");
+    let (w0, w1, _) = image.string_from_utf8_repairing(src, 3).expect("pair");
+    let struct_ptr = image.host_malloc(16);
+    image.memory.write_u64(struct_ptr, w0).expect("w0");
+    image.memory.write_u64(struct_ptr + 8, w1).expect("w1");
+    let src2 = image.host_malloc(16);
+    image.memory.write_bytes(src2, b"lo").expect("src2");
+    let (ow0, ow1, _) = image.string_from_utf8_repairing(src2, 2).expect("pair2");
+    image.string_append(struct_ptr, ow0, ow1);
+    let r0 = image.memory.read_u64(struct_ptr).expect("rw0");
+    let r1 = image.memory.read_u64(struct_ptr + 8).expect("rw1");
+    assert_eq!(image.decode_string_pair(r0, r1).expect("decode"), b"hello");
+    // Grow by 5, then append manually at the buffer tail.
+    image.string_guts_grow(struct_ptr, 5);
+    let g0 = image.memory.read_u64(struct_ptr).expect("gw0");
+    let g1 = image.memory.read_u64(struct_ptr + 8).expect("gw1");
+    assert_eq!(image.decode_string_pair(g0, g1).expect("decode2"), b"hello");
+    let start = (g1 & 0x0FFF_FFFF_FFFF_FFFF) + 32;
+    image.memory.write_bytes(start + 5, b"world").expect("tail");
+    image
+        .memory
+        .write_u64(struct_ptr, (g0 & !0x0000_FFFF_FFFF_FFFF) | 10)
+        .expect("count");
+    let f0 = image.memory.read_u64(struct_ptr).expect("fw0");
+    let f1 = image.memory.read_u64(struct_ptr + 8).expect("fw1");
+    assert_eq!(
+        image.decode_string_pair(f0, f1).expect("decode3"),
+        b"helloworld"
+    );
 }
 
 /// Regression: arena flush at a dispatcher boundary clears the
