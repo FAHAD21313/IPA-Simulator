@@ -252,8 +252,20 @@ instructions from the quantum-gate fix (honestly reported).
 Exclusive-monitor documentation corrected (no A=0 unaligned
 claim, no failed-STXR-retention justification claim).
 
+### Cycle 19.1 (corrective pass — completed)
+
+Review fixes at `4b2e688`: EXTR operand order corrected in both
+backends (distinct-operand tests both widths); REV32 64-bit form
+implemented (decoder/translator/isa); DecodeBitMasks rejects
+S==levels with exhaustive oracle coverage; interpreter MOV-wide
+hw validation; ADD/SUB extended fixed-bits validation. Monitor
+policy/documentation audited without behaviour change. 149/149
+tests. Endpoint: native outcome/callouts/weighted/pc unchanged
+(blocks_compiled +1); interpreter identical stop (1176353
+instructions, full trace re-verified). FP/SIMD not begun.
+
 Current verification state at HEAD: `cargo fmt --check` clean;
-`cargo clippy --all-targets -- -D warnings` clean; `cargo test` 144/144;
+`cargo clippy --all-targets -- -D warnings` clean; `cargo test` 149/149;
 73 `unsafe` blocks/fns all with `// SAFETY:`; zero `todo!`/
 `unimplemented!`; zero TEMP traps; `fallback_count 0`.
 
@@ -275,7 +287,7 @@ at file offset `0xbebf0f`):
 
 ```
 outcome: unsupported import __Unwind_RaiseException at pc 0x100b9399c
-blocks_compiled: 5340
+blocks_compiled: 5341
 cache_hits: 112310
 cache_misses: 5340
 dispatcher_entries: 174477

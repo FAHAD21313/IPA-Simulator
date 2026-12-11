@@ -1593,3 +1593,68 @@ MOVZ). Commits are per family. Final state: 144/144 tests,
   fallback, Windows behaviour preserved; Linux preserved by
   construction (no platform code touched), execution still owed.
 
+## Cycle 19.1 - corrective pass: EXTR order, REV32-64, logical-immediate validity, encoding validation
+
+Focused fixes from the independent review of `4b2e688` (no unrelated
+compatibility work; architecture and translator/interpreter
+independence preserved):
+
+- **EXTR operand order (`5eef7db`):** both backends extracted from
+  the wrong concatenation direction. Correct DDI0487 operation is
+  `(Rm >> lsb) | (Rn << (datasize-lsb))` with lsb=0 yielding Rm;
+  inputs are masked to datasize first (W forms no longer leak
+  upper X bits). The interpreter also rejected every 32-bit EXTR
+  (pattern demanded N=1); widened to the decoder mask. New tests
+  use distinct Rn/Rm at shifts 0/1/8/31 (W) and 1/63 (X) with
+  garbage upper bits — the reviewer's example
+  EXTR W3,W1,W2,#8 (W1=0x11223344, W2=0x55667788 -> 0x44556677
+  class) is covered in both backends; the pre-existing translator
+  test that encoded the reversed expectation is corrected.
+- **REV32 64-bit form (`0318d5c`):** REV32 Xd,Xn is valid and
+  reverses bytes within each 32-bit half independently. Decoder
+  no longer rejects opcode 2 with sf=1; translator gained the
+  sf=1 SWAR steps; `isa::dp1_source` gained the sf opcode-2 arm
+  (swap at u32 width before widening/shifting — an initial
+  precedence bug in the new arm was caught by the test).
+  Reviewer example 0x0123456789ABCDEF -> 0x67452301EFCDAB89
+  asserted in engine and interpreter.
+- **Logical-immediate validity (`9ceb0b2`):** `decode_bit_masks`
+  now rejects S == levels (all-ones element) per the DecodeBitMasks
+  pseudocode, kept distinct from bitfield mask generation. The
+  exhaustive isa batch test (all 16,384 N/immr/imms/datasize
+  combinations) compares against an independent reference
+  construction updated with the same spec rule. Two older Rd=31
+  logical-immediate tests used imms=63 (the now-reserved all-ones
+  encoding) while intending #~0x7f; corrected to imms=56, the
+  valid encoding that actually produces that mask — so the SP
+  writeback regression they guard is now genuinely exercised.
+- **MOV-wide interpreter validation + extended fixed bits
+  (`9ceb0b2`):** interpreter rejects hw>1 for sf=0 MOVZ/MOVN/MOVK
+  (matching decoder); decoder and interpreter reject ADD/SUB
+  extended encodings with bits[23:22] != 00 instead of executing
+  them as extended ops. Tests assert decoder Reserved and
+  interpreter UnsupportedInstruction outcomes.
+- **Exclusive-monitor audit (documentation):** policy and
+  unsupported cases are recorded in `semantic-defects.md`
+  (granule matching, per-thread slots with conservative
+  switch-clearing retained, failed-STXR retention as an
+  unspecified implementation choice, CAS non-interaction,
+  granule-straddling pairs, alignment faults unmodelled without
+  any SCTLR_EL1.A=0 claim, liveness caveat) for the memory-model
+  audit. No monitor behaviour changed in 19.1.
+- **Endpoint (honest):** native outcome/callouts/pc unchanged
+  (56,827 callouts, pc `0x100b9399c`, weighted 748,056,
+  fallback 0); blocks_compiled 5,340 -> 5,341 (+1, deterministic
+  across repeated runs — one additional compiled block on the
+  path under the corrected classifications). Interpreter
+  (full GUI trace re-run): same stop pc/calls
+  (56,831 / fault `0x100b74c68`), instructions_executed
+  1,176,353 (unchanged from Cycle 19). Bench: verification
+  PASS, native 5.65e9 instr/s synthetic (noise band vs Cycle 19).
+- **Recorded, not fixed:** remaining limitations stay in
+  `semantic-defects.md` (SD-1..SD-17 minus resolved SD-18);
+  no complete-integer-ISA-conformance claim is made. FP/SIMD
+  work has not begun.
+- Gates: fmt/clippy (`-D warnings`) clean, 149/149 tests, zero
+  fallback, no TEMP traps.
+
