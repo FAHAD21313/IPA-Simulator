@@ -478,7 +478,8 @@ fn extr_and_ccmp_and_extended_add() {
         synth::movk(true, 0x5678, 1, 0), // x0 = 0x5678_1234
         synth::movz(true, 0x9ABC, 0, 1),
         synth::movk(true, 0xDEF0, 1, 1), // x1 = 0xDEF0_9ABC
-        // extr x2, x0, x1, #16: low = x0>>16 | x1<<48
+        // extr x2, x0, x1, #16: (x1>>16) | (x0<<48) (Cycle-19.1
+        // operand-order correction; previously asserted reversed).
         (1u32 << 31) | (0b100111 << 23) | (1 << 22) | (16 << 10) | (1 << 16) | 2,
         synth::movz(true, 0xFF, 0, 3),
         // add x4, x3, w3, uxtb #2  (extended: 0xFF << 2 = 0x3FC) -> x4=0x3FC
@@ -491,7 +492,7 @@ fn extr_and_ccmp_and_extended_add() {
     let mut st = GuestState::default();
     let mut mem = fresh_mem();
     run(&words, &mut st, &mut mem);
-    assert_eq!(st.x[2], 0x9ABC_0000_0000_5678);
+    assert_eq!(st.x[2], 0x1234_0000_0000_DEF0);
     assert_eq!(st.x[4], 0x4FB);
     // cond EQ false (x0 != 0x1234) -> nzcv := imm4 = 0b0101 = Z|V = 5
     assert_eq!(st.nzcv, 0b0101);

@@ -2138,3 +2138,57 @@ fn dp1_rev64_and_cls_boundaries() {
     assert_eq!(img.memory.read_u64(cell + 8).expect("cls0"), 63);
     assert_eq!(img.memory.read_u64(cell + 16).expect("clsmin"), 0);
 }
+
+fn extr_word(sf: bool, rm: u32, imms: u32, rn: u32, rd: u32) -> u32 {
+    (u32::from(sf) << 31)
+        | 0x1380_0000
+        | (u32::from(sf) << 22)
+        | (rm << 16)
+        | (imms << 10)
+        | (rn << 5)
+        | rd
+}
+
+#[test]
+fn extr_distinct_operands_both_widths() {
+    // DDI0487 EXTR: result = (Rm >> lsb) | (Rn << (datasize-lsb)),
+    // operands masked to datasize first. Distinct Rn/Rm values
+    // expose operand-order errors (Cycle-19.1).
+    let mut w = vec![];
+    w.extend(mov64(1, 0xDEAD_0000_1122_3345));
+    w.extend(mov64(2, 0xCAFE_BABE_5566_7788));
+    w.push(extr_word(false, 2, 8, 1, 3)); // W3 = (W2>>8)|(W1<<24)
+    w.push(str_x(3, 0, 0));
+    w.push(extr_word(false, 2, 0, 1, 4)); // W4 = W2
+    w.push(str_x(4, 0, 8));
+    w.push(extr_word(false, 2, 1, 1, 5)); // W5 = (W2>>1)|(W1<<31)
+    w.push(str_x(5, 0, 16));
+    w.push(extr_word(false, 2, 31, 1, 6)); // W6 = (W2>>31)|(W1<<1)
+    w.push(str_x(6, 0, 24));
+    w.extend(mov64(1, 0x0123_4567_89AB_CDEF));
+    w.extend(mov64(2, 0xFEDC_BA98_7654_3210));
+    w.push(extr_word(true, 2, 1, 1, 7)); // X7 = (X2>>1)|(X1<<63)
+    w.push(str_x(7, 0, 32));
+    w.push(extr_word(true, 2, 63, 1, 8)); // X8 = (X2>>63)|(X1<<1)
+    w.push(str_x(8, 0, 40));
+    w.push(synth::ret());
+    let (mut image, entry) = image_from_words(&w);
+    let cell = image.host_malloc(64);
+    let mut engine = DynEngine::new(image).expect("engine");
+    let mut st = GuestState::default();
+    st.x[0] = cell;
+    let _ = engine.run(entry, &mut st);
+    let img = &engine.ctx().image;
+    assert_eq!(img.memory.read_u64(cell).expect("e8"), 0x4555_6677);
+    assert_eq!(img.memory.read_u64(cell + 8).expect("e0"), 0x5566_7788);
+    assert_eq!(img.memory.read_u64(cell + 16).expect("e1"), 0xAAB3_3BC4);
+    assert_eq!(img.memory.read_u64(cell + 24).expect("e31"), 0x2244_668A);
+    assert_eq!(
+        img.memory.read_u64(cell + 32).expect("x1"),
+        0xFF6E_5D4C_3B2A_1908
+    );
+    assert_eq!(
+        img.memory.read_u64(cell + 40).expect("x63"),
+        0x0246_8ACF_1357_9BDF
+    );
+}

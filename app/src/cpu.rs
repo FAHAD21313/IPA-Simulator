@@ -940,11 +940,15 @@ impl Interpreter {
             let datasize: u32 = if sf { 64 } else { 32 };
             let rn = (word >> 5) & 0x1F;
             let rd = word & 0x1F;
+            // EXTR: (Rm >> imms) | (Rn << (datasize-imms)), inputs
+            // masked to datasize first (Cycle-19.1 operand-order fix).
+            let mask = width_mask(sf);
+            let rn_v = self.reg_zr(rn) & mask;
+            let rm_v = self.reg_zr(rm) & mask;
             let result = if imms == 0 {
-                self.reg_zr(rn) & width_mask(sf)
+                rm_v
             } else {
-                ((self.reg_zr(rn) >> imms) | (self.reg_zr(rm) << (datasize - imms)))
-                    & width_mask(sf)
+                ((rm_v >> imms) | (rn_v << (datasize - imms))) & mask
             };
             self.set_reg_zr(rd, result);
             return Ok(());
@@ -5476,6 +5480,49 @@ mod tests {
         assert_eq!(
             interp.image.memory.read_u64(cell).expect("sdiv"),
             0x8000_0000
+        );
+    }
+
+    #[test]
+    fn extr_distinct_operands_interpreter() {
+        use crate::arm64::synth;
+        use crate::macho::MachO;
+        fn extr_w(imms: u32, rn: u32, rm: u32, rd: u32) -> u32 {
+            0x1380_0000 | (rm << 16) | (imms << 10) | (rn << 5) | rd
+        }
+        let w = vec![
+            synth::movz(true, 0x3345, 0, 1),
+            synth::movk(true, 0x1122, 1, 1),
+            synth::movk(true, 0x0000, 2, 1),
+            synth::movk(true, 0xDEAD, 3, 1),
+            synth::movz(true, 0x7788, 0, 2),
+            synth::movk(true, 0x5566, 1, 2),
+            synth::movk(true, 0xBABE, 2, 2),
+            synth::movk(true, 0xCAFE, 3, 2),
+            extr_w(8, 1, 2, 3),
+            synth::ldst_unsigned(3, 0, 0, 0, 3),
+            extr_w(0, 1, 2, 4),
+            synth::ldst_unsigned(3, 0, 1, 0, 4),
+            extr_w(31, 1, 2, 6),
+            synth::ldst_unsigned(3, 0, 2, 0, 6),
+            synth::ret(),
+        ];
+        let macho =
+            MachO::parse(crate::translator::bench::synth_macho(&w), "synth").expect("synth macho");
+        let entry = macho.entry_point();
+        let mut image = crate::loader::load_images(&macho, "synth", &[]).expect("load synth");
+        let cell = image.host_malloc(32);
+        let mut interp = Interpreter::new(image, entry, None);
+        interp.x[0] = cell;
+        let _ = interp.run_trace(10000);
+        assert_eq!(interp.image.memory.read_u64(cell).expect("e8"), 0x4555_6677);
+        assert_eq!(
+            interp.image.memory.read_u64(cell + 8).expect("e0"),
+            0x5566_7788
+        );
+        assert_eq!(
+            interp.image.memory.read_u64(cell + 16).expect("e31"),
+            0x2244_668A
         );
     }
 }

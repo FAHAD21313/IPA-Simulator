@@ -1944,17 +1944,22 @@ fn translate_instr(
             rn,
             rd,
         } => {
-            load_guest_c(buf, &mut ctx.cache, Reg::Rax, rn, false);
-            if imms > 0 {
+            if imms == 0 {
+                // EXTR with lsb=0 extracts Rm exactly.
+                load_guest_c(buf, &mut ctx.cache, Reg::Rax, rm, false);
+                if !sf {
+                    buf.mov_reg(Reg::Rax, Operand::Reg(Reg::Rax), OpSize::D);
+                }
+            } else if imms > 0 {
+                load_guest_c(buf, &mut ctx.cache, Reg::Rax, rn, false);
+                // EXTR: result = (Rm >> imms) | (Rn << (datasize-imms))
+                // (concatenation Rn:Rm, extract at lsb=imms). The
+                // operand order was reversed pre-Cycle-19.1.
                 let datasize: u32 = if sf { 64 } else { 32 };
                 load_guest_c(buf, &mut ctx.cache, Reg::Rcx, rm, false);
-                buf.shift_imm(ShiftOp::Shl, Reg::Rcx, (datasize - imms) as u8, size(sf));
-                buf.shift_imm(ShiftOp::Shr, Reg::Rax, imms as u8, size(sf));
+                buf.shift_imm(ShiftOp::Shr, Reg::Rcx, imms as u8, size(sf));
+                buf.shift_imm(ShiftOp::Shl, Reg::Rax, (datasize - imms) as u8, size(sf));
                 buf.alu_reg(AluOp::Or, Operand::Reg(Reg::Rax), Reg::Rcx, size(sf));
-            } else if !sf {
-                // EXTR Wd, Wn, Wm, #0 is a plain W-register copy:
-                // zero-extend (32-bit writeback), not raw X load.
-                buf.mov_reg(Reg::Rax, Operand::Reg(Reg::Rax), OpSize::D);
             }
             store_guest(buf, Reg::Rax, rd, false);
             if rd != 31 {
