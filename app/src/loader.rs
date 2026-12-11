@@ -14,8 +14,6 @@ pub use guest_memory::{
     BindInfo, GuestMemory, HEAP_CAPACITY, ISLAND_CAPACITY, STACK_HEADROOM_BYTES,
     STACK_RESERVE_BYTES,
 };
-use threads::MutexState;
-pub use threads::{BlockKey, GuestThreadInfo};
 
 /// Bind symbols that denote data (classes, metaclasses, protocols, ivar
 /// offsets, the empty cache) rather than callable functions.
@@ -821,12 +819,12 @@ pub struct LoadedImage {
     /// isOptional): runtime-generated existential containers have
     /// no guest access function.
     existential_metadata: BTreeMap<(u64, bool), u64>,
-    /// Island trampoline for the modelled TLS fast thunk that
-    /// replaces `__tlv_bootstrap` in a descriptor after bootstrap.
-    tlv_fast_thunk: u64,
     /// Loaded images in dyld order: (header VA, slide, name).
     /// Element 0 is the main executable (slide 0).
     dyld_images: Vec<(u64, u64, String)>,
+    /// Guest threading subsystem state (owned component; see
+    /// `loader::threads::ThreadState`).
+    threading: threads::ThreadState,
     /// Virtual device/OS profile (single source of truth for
     /// guest identity/geometry; see `crate::profile`).
     pub profile: crate::profile::DeviceProfile,
@@ -851,46 +849,7 @@ pub struct LoadedImage {
     /// Raw Assets.car bytes of the bundle (set by the host after
     /// loading; used for named-color resolution).
     pub assets_car: Vec<u8>,
-    /// Darwin `__error()` cells by guest thread handle
-    /// (0 = main thread; lazily allocated, zero-initialised).
-    errno_cells: BTreeMap<u64, u64>,
     user_defaults_singleton: Option<u64>,
-    /// TLS blocks keyed by (descriptor VA, guest thread handle).
-    tlv_storage: BTreeMap<(u64, u64), u64>,
-    /// Guest thread registry by handle (0 = main thread, which
-    /// has no GuestThreadInfo entry; spawned threads do).
-    threads: BTreeMap<u64, GuestThreadInfo>,
-    /// Spawned thread handles in creation order (deterministic
-    /// scheduling rotation: main first, then creation order).
-    thread_order: Vec<u64>,
-    /// Handle of the guest thread currently executing on the
-    /// modelled CPU (0 = main). Backends set this at every
-    /// context switch; loader TLS/errno/thread APIs key off it.
-    current_thread: u64,
-    /// Set by blocking modelled calls (mutex/cond/semaphore/
-    /// join); consumed by the backend to suspend the thread.
-    pending_block: Option<BlockKey>,
-    /// Modelled pthread mutex state by mutex address.
-    mutexes: BTreeMap<u64, MutexState>,
-    /// pthread mutexattr kind by attr object address
-    /// (0=NORMAL default, 2=RECURSIVE modelled).
-    mutexattr_kinds: BTreeMap<u64, u32>,
-    /// pthread_attr detach state by attr object address
-    /// (0=joinable default, 1=detached).
-    attr_detach: BTreeMap<u64, u64>,
-    /// Cached modelled main-thread pthread_t token.
-    main_pthread: Option<u64>,
-    /// Next modelled mach thread id (main = 1).
-    next_thread_id: u64,
-    /// pthread_setname_np names by thread handle.
-    thread_names: BTreeMap<u64, String>,
-    /// Registered TLS destructors (dtor, arg, descriptor,
-    /// thread) from `__tlv_atexit`; invoked by backends at
-    /// thread exit when the mechanism lands.
-    tlv_destructors: Vec<(u64, u64, u64, u64)>,
-    /// Next free top for carved per-thread stacks (starts
-    /// 64 MiB below stack_top; main stack reserve).
-    next_thread_stack_top: u64,
     malloc_sizes: BTreeMap<u64, u64>,
     random_state: u64,
     main_runloop: Option<u64>,
@@ -918,25 +877,6 @@ pub struct LoadedImage {
     cf_timers: BTreeMap<u64, CfTimer>,
     displaylinks: BTreeMap<u64, CfDisplayLink>,
     cf_dictionaries: BTreeMap<u64, BTreeMap<u64, u64>>,
-    /// Mach semaphore counts by port id (single-threaded model).
-    semaphores: BTreeMap<u32, i64>,
-    /// GCD dispatch semaphore counts by object address.
-    dispatch_semaphores: BTreeMap<u64, i64>,
-    /// Blocked-on key for the modelled main thread (spawned
-    /// threads track theirs in GuestThreadInfo).
-    main_blocked_on: Option<BlockKey>,
-    /// Mutex the main thread must reacquire on cond wakeup.
-    main_relock_mutex: Option<u64>,
-    /// Main thread blocked via a timed wait.
-    main_timed: bool,
-    /// pthread_join retval_out slot for the main thread waiter.
-    main_join_retval_out: Option<u64>,
-    /// Return codes to materialise when a blocked thread is
-    /// resumed (0 = acquired/woken, 110 = timed out).
-    resume_codes: BTreeMap<u64, u64>,
-    /// Set by thread_exit_current for the backend to consume.
-    pending_exit: Option<u64>,
-    next_semaphore: u32,
     /// Bridged NSArray elements by token object address.
     nsarray_store: BTreeMap<u64, Vec<u64>>,
     processinfo_singleton: Option<u64>,
@@ -1337,8 +1277,8 @@ pub fn load_images(
         vw_trampolines: [0; 8],
         selector_cache: BTreeMap::new(),
         existential_metadata: BTreeMap::new(),
-        tlv_fast_thunk: 0,
         dyld_images: Vec::new(),
+        threading: threads::ThreadState::new(stack_top - (64 << 20)),
         profile: crate::profile::DeviceProfile::iphone_18_pro_max(),
         has_scene_configurations: false,
         scene_delegate_class_name: None,
@@ -1352,21 +1292,7 @@ pub fn load_images(
         window_scene: BTreeMap::new(),
         config_delegate_class: BTreeMap::new(),
         assets_car: Vec::new(),
-        errno_cells: BTreeMap::new(),
         user_defaults_singleton: None,
-        tlv_storage: BTreeMap::new(),
-        threads: BTreeMap::new(),
-        thread_order: Vec::new(),
-        current_thread: 0,
-        pending_block: None,
-        mutexes: BTreeMap::new(),
-        mutexattr_kinds: BTreeMap::new(),
-        attr_detach: BTreeMap::new(),
-        main_pthread: None,
-        next_thread_id: 2,
-        thread_names: BTreeMap::new(),
-        tlv_destructors: Vec::new(),
-        next_thread_stack_top: stack_top - (64 << 20),
         malloc_sizes: BTreeMap::new(),
         random_state: 0x853C_49E6_748F_EA9B,
         main_runloop: None,
@@ -1392,15 +1318,6 @@ pub fn load_images(
         cf_timers: BTreeMap::new(),
         displaylinks: BTreeMap::new(),
         cf_dictionaries: BTreeMap::new(),
-        semaphores: BTreeMap::new(),
-        dispatch_semaphores: BTreeMap::new(),
-        main_blocked_on: None,
-        main_relock_mutex: None,
-        main_timed: false,
-        main_join_retval_out: None,
-        resume_codes: BTreeMap::new(),
-        pending_exit: None,
-        next_semaphore: 1,
         nsarray_store: BTreeMap::new(),
         processinfo_singleton: None,
         environ: BTreeMap::new(),
@@ -1593,7 +1510,7 @@ pub fn load_images(
     image.island_range = (island_base, next);
     image.instantiate_trampoline = instantiate_trampoline;
     image.vw_trampolines = vw_trampolines;
-    image.tlv_fast_thunk = tlv_fast_thunk;
+    image.threading.tlv_fast_thunk = tlv_fast_thunk;
     image.memory.protect_range(island_base, next);
     // Materialize function bind slots: write each trampoline address into
     // the slot's guest memory. Guest loads of function pointers then read
@@ -3603,7 +3520,10 @@ impl LoadedImage {
             // __tlv_bootstrap; once bootstrapped they hold the real
             // storage pointer.
             if bind.symbol == "__tlv_bootstrap"
-                && let Some(&block) = self.tlv_storage.get(&(slot, self.current_thread))
+                && let Some(&block) = self
+                    .threading
+                    .tlv_storage
+                    .get(&(slot, self.threading.current_thread))
             {
                 return Some(block);
             }

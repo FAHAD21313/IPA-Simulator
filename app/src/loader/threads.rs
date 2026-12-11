@@ -20,6 +20,72 @@
 //! keeps the Decoded::Barrier nop lowering sound.
 
 use super::LoadedImage;
+use std::collections::BTreeMap;
+
+/// Owned state of the guest threading subsystem (Cycle 17
+/// ownership pass): the registry, per-thread errno/TLS,
+/// synchronisation state machines and scheduler handoff fields
+/// that previously lived flat on `LoadedImage`. CPU snapshots
+/// stay backend-owned; this component is the single
+/// process-level threading truth the backends schedule over.
+#[derive(Debug)]
+pub(super) struct ThreadState {
+    pub(super) errno_cells: BTreeMap<u64, u64>,
+    pub(super) tlv_storage: BTreeMap<(u64, u64), u64>,
+    pub(super) threads: BTreeMap<u64, GuestThreadInfo>,
+    pub(super) thread_order: Vec<u64>,
+    pub(super) current_thread: u64,
+    pub(super) pending_block: Option<BlockKey>,
+    pub(super) mutexes: BTreeMap<u64, MutexState>,
+    pub(super) mutexattr_kinds: BTreeMap<u64, u32>,
+    pub(super) attr_detach: BTreeMap<u64, u64>,
+    pub(super) main_pthread: Option<u64>,
+    pub(super) next_thread_id: u64,
+    pub(super) thread_names: BTreeMap<u64, String>,
+    pub(super) tlv_destructors: Vec<(u64, u64, u64, u64)>,
+    pub(super) next_thread_stack_top: u64,
+    pub(super) semaphores: BTreeMap<u32, i64>,
+    pub(super) dispatch_semaphores: BTreeMap<u64, i64>,
+    pub(super) main_blocked_on: Option<BlockKey>,
+    pub(super) main_relock_mutex: Option<u64>,
+    pub(super) main_timed: bool,
+    pub(super) main_join_retval_out: Option<u64>,
+    pub(super) resume_codes: BTreeMap<u64, u64>,
+    pub(super) pending_exit: Option<u64>,
+    pub(super) next_semaphore: u32,
+    pub(super) tlv_fast_thunk: u64,
+}
+
+impl ThreadState {
+    pub(super) fn new(next_thread_stack_top: u64) -> Self {
+        ThreadState {
+            errno_cells: BTreeMap::new(),
+            tlv_storage: BTreeMap::new(),
+            threads: BTreeMap::new(),
+            thread_order: Vec::new(),
+            current_thread: 0,
+            pending_block: None,
+            mutexes: BTreeMap::new(),
+            mutexattr_kinds: BTreeMap::new(),
+            attr_detach: BTreeMap::new(),
+            main_pthread: None,
+            next_thread_id: 2,
+            thread_names: BTreeMap::new(),
+            tlv_destructors: Vec::new(),
+            next_thread_stack_top,
+            semaphores: BTreeMap::new(),
+            dispatch_semaphores: BTreeMap::new(),
+            main_blocked_on: None,
+            main_relock_mutex: None,
+            main_timed: false,
+            main_join_retval_out: None,
+            resume_codes: BTreeMap::new(),
+            pending_exit: None,
+            next_semaphore: 1,
+            tlv_fast_thunk: 0,
+        }
+    }
+}
 
 /// Synchronization object a guest thread can be blocked on.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -76,25 +142,25 @@ impl LoadedImage {
     /// of the current guest thread's modelled errno cell
     /// (allocated once per thread, zero-initialised).
     pub fn errno_ptr(&mut self) -> u64 {
-        let me = self.current_thread;
-        if let Some(&cell) = self.errno_cells.get(&me) {
+        let me = self.threading.current_thread;
+        if let Some(&cell) = self.threading.errno_cells.get(&me) {
             return cell;
         }
         let cell = self.alloc(8, 8).unwrap_or(0);
-        self.errno_cells.insert(me, cell);
+        self.threading.errno_cells.insert(me, cell);
         cell
     }
 
     /// Handle of the guest thread currently executing.
     #[allow(dead_code)] // exercised by tests; backends track their own handle
     pub fn current_thread(&self) -> u64 {
-        self.current_thread
+        self.threading.current_thread
     }
 
     /// Backend context-switch hook: identity of the guest
     /// thread whose CPU state is now loaded.
     pub fn set_current_thread(&mut self, handle: u64) {
-        self.current_thread = handle;
+        self.threading.current_thread = handle;
     }
 
     /// Allocate a fresh guest stack (1 MiB modelled, top
@@ -103,12 +169,12 @@ impl LoadedImage {
     /// `stack_top`, staying inside [stack_floor, stack_top).
     pub fn thread_stack_alloc(&mut self) -> Option<u64> {
         const STACK_SIZE: u64 = 1 << 20;
-        let top = self.next_thread_stack_top & !0xF;
+        let top = self.threading.next_thread_stack_top & !0xF;
         let base = top.checked_sub(STACK_SIZE)?;
         if base < self.memory.stack_floor() {
             return None;
         }
-        self.next_thread_stack_top = base;
+        self.threading.next_thread_stack_top = base;
         Some(top)
     }
 
@@ -126,10 +192,10 @@ impl LoadedImage {
         let Some(stack_top) = self.thread_stack_alloc() else {
             return 12;
         };
-        let joinable = self.attr_detach.get(&attr).copied().unwrap_or(0) == 0;
-        let thread_id = self.next_thread_id;
-        self.next_thread_id += 1;
-        self.threads.insert(
+        let joinable = self.threading.attr_detach.get(&attr).copied().unwrap_or(0) == 0;
+        let thread_id = self.threading.next_thread_id;
+        self.threading.next_thread_id += 1;
+        self.threading.threads.insert(
             handle,
             GuestThreadInfo {
                 start_routine: start,
@@ -145,7 +211,7 @@ impl LoadedImage {
                 thread_id,
             },
         );
-        self.thread_order.push(handle);
+        self.threading.thread_order.push(handle);
         if out != 0 {
             self.memory.write_u64(out, handle).ok();
         }
@@ -154,19 +220,19 @@ impl LoadedImage {
 
     /// Snapshot of a spawned thread's registry entry.
     pub fn thread_info(&self, handle: u64) -> Option<GuestThreadInfo> {
-        self.threads.get(&handle).cloned()
+        self.threading.threads.get(&handle).cloned()
     }
 
     /// `pthread_self()`: modelled thread handle (token object
     /// for main, the registered handle for spawned threads).
     pub fn pthread_self(&mut self) -> u64 {
-        if self.current_thread == MAIN_THREAD {
-            if self.main_pthread.is_none() {
-                self.main_pthread = self.token_object("pthread_t", 16);
+        if self.threading.current_thread == MAIN_THREAD {
+            if self.threading.main_pthread.is_none() {
+                self.threading.main_pthread = self.token_object("pthread_t", 16);
             }
-            self.main_pthread.unwrap_or(0)
+            self.threading.main_pthread.unwrap_or(0)
         } else {
-            self.current_thread
+            self.threading.current_thread
         }
     }
 
@@ -175,18 +241,23 @@ impl LoadedImage {
     /// creation order). Unknown handles yield 0.
     pub fn pthread_threadid_np(&mut self, thread: u64) -> u64 {
         if thread == 0 {
-            if self.current_thread == MAIN_THREAD {
+            if self.threading.current_thread == MAIN_THREAD {
                 1
             } else {
-                self.threads
-                    .get(&self.current_thread)
+                self.threading
+                    .threads
+                    .get(&self.threading.current_thread)
                     .map(|t| t.thread_id)
                     .unwrap_or(0)
             }
-        } else if Some(thread) == self.main_pthread {
+        } else if Some(thread) == self.threading.main_pthread {
             1
         } else {
-            self.threads.get(&thread).map(|t| t.thread_id).unwrap_or(0)
+            self.threading
+                .threads
+                .get(&thread)
+                .map(|t| t.thread_id)
+                .unwrap_or(0)
         }
     }
 
@@ -195,12 +266,12 @@ impl LoadedImage {
     /// via getname, modelled alongside).
     pub fn pthread_setname_np(&mut self, thread: u64, name_ptr: u64) -> u64 {
         let handle = if thread == 0 {
-            self.current_thread
+            self.threading.current_thread
         } else {
             thread
         };
         if let Some(name) = self.memory.read_cstring(name_ptr) {
-            self.thread_names.insert(handle, name);
+            self.threading.thread_names.insert(handle, name);
         }
         0
     }
@@ -209,11 +280,16 @@ impl LoadedImage {
     /// modelled name (NUL-terminated, truncated to len-1).
     pub fn pthread_getname_np(&mut self, thread: u64, buf: u64, len: u64) -> u64 {
         let handle = if thread == 0 {
-            self.current_thread
+            self.threading.current_thread
         } else {
             thread
         };
-        let name = self.thread_names.get(&handle).cloned().unwrap_or_default();
+        let name = self
+            .threading
+            .thread_names
+            .get(&handle)
+            .cloned()
+            .unwrap_or_default();
         if buf != 0 && len > 0 {
             let bytes = name.as_bytes();
             let n = (bytes.len()).min((len - 1) as usize);
@@ -225,7 +301,7 @@ impl LoadedImage {
 
     /// `pthread_detach(thread)`: mark joinable=false.
     pub fn pthread_detach(&mut self, thread: u64) -> u64 {
-        match self.threads.get_mut(&thread) {
+        match self.threading.threads.get_mut(&thread) {
             Some(info) => {
                 info.joinable = false;
                 0
@@ -236,37 +312,40 @@ impl LoadedImage {
 
     fn rotation(&self) -> Vec<u64> {
         let mut order = vec![MAIN_THREAD];
-        order.extend_from_slice(&self.thread_order);
+        order.extend_from_slice(&self.threading.thread_order);
         order
     }
 
     fn blocked_on(&self, handle: u64) -> Option<BlockKey> {
         if handle == MAIN_THREAD {
-            self.main_blocked_on
+            self.threading.main_blocked_on
         } else {
-            self.threads.get(&handle).and_then(|t| t.blocked_on)
+            self.threading
+                .threads
+                .get(&handle)
+                .and_then(|t| t.blocked_on)
         }
     }
 
     fn set_blocked(&mut self, handle: u64, key: BlockKey, relock: Option<u64>, timed: bool) {
         if handle == MAIN_THREAD {
-            self.main_blocked_on = Some(key);
-            self.main_relock_mutex = relock;
-            self.main_timed = timed;
-        } else if let Some(info) = self.threads.get_mut(&handle) {
+            self.threading.main_blocked_on = Some(key);
+            self.threading.main_relock_mutex = relock;
+            self.threading.main_timed = timed;
+        } else if let Some(info) = self.threading.threads.get_mut(&handle) {
             info.blocked_on = Some(key);
             info.relock_mutex = relock;
             info.timed = timed;
         }
-        self.pending_block = Some(key);
+        self.threading.pending_block = Some(key);
     }
 
     fn clear_blocked(&mut self, handle: u64) {
         if handle == MAIN_THREAD {
-            self.main_blocked_on = None;
-            self.main_relock_mutex = None;
-            self.main_timed = false;
-        } else if let Some(info) = self.threads.get_mut(&handle) {
+            self.threading.main_blocked_on = None;
+            self.threading.main_relock_mutex = None;
+            self.threading.main_timed = false;
+        } else if let Some(info) = self.threading.threads.get_mut(&handle) {
             info.blocked_on = None;
             info.relock_mutex = None;
             info.timed = false;
@@ -278,10 +357,10 @@ impl LoadedImage {
     /// and wake any thread blocked in `pthread_join` on it
     /// (writing the exit code to joiners' retval_out slots).
     pub fn thread_exit_current(&mut self, code: u64) {
-        let me = self.current_thread;
-        self.pending_exit = Some(code);
+        let me = self.threading.current_thread;
+        self.threading.pending_exit = Some(code);
         if me != MAIN_THREAD
-            && let Some(info) = self.threads.get_mut(&me)
+            && let Some(info) = self.threading.threads.get_mut(&me)
         {
             info.exited = true;
             info.exit_code = code;
@@ -291,9 +370,12 @@ impl LoadedImage {
         for h in self.rotation() {
             if self.blocked_on(h) == Some(key) {
                 let out = if h == MAIN_THREAD {
-                    self.main_join_retval_out
+                    self.threading.main_join_retval_out
                 } else {
-                    self.threads.get(&h).and_then(|t| t.join_retval_out)
+                    self.threading
+                        .threads
+                        .get(&h)
+                        .and_then(|t| t.join_retval_out)
                 };
                 if let Some(out) = out
                     && out != 0
@@ -301,7 +383,7 @@ impl LoadedImage {
                     self.memory.write_u64(out, code).ok();
                 }
                 self.clear_blocked(h);
-                self.resume_codes.insert(h, 0);
+                self.threading.resume_codes.insert(h, 0);
             }
         }
     }
@@ -309,20 +391,20 @@ impl LoadedImage {
     /// Backend consumes the pending-exit request set by
     /// `pthread_exit` / start-routine return handling.
     pub fn take_pending_exit(&mut self) -> Option<u64> {
-        self.pending_exit.take()
+        self.threading.pending_exit.take()
     }
 
     /// Take a pending block request recorded by a blocking
     /// modelled call (backend suspends the current thread).
     pub fn take_pending_block(&mut self) -> Option<BlockKey> {
-        self.pending_block.take()
+        self.threading.pending_block.take()
     }
 
     /// Resume code to materialise as x0 when a previously
     /// blocked thread is switched back in (0 = acquired/woken,
     /// 110 = timed out).
     pub fn take_resume_code(&mut self, handle: u64) -> Option<u64> {
-        self.resume_codes.remove(&handle)
+        self.threading.resume_codes.remove(&handle)
     }
 
     /// Deterministic next runnable thread in rotation order
@@ -343,9 +425,10 @@ impl LoadedImage {
 
     fn thread_runnable(&self, handle: u64) -> bool {
         if handle == MAIN_THREAD {
-            self.main_blocked_on.is_none()
+            self.threading.main_blocked_on.is_none()
         } else {
-            self.threads
+            self.threading
+                .threads
                 .get(&handle)
                 .is_some_and(|t| !t.exited && t.blocked_on.is_none())
         }
@@ -372,7 +455,7 @@ impl LoadedImage {
             if self.blocked_on(h) == Some(key) {
                 match key {
                     BlockKey::Mutex(addr) => {
-                        let st = self.mutexes.entry(addr).or_insert(MutexState {
+                        let st = self.threading.mutexes.entry(addr).or_insert(MutexState {
                             owner: None,
                             depth: 0,
                             kind: 0,
@@ -380,12 +463,12 @@ impl LoadedImage {
                         st.owner = Some(h);
                         st.depth = 1;
                         self.clear_blocked(h);
-                        self.resume_codes.insert(h, 0);
+                        self.threading.resume_codes.insert(h, 0);
                         return true;
                     }
                     _ => {
                         self.clear_blocked(h);
-                        self.resume_codes.insert(h, 0);
+                        self.threading.resume_codes.insert(h, 0);
                         return true;
                     }
                 }
@@ -400,8 +483,13 @@ impl LoadedImage {
         if mutex == 0 {
             return 22;
         }
-        let kind = self.mutexattr_kinds.get(&attr).copied().unwrap_or(0);
-        self.mutexes.insert(
+        let kind = self
+            .threading
+            .mutexattr_kinds
+            .get(&attr)
+            .copied()
+            .unwrap_or(0);
+        self.threading.mutexes.insert(
             mutex,
             MutexState {
                 owner: None,
@@ -414,7 +502,7 @@ impl LoadedImage {
 
     /// `pthread_mutexattr_settype(attr, kind)`: remember kind.
     pub fn mutexattr_settype(&mut self, attr: u64, kind: u32) -> u64 {
-        self.mutexattr_kinds.insert(attr, kind);
+        self.threading.mutexattr_kinds.insert(attr, kind);
         0
     }
 
@@ -423,8 +511,8 @@ impl LoadedImage {
     /// blocks (self-deadlock, detected by backend); RECURSIVE
     /// (kind 2) relocks with depth++.
     pub fn mutex_lock(&mut self, mutex: u64) -> BlockOutcome {
-        let me = self.current_thread;
-        let st = self.mutexes.entry(mutex).or_insert(MutexState {
+        let me = self.threading.current_thread;
+        let st = self.threading.mutexes.entry(mutex).or_insert(MutexState {
             owner: None,
             depth: 0,
             kind: 0,
@@ -449,8 +537,8 @@ impl LoadedImage {
 
     /// `pthread_mutex_trylock`: 0 acquired, EBUSY (16) if held.
     pub fn mutex_trylock(&mut self, mutex: u64) -> u64 {
-        let me = self.current_thread;
-        let st = self.mutexes.entry(mutex).or_insert(MutexState {
+        let me = self.threading.current_thread;
+        let st = self.threading.mutexes.entry(mutex).or_insert(MutexState {
             owner: None,
             depth: 0,
             kind: 0,
@@ -472,8 +560,8 @@ impl LoadedImage {
     /// `pthread_mutex_unlock`: release; wakes one waiter via
     /// ownership transfer. EPERM (1) when not the owner.
     pub fn mutex_unlock(&mut self, mutex: u64) -> u64 {
-        let me = self.current_thread;
-        let Some(st) = self.mutexes.get_mut(&mutex) else {
+        let me = self.threading.current_thread;
+        let Some(st) = self.threading.mutexes.get_mut(&mutex) else {
             return 1;
         };
         if st.owner != Some(me) {
@@ -491,17 +579,17 @@ impl LoadedImage {
     /// `pthread_mutex_destroy`: drop modelled state (16=EBUSY
     /// when still locked, mirroring libpthread).
     pub fn mutex_destroy(&mut self, mutex: u64) -> u64 {
-        match self.mutexes.get(&mutex) {
+        match self.threading.mutexes.get(&mutex) {
             Some(st) if st.owner.is_some() => 16,
             _ => {
-                self.mutexes.remove(&mutex);
+                self.threading.mutexes.remove(&mutex);
                 0
             }
         }
     }
 
     fn mutex_release_for_cond(&mut self, mutex: u64, me: u64) -> bool {
-        let Some(st) = self.mutexes.get_mut(&mutex) else {
+        let Some(st) = self.threading.mutexes.get_mut(&mutex) else {
             return false;
         };
         if st.owner != Some(me) {
@@ -516,13 +604,16 @@ impl LoadedImage {
         // Reacquire the waiter's mutex (transfer on success);
         // on contention the waiter stays blocked on the mutex.
         let relock = if handle == MAIN_THREAD {
-            self.main_relock_mutex
+            self.threading.main_relock_mutex
         } else {
-            self.threads.get(&handle).and_then(|t| t.relock_mutex)
+            self.threading
+                .threads
+                .get(&handle)
+                .and_then(|t| t.relock_mutex)
         };
         if let Some(mutex) = relock {
             let free = {
-                let st = self.mutexes.entry(mutex).or_insert(MutexState {
+                let st = self.threading.mutexes.entry(mutex).or_insert(MutexState {
                     owner: None,
                     depth: 0,
                     kind: 0,
@@ -537,19 +628,19 @@ impl LoadedImage {
             };
             if free {
                 self.clear_blocked(handle);
-                self.resume_codes.insert(handle, 0);
+                self.threading.resume_codes.insert(handle, 0);
                 return true;
             }
             if handle == MAIN_THREAD {
-                self.main_blocked_on = Some(BlockKey::Mutex(mutex));
-            } else if let Some(info) = self.threads.get_mut(&handle) {
+                self.threading.main_blocked_on = Some(BlockKey::Mutex(mutex));
+            } else if let Some(info) = self.threading.threads.get_mut(&handle) {
                 info.blocked_on = Some(BlockKey::Mutex(mutex));
                 info.relock_mutex = None;
             }
             return false;
         }
         self.clear_blocked(handle);
-        self.resume_codes.insert(handle, 0);
+        self.threading.resume_codes.insert(handle, 0);
         true
     }
 
@@ -568,14 +659,14 @@ impl LoadedImage {
     }
 
     fn cond_wait_common(&mut self, cond: u64, mutex: u64, timed: bool) -> BlockOutcome {
-        let me = self.current_thread;
+        let me = self.threading.current_thread;
         if !self.mutex_release_for_cond(mutex, me) {
             return BlockOutcome::Done(1); // EPERM: mutex not owned
         }
         self.wake_one(BlockKey::Mutex(mutex));
         if timed && !self.thread_any_runnable_excluding(me) {
             // Nothing can signal: reacquire and time out.
-            let st = self.mutexes.entry(mutex).or_insert(MutexState {
+            let st = self.threading.mutexes.entry(mutex).or_insert(MutexState {
                 owner: None,
                 depth: 0,
                 kind: 0,
@@ -620,9 +711,9 @@ impl LoadedImage {
     pub fn expire_timed_waiter(&mut self) -> bool {
         for h in self.rotation() {
             let timed = if h == MAIN_THREAD {
-                self.main_timed
+                self.threading.main_timed
             } else {
-                self.threads.get(&h).is_some_and(|t| t.timed)
+                self.threading.threads.get(&h).is_some_and(|t| t.timed)
             };
             if !timed || self.blocked_on(h).is_none() {
                 continue;
@@ -630,12 +721,12 @@ impl LoadedImage {
             // Same relock path as a signal wake, but the resume
             // code is ETIMEDOUT instead of 0.
             let relock = if h == MAIN_THREAD {
-                self.main_relock_mutex
+                self.threading.main_relock_mutex
             } else {
-                self.threads.get(&h).and_then(|t| t.relock_mutex)
+                self.threading.threads.get(&h).and_then(|t| t.relock_mutex)
             };
             if let Some(mutex) = relock {
-                let st = self.mutexes.entry(mutex).or_insert(MutexState {
+                let st = self.threading.mutexes.entry(mutex).or_insert(MutexState {
                     owner: None,
                     depth: 0,
                     kind: 0,
@@ -644,13 +735,13 @@ impl LoadedImage {
                     st.owner = Some(h);
                     st.depth = 1;
                     self.clear_blocked(h);
-                    self.resume_codes.insert(h, 110);
+                    self.threading.resume_codes.insert(h, 110);
                     return true;
                 }
                 continue;
             }
             self.clear_blocked(h);
-            self.resume_codes.insert(h, 110);
+            self.threading.resume_codes.insert(h, 110);
             return true;
         }
         false
@@ -660,7 +751,7 @@ impl LoadedImage {
     /// exit code written when exited; Done(ESRCH=3) unknown,
     /// Done(EINVAL=22) detached; otherwise Blocked.
     pub fn pthread_join(&mut self, thread: u64, retval_out: u64) -> BlockOutcome {
-        let Some(info) = self.threads.get(&thread) else {
+        let Some(info) = self.threading.threads.get(&thread) else {
             return BlockOutcome::Done(3);
         };
         if !info.joinable {
@@ -673,10 +764,10 @@ impl LoadedImage {
             }
             return BlockOutcome::Done(0);
         }
-        let me = self.current_thread;
+        let me = self.threading.current_thread;
         if me == MAIN_THREAD {
-            self.main_join_retval_out = Some(retval_out);
-        } else if let Some(w) = self.threads.get_mut(&me) {
+            self.threading.main_join_retval_out = Some(retval_out);
+        } else if let Some(w) = self.threading.threads.get_mut(&me) {
             w.join_retval_out = Some(retval_out);
         }
         let key = BlockKey::Join(thread);
@@ -700,15 +791,15 @@ impl LoadedImage {
     /// thunk, and return the block. Repeated calls (via either the
     /// original thunk or the fast thunk) return the same block.
     pub fn tlv_bootstrap(&mut self, descriptor: u64) -> Option<u64> {
-        let me = self.current_thread;
-        let existed = self.tlv_storage.contains_key(&(descriptor, me));
+        let me = self.threading.current_thread;
+        let existed = self.threading.tlv_storage.contains_key(&(descriptor, me));
         let block = self.tlv_block_for(descriptor)?;
         if me == MAIN_THREAD && !existed {
             self.memory.write_u64(descriptor + 16, block).ok()?;
         }
-        if self.tlv_fast_thunk != 0 {
+        if self.threading.tlv_fast_thunk != 0 {
             self.memory
-                .write_u64(descriptor, self.tlv_fast_thunk)
+                .write_u64(descriptor, self.threading.tlv_fast_thunk)
                 .ok()?;
         }
         Some(block)
@@ -720,12 +811,12 @@ impl LoadedImage {
     /// initializer are guest-side in this model: guest std
     /// lazy-init writes block contents itself).
     pub fn tlv_block_for(&mut self, descriptor: u64) -> Option<u64> {
-        let me = self.current_thread;
-        if let Some(&block) = self.tlv_storage.get(&(descriptor, me)) {
+        let me = self.threading.current_thread;
+        if let Some(&block) = self.threading.tlv_storage.get(&(descriptor, me)) {
             return Some(block);
         }
         let block = self.alloc(64, 8)?;
-        self.tlv_storage.insert((descriptor, me), block);
+        self.threading.tlv_storage.insert((descriptor, me), block);
         Some(block)
     }
 
@@ -735,8 +826,9 @@ impl LoadedImage {
     /// (pending mechanism; registration alone is faithful for
     /// threads that never exit in the modelled run).
     pub fn tlv_atexit(&mut self, dtor: u64, arg: u64, descriptor: u64) -> u64 {
-        self.tlv_destructors
-            .push((dtor, arg, descriptor, self.current_thread));
+        self.threading
+            .tlv_destructors
+            .push((dtor, arg, descriptor, self.threading.current_thread));
         0
     }
 
@@ -751,9 +843,9 @@ impl LoadedImage {
     /// port id with the given initial count, store it at `out`,
     /// return KERN_SUCCESS (0).
     pub fn semaphore_create(&mut self, out: u64, value: u64) -> u64 {
-        let id = self.next_semaphore;
-        self.next_semaphore = self.next_semaphore.wrapping_add(1).max(1);
-        self.semaphores.insert(id, value as i64);
+        let id = self.threading.next_semaphore;
+        self.threading.next_semaphore = self.threading.next_semaphore.wrapping_add(1).max(1);
+        self.threading.semaphores.insert(id, value as i64);
         if out != 0 {
             self.memory.write_bytes(out, &id.to_le_bytes()).ok();
         }
@@ -762,7 +854,7 @@ impl LoadedImage {
 
     /// `semaphore_signal`: increment the count.
     pub fn semaphore_signal(&mut self, sem: u64) -> u64 {
-        if let Some(c) = self.semaphores.get_mut(&(sem as u32)) {
+        if let Some(c) = self.threading.semaphores.get_mut(&(sem as u32)) {
             *c += 1;
         }
         0
@@ -771,7 +863,7 @@ impl LoadedImage {
     /// `semaphore_signal_all`: wake every waiter (count bump in the
     /// single-threaded model, where waits never block).
     pub fn semaphore_signal_all(&mut self, sem: u64) -> u64 {
-        if let Some(c) = self.semaphores.get_mut(&(sem as u32)) {
+        if let Some(c) = self.threading.semaphores.get_mut(&(sem as u32)) {
             *c += 1024;
         }
         0
@@ -782,7 +874,7 @@ impl LoadedImage {
     /// blocking (no other guest thread exists to signal, the same
     /// documented deviation as the pthread mutex no-ops).
     pub fn semaphore_wait(&mut self, sem: u64) -> u64 {
-        if let Some(c) = self.semaphores.get_mut(&(sem as u32))
+        if let Some(c) = self.threading.semaphores.get_mut(&(sem as u32))
             && *c > 0
         {
             *c -= 1;
@@ -796,7 +888,7 @@ impl LoadedImage {
         let Some(object) = self.token_object("dispatch_semaphore", 32) else {
             return 0;
         };
-        self.dispatch_semaphores.insert(object, value);
+        self.threading.dispatch_semaphores.insert(object, value);
         object
     }
 
@@ -808,11 +900,11 @@ impl LoadedImage {
         for h in self.rotation() {
             if self.blocked_on(h) == Some(key) {
                 self.clear_blocked(h);
-                self.resume_codes.insert(h, 0);
+                self.threading.resume_codes.insert(h, 0);
                 return 1;
             }
         }
-        if let Some(c) = self.dispatch_semaphores.get_mut(&sem) {
+        if let Some(c) = self.threading.dispatch_semaphores.get_mut(&sem) {
             *c += 1;
         }
         0
@@ -825,8 +917,8 @@ impl LoadedImage {
     /// suspends via pending_block). DISPATCH_TIME_FOREVER is
     /// u64::MAX.
     pub fn dispatch_semaphore_wait2(&mut self, sem: u64, timeout: u64) -> BlockOutcome {
-        let me = self.current_thread;
-        let count = self.dispatch_semaphores.entry(sem).or_insert(0);
+        let me = self.threading.current_thread;
+        let count = self.threading.dispatch_semaphores.entry(sem).or_insert(0);
         if *count > 0 {
             *count -= 1;
             return BlockOutcome::Done(0);
@@ -846,18 +938,18 @@ impl LoadedImage {
     /// `pthread_attr_setdetachstate(attr, state)`: remember the
     /// detach state for later `pthread_create` calls.
     pub fn pthread_attr_setdetachstate(&mut self, attr: u64, state: u64) -> u64 {
-        self.attr_detach.insert(attr, state);
+        self.threading.attr_detach.insert(attr, state);
         0
     }
 
     /// Stored detach state for an attr object (0 = joinable).
     pub fn pthread_attr_getdetachstate_value(&self, attr: u64) -> u64 {
-        self.attr_detach.get(&attr).copied().unwrap_or(0)
+        self.threading.attr_detach.get(&attr).copied().unwrap_or(0)
     }
 
     /// `semaphore_destroy`: drop the semaphore.
     pub fn semaphore_destroy(&mut self, sem: u64) -> u64 {
-        self.semaphores.remove(&(sem as u32));
+        self.threading.semaphores.remove(&(sem as u32));
         0
     }
 

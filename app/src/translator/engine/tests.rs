@@ -1255,7 +1255,7 @@ fn thread_mutex_block_and_wake() {
     );
     assert_eq!(
         image.take_pending_block(),
-        Some(crate::loader::BlockKey::Mutex(mutex))
+        Some(crate::loader::threads::BlockKey::Mutex(mutex))
     );
     assert!(image.thread_is_blocked(handle));
     image.set_current_thread(0);
@@ -1281,7 +1281,7 @@ fn thread_join_and_semaphore_handoff() {
     );
     assert_eq!(
         image.take_pending_block(),
-        Some(crate::loader::BlockKey::Join(handle))
+        Some(crate::loader::threads::BlockKey::Join(handle))
     );
     image.set_current_thread(handle);
     image.thread_exit_current(0x1234);
@@ -1299,7 +1299,7 @@ fn thread_join_and_semaphore_handoff() {
     );
     assert_eq!(
         image.take_pending_block(),
-        Some(crate::loader::BlockKey::DispatchSemaphore(sem))
+        Some(crate::loader::threads::BlockKey::DispatchSemaphore(sem))
     );
     assert_eq!(image.dispatch_semaphore_signal(sem), 1);
     assert_eq!(image.take_resume_code(0), Some(0));
