@@ -2104,3 +2104,37 @@ fn sbfiz_sign_fill_at_full_width() {
         0x8000_0000_0000_0000
     );
 }
+
+fn dp1_word(sf: bool, opcode: u32, rn: u32, rd: u32) -> u32 {
+    (u32::from(sf) << 31) | 0x5AC0_0000 | (opcode << 10) | (rn << 5) | rd
+}
+
+#[test]
+fn dp1_rev64_and_cls_boundaries() {
+    // REV64 reverses all byte lanes; CLS(0) = datasize-1 = 63;
+    // CLS(INT64_MIN) = 0 (sign bit is the leading run).
+    let mut w = vec![];
+    w.extend(mov64(1, 0x0123_4567_89AB_CDEF));
+    w.push(dp1_word(true, 3, 1, 2)); // rev x2, x1
+    w.push(str_x(2, 0, 0));
+    w.push(synth::movz(true, 0, 0, 1));
+    w.push(dp1_word(true, 5, 1, 3)); // cls x3, x1
+    w.push(str_x(3, 0, 8));
+    w.extend(mov64(1, 0x8000_0000_0000_0000));
+    w.push(dp1_word(true, 5, 1, 4)); // cls x4, x1
+    w.push(str_x(4, 0, 16));
+    w.push(synth::ret());
+    let (mut image, entry) = image_from_words(&w);
+    let cell = image.host_malloc(32);
+    let mut engine = DynEngine::new(image).expect("engine");
+    let mut st = GuestState::default();
+    st.x[0] = cell;
+    let _ = engine.run(entry, &mut st);
+    let img = &engine.ctx().image;
+    assert_eq!(
+        img.memory.read_u64(cell).expect("rev"),
+        0xEFCD_AB89_6745_2301
+    );
+    assert_eq!(img.memory.read_u64(cell + 8).expect("cls0"), 63);
+    assert_eq!(img.memory.read_u64(cell + 16).expect("clsmin"), 0);
+}

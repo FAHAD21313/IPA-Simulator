@@ -234,8 +234,26 @@ protection validation, CCRandom PRNG, ADDS/SUBS Rn=31-as-ZR).
 Architecture unchanged
 (refactoring baseline preserved).
 
+### Cycle 19 (specification-driven integer ISA audit — completed)
+
+Per-family audit (DDI0487) across decoder/interpreter/translator/
+encoder with fixes committed per family: SD-18 fixed (ADD/SUB
+Rn=31 is SP incl. flag-setting forms, imm + extended, both
+backends); ADC/SBC/ADCS/SBCS implemented from scratch (were
+unimplemented); CCMP o2-bit validation; SDIV32 overflow
+zero-extension; SBFM sign-fill boundary; EXTR32 imm0 masking +
+interpreter EXTR pattern; interpreter imm6 guards. Clean audits
+recorded per family in `IMPLEMENTATION_REPORT.md` (logical,
+MOV-wide, multiply/multiply-high, DP1, shifts,
+extensions/writeback, NZCV/lazy flags, conditional execution).
+16 new specification-derived tests (144 total). Endpoint: native
+byte-identical; interpreter same pc/calls with +68 executed
+instructions from the quantum-gate fix (honestly reported).
+Exclusive-monitor documentation corrected (no A=0 unaligned
+claim, no failed-STXR-retention justification claim).
+
 Current verification state at HEAD: `cargo fmt --check` clean;
-`cargo clippy --all-targets -- -D warnings` clean; `cargo test` 128/128;
+`cargo clippy --all-targets -- -D warnings` clean; `cargo test` 144/144;
 73 `unsafe` blocks/fns all with `// SAFETY:`; zero `todo!`/
 `unimplemented!`; zero TEMP traps; `fallback_count 0`.
 

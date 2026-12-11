@@ -266,10 +266,16 @@ implementation-defined choice within DDI0487's allowances:
   straddling a 128-byte granule boundary reserve only the base
   granule — the second granule is unmonitored (naturally aligned
   pairs are unaffected); (b) no alignment faults are generated
-  for misaligned exclusives (consistent with SCTLR_EL1.A=0 EL0
-  behaviour; alignment-check-enabled guests unsupported);
-  (c) no forward-progress guarantee under adversarial quantum
-  alignment, as with any spurious-failure-permitting monitor.
+  for misaligned exclusives. Whether unaligned exclusive accesses
+  fault is configuration-dependent (SCTLR_EL1.A and FEAT_UAO among
+  others) and is **not** established by this model — do not read
+  it as "A=0 permits unaligned atomics"; revisit in the
+  memory-model audit. (c) no forward-progress guarantee under
+  adversarial quantum alignment, as with any
+  spurious-failure-permitting monitor. Likewise, retaining the
+  reservation after a failed STXR is an implementation choice
+  where DDI0487 is unspecified, not an architectural guarantee;
+  revisit in the memory-model audit.
 
 ## SD-17: `CCRandomGenerateBytes` uses a deterministic non-cryptographic PRNG
 
@@ -282,7 +288,7 @@ implementation-defined choice within DDI0487's allowances:
   APIs via the platform boundary) while keeping test reproducibility
   behind an explicit test-only seed.
 
-## SD-18: ADDS/SUBS immediate reads Rn=31 as ZR when setting flags (recorded Cycle 18.1, not fixed)
+## SD-18: ADDS/SUBS immediate reads Rn=31 as ZR when setting flags (RESOLVED in Cycle 19)
 
 - **Where:** translator `Decoded::AddSubImm` lowering
   (`load_guest_c(..., rn, !set_flags)` — translator.rs) and

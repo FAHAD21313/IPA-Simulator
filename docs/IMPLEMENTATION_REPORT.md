@@ -1538,3 +1538,54 @@ Focused corrections from the independent review of `d8e152d`
 - Gates: fmt/clippy (`-D warnings`) clean, 128/128 tests, zero
   fallback, no TEMP traps, no unrelated compatibility work.
 
+## Cycle 19 - specification-driven integer ISA correctness audit
+
+Per-family audit of every implemented integer family across
+decoder, interpreter, translator and x86-64 encoder, against
+DDI0487 pseudocode (consulted directly: ADDS immediate/extended,
+CAS/CASB/CASP, LDXP, LDAR/STLR, CCMP/CCMN register+immediate,
+MOVZ). Commits are per family. Final state: 144/144 tests,
+`fallback_count 0`, endpoint unchanged in outcome (below).
+
+| Family | Spec anchors | Defects found | Corrections |
+|---|---|---|---|
+| ADD/SUB imm + extended (SD-18) | ADDS imm/ext pseudocode: Rn=31 is SP in all forms | Rn read as ZR when flag-setting in both backends (imm + extended) | Always SP-aware Rn load (`ded15c1`); CMP-SP + ADDS-extended tests both backends |
+| ADD/SUB shifted | No SP operand (Rn/Rd=31 are ZR); ROR reserved | Decoder accepted ROR; interpreter executed it | Decoder + interpreter now reject ROR for AddSub shifted; imm3>4 extended reserved in decoder |
+| ADC/SBC/ADCS/SBCS | AddWithCarry semantics | **Entirely unimplemented** (loud unsupported) | Implemented in decoder (`AddSubCarry`, imm6!=0 reserved), translator (Consumer flag class — carry is an input, so pending flags materialise before the carry read; explicit CF setup via STC; SBC borrow = !C; `flags_pending=Some(sub)` for ARM-C capture), interpreter (i128-exact carry/overflow). Tests: carry-in consumption, ADCS carry-out to CSEL, SBC borrow both polarities (`a44f426`) |
+| CCMP/CCMN | o2 bit10 must be 0; taken=compare, else imm4 NZCV | bit10 unvalidated (decoder + interpreter) | Reserved/unsupported added; taken/not-taken/imm paths tested both backends (`d3a7bf3`) |
+| CSEL family | CSINC cond?Rn:Rm+1 etc. | None (test-encoding confusion only: synth op2=1 is CSINC) | Audit-clean; covered by new CSEL-consuming tests |
+| Logical imm/shifted | decode_bit_masks validity; imm6<32 for W | Interpreter accepted imm6>=32 for W shifted forms (masked silently) | Interpreter guards added (`4eeffa2`); decoder already reserved them |
+| MOVZ/MOVN/MOVK | XdOrXZR dest; hw<=1 for W | None | Audit-clean (MOVN 32-bit inversion + zero-extend verified; MOVK keep-mask correct) |
+| SBFM/BFM/UBFM | N==sf, opc!=3, imm<datasize; sign-fill above field | Translator SBFM sign-fill shifted by datasize (x86 masks count to 0 -> all-ones fill) | Explicit zero mask at boundary + SBFIZ full-width test (`4eeffa2`) |
+| EXTR | N==sf, imms<datasize | W-form imm0 leaked upper bits (both backends); interpreter pattern rejected all 32-bit EXTR | Zero-extend imm0 path both backends; interpreter pattern widened to decoder mask (`4eeffa2`) |
+| Shifts (imm/var) | amount masked to width-1 (variable); imm via bitfield aliases | None | Audit-clean (translator ANDs count 63/31 then shift-by-CL; interpreter isa::shifted_operand masks identically) |
+| DP1 RBIT/REV/CLZ/CLS | opcode/width reservations in decoder | None | Audit-clean; REV64/CLS boundary test added |
+| Multiply / multiply-high | Ra=31 for SMULH/UMULH; wide forms | None | Audit-clean (translator mulhi via full mul -> RDX; isa smulh/umulh batch-verified vs i128) |
+| Division | div-by-zero -> 0; INT_MIN/-1 wraps | Translator SDIV32 overflow path copied sign-extended 64-bit INT_MIN into W result | D-size mov (zero-extend) on overflow path; UDIV/SDIV guards + boundary tests both backends (`4eeffa2`) |
+| Extensions / 32-bit writeback | W writes zero-extend | Covered by EXTR/SDIV fixes above | Existing SXTB/UXTB and width tests pass |
+| NZCV / lazy flags | Producer/Consumer/Clobberer classes | ADC/SBC needed Consumer (carry input) — fixed with implementation | emit_cond_true all 16 conditions verified against isa::condition_holds semantics |
+
+- **Interpreter quantum defect (found by the Cycle-18 interference
+  test, fixed in Cycle 18):** spawned threads always carry a
+  ThreadExit sentinel frame, so the old `host_frames.is_empty()`
+  quantum gate meant a spinning spawned thread could never be
+  preempted. The gate now switches when every live frame is a
+  ThreadExit completion.
+- **Endpoint (honest):** native byte-identical (56,827 callouts,
+  748,052 weighted, fallback 0, pc `0x100b9399c`). Interpreter:
+  same stop (memory fault pc `0x100b74c68`, 56,831 calls) with
+  instructions_executed 1,176,285 -> 1,176,353 (+68) — the
+  quantum-gate fix lets spawned threads be preempted, slightly
+  changing interleaving before the same endpoint. No other change.
+- **Exclusive-monitor documentation corrected (per review):**
+  `semantic-defects.md` no longer claims SCTLR_EL1.A=0 permits
+  unaligned atomics, nor that retaining the reservation after a
+  failed STXR is architecturally justified; both are recorded as
+  implementation choices/limitations for the memory-model audit.
+- **New tests:** 16 (128 -> 144), all specification-derived with
+  independent expected values (boundary, overflow, carry,
+  SP/ZR, nonzero upper bits), not parity-only.
+- Gates: fmt/clippy (`-D warnings`) clean, 144/144 tests, zero
+  fallback, Windows behaviour preserved; Linux preserved by
+  construction (no platform code touched), execution still owed.
+
