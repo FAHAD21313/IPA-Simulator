@@ -67,7 +67,7 @@ pub const BRIDGE_FROM_OBJECTIVE_C: &str =
 
 pub const BRIDGE_TO_OBJECTIVE_C: &str = "_$sSS10FoundationE19_bridgeToObjectiveCSo8NSStringCyF";
 
-const IMPLEMENTED_SYMBOLS: [&str; 264] = [
+const IMPLEMENTED_SYMBOLS: [&str; 276] = [
     "_objc_opt_self",
     "_objc_allocWithZone",
     "_objc_alloc",
@@ -226,6 +226,18 @@ const IMPLEMENTED_SYMBOLS: [&str; 264] = [
     "_swift_getObjectType",
     "___error",
     "_strerror_r",
+    "_posix_memalign",
+    "_dispatch_semaphore_create",
+    "_dispatch_semaphore_signal",
+    "_dispatch_semaphore_wait",
+    "_pthread_attr_init",
+    "_pthread_attr_destroy",
+    "_pthread_attr_setdetachstate",
+    "_pthread_attr_setstacksize",
+    "_pthread_attr_setguardsize",
+    "_pthread_attr_setinheritsched",
+    "_pthread_attr_getdetachstate",
+    "_pthread_create",
     "_$s10Foundation4DataV36_unconditionallyBridgeFromObjectiveCyACSo6NSDataCSgFZ",
     "_$sScM6sharedScMvgZ",
     "_$sScA15unownedExecutorScevgTj",

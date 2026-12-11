@@ -927,6 +927,7 @@ impl DynEngine {
         let img = &mut self.ctx.image;
         let result: u64 = match symbol {
             "___error" => img.errno_ptr(),
+            "_posix_memalign" => img.posix_memalign(a, b, c),
             "_strerror_r" => img.strerror_r(a, b, c),
             "_exit" => return ImportAction::Exit((a & 0xFF) as i32),
             "_abort" => return ImportAction::Exit(134),
@@ -948,6 +949,19 @@ impl DynEngine {
             // unsupported), so every key reads as NULL in this
             // single-threaded engine.
             "_pthread_getspecific" => 0,
+            "_pthread_attr_init" => img.pthread_attr_init(a),
+            "_pthread_attr_destroy"
+            | "_pthread_attr_setdetachstate"
+            | "_pthread_attr_setstacksize"
+            | "_pthread_attr_setguardsize"
+            | "_pthread_attr_setinheritsched" => 0,
+            "_pthread_attr_getdetachstate" => {
+                if b != 0 {
+                    img.memory.write_u64(b, 0).ok();
+                }
+                0
+            }
+            "_pthread_create" => img.pthread_create(a, c, state.x[3]),
             "_pthread_once" => {
                 // Darwin pthread_once_t: { long __sig; volatile uchar
                 // __state; ... } zero-initialized. Run the init routine
@@ -1798,6 +1812,9 @@ impl DynEngine {
             "_semaphore_signal_all" => img.semaphore_signal_all(a),
             "_semaphore_wait" => img.semaphore_wait(a),
             "_semaphore_destroy" => img.semaphore_destroy(a),
+            "_dispatch_semaphore_create" => img.dispatch_semaphore_create(a as i64),
+            "_dispatch_semaphore_signal" => img.dispatch_semaphore_signal(a),
+            "_dispatch_semaphore_wait" => img.dispatch_semaphore_wait(a),
             "_clock_gettime" => img.write_timespec(a, b),
             "_time" => {
                 let secs = img.wall_clock().0 as u64;

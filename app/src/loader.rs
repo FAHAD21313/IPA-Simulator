@@ -877,6 +877,8 @@ pub struct LoadedImage {
     cf_dictionaries: BTreeMap<u64, BTreeMap<u64, u64>>,
     /// Mach semaphore counts by port id (single-threaded model).
     semaphores: BTreeMap<u32, i64>,
+    /// GCD dispatch semaphore counts by object address.
+    dispatch_semaphores: BTreeMap<u64, i64>,
     next_semaphore: u32,
     /// Bridged NSArray elements by token object address.
     nsarray_store: BTreeMap<u64, Vec<u64>>,
@@ -1322,6 +1324,7 @@ pub fn load_images(
         displaylinks: BTreeMap::new(),
         cf_dictionaries: BTreeMap::new(),
         semaphores: BTreeMap::new(),
+        dispatch_semaphores: BTreeMap::new(),
         next_semaphore: 1,
         nsarray_store: BTreeMap::new(),
         processinfo_singleton: None,
@@ -2276,6 +2279,48 @@ impl LoadedImage {
         self.memory.write_bytes(buf, &bytes[..n]).ok();
         self.memory.write_bytes(buf + n as u64, &[0]).ok();
         if bytes.len() > cap { 34 } else { 0 }
+    }
+
+    /// `posix_memalign(memptr, alignment, size)`: allocates
+    /// `size` bytes aligned to `alignment`, stores the pointer
+    /// at `*memptr`, returns 0. Returns EINVAL (22) when
+    /// alignment is not a power-of-two multiple of
+    /// sizeof(void*), ENOMEM (12) on allocation failure.
+    pub fn posix_memalign(&mut self, memptr: u64, alignment: u64, size: u64) -> u64 {
+        if alignment < 8 || !alignment.is_power_of_two() {
+            return 22;
+        }
+        let Some(ptr) = self.alloc(size.max(1), alignment) else {
+            return 12;
+        };
+        if memptr == 0 {
+            return 22;
+        }
+        self.memory.write_u64(memptr, ptr).ok();
+        0
+    }
+
+    /// `pthread_attr_init(attr)`: zero the modelled attr opaque
+    /// storage (56 bytes on Darwin) at the guest-provided pointer.
+    pub fn pthread_attr_init(&mut self, attr: u64) -> u64 {
+        if attr != 0 {
+            self.memory.write_bytes(attr, &[0u8; 56]).ok();
+        }
+        0
+    }
+
+    /// `pthread_create(out, attr, start, arg)`: modelled thread
+    /// handle allocation. The start routine is NOT run yet
+    /// (single-threaded model; execution of spawned guest
+    /// threads is pending modelled mechanism - see report).
+    pub fn pthread_create(&mut self, out: u64, start: u64, arg: u64) -> u64 {
+        let _ = start;
+        let _ = arg;
+        let handle = self.token_object("pthread_t", 16).unwrap_or(0);
+        if out != 0 {
+            self.memory.write_u64(out, handle).ok();
+        }
+        0
     }
 
     /// `__tlv_bootstrap(descriptor)`: dyld TLS bootstrap. Allocate
@@ -4014,6 +4059,45 @@ impl LoadedImage {
     /// documented deviation as the pthread mutex no-ops).
     pub fn semaphore_wait(&mut self, sem: u64) -> u64 {
         if let Some(c) = self.semaphores.get_mut(&(sem as u32))
+            && *c > 0
+        {
+            *c -= 1;
+        }
+        0
+    }
+
+    /// `dispatch_semaphore_create(value)`: GCD semaphore with
+    /// the given initial count (may be negative).
+    pub fn dispatch_semaphore_create(&mut self, value: i64) -> u64 {
+        let Some(object) = self.token_object("dispatch_semaphore", 32) else {
+            return 0;
+        };
+        self.dispatch_semaphores.insert(object, value);
+        object
+    }
+
+    /// `dispatch_semaphore_signal`: increment; returns 1 when a
+    /// waiter would have been woken (count was <= 0), else 0.
+    pub fn dispatch_semaphore_signal(&mut self, sem: u64) -> u64 {
+        match self.dispatch_semaphores.get_mut(&sem) {
+            Some(c) => {
+                let prev = *c;
+                *c += 1;
+                u64::from(prev <= 0)
+            }
+            None => 0,
+        }
+    }
+
+    /// `dispatch_semaphore_wait(sem, timeout)`: decrement when
+    /// positive and return 0 (success). In the single-threaded
+    /// model a zero/negative count also returns success without
+    /// blocking (documented deviation, same as Mach
+    /// `semaphore_wait`): no other guest thread exists yet to
+    /// signal, and modelled dispatch work runs to completion
+    /// before returning here in practice.
+    pub fn dispatch_semaphore_wait(&mut self, sem: u64) -> u64 {
+        if let Some(c) = self.dispatch_semaphores.get_mut(&sem)
             && *c > 0
         {
             *c -= 1;

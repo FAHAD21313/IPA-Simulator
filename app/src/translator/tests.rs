@@ -235,6 +235,74 @@ fn branch_cond_not_taken_falls_through() {
 }
 
 #[test]
+fn logical_imm_and_rd31_writes_sp() {
+    // ARM pseudocode (AND immediate): Rn=31 is ZR; Rd=31 writes
+    // SP (ZeroExtend). Regression: `and sp, x9, #~0x7f` frame
+    // alignment was discarded, collapsing guest frames.
+    let sp0 = MEM_VA + 0x800;
+    let aligned = (sp0 - 0x100) & !0x7f;
+    let words = [
+        synth::movz(true, 0xBEEF, 0, 0),
+        synth::add_sub_imm(true, true, false, 0x100, false, 31, 9), // sub x9,sp,#0x100
+        synth::logical_imm_raw(true, 0, true, 7, 63, 9, 31),        // and sp,x9,#~0x7f
+        synth::ldst_unsigned(3, 0, 8, 31, 0),                       // str x0,[sp,#64]
+        synth::ldst_unsigned(3, 1, 8, 31, 1),                       // ldr x1,[sp,#64]
+        synth::ret(),
+    ];
+    let mut st = GuestState {
+        sp: sp0,
+        ..Default::default()
+    };
+    let mut mem = fresh_mem();
+    run(&words, &mut st, &mut mem);
+    assert_eq!(st.sp, aligned);
+    assert_eq!(st.x[1], 0xBEEF);
+}
+
+#[test]
+fn logical_imm_orr_rd31_writes_sp() {
+    // ORR immediate Rd=31 is also SP: orr sp,x9,#0xfff with
+    // x9 = MEM_VA+0x700 lands sp at MEM_VA+0x7ff (64-bit element
+    // mask N=1,imms=11); prove it via a store/load through sp.
+    let sp0 = MEM_VA + 0x800;
+    let words = [
+        synth::movz(true, 0xBEEF, 0, 0),
+        synth::movz(true, 0x700, 0, 9),
+        synth::movk(true, 0x2, 2, 9), // x9 = MEM_VA+0x700 (0x2_0000_0700)
+        synth::logical_imm_raw(true, 1, true, 0, 7, 9, 31), // orr sp,x9,#0xff
+        synth::ldst_unsigned(3, 0, 8, 31, 0), // str x0,[sp,#64]
+        synth::ldst_unsigned(3, 1, 8, 31, 1), // ldr x1,[sp,#64]
+        synth::ret(),
+    ];
+    let mut st = GuestState {
+        sp: sp0,
+        ..Default::default()
+    };
+    let mut mem = fresh_mem();
+    run(&words, &mut st, &mut mem);
+    assert_eq!(st.x[1], 0xBEEF);
+    assert_eq!(st.sp, MEM_VA + 0x7ff);
+}
+
+#[test]
+fn logical_imm_ands_rd31_is_zr() {
+    // ANDS Rd=31 stays ZR: SP unchanged, flags from result (0).
+    let sp0 = MEM_VA + 0x800;
+    let words = [
+        synth::movz(true, 0x1234, 0, 9),
+        synth::logical_imm_raw(true, 3, false, 0, 0, 9, 31), // ands xzr,x9,#1
+        synth::ret(),
+    ];
+    let mut st = GuestState {
+        sp: sp0,
+        ..Default::default()
+    };
+    let mut mem = fresh_mem();
+    run(&words, &mut st, &mut mem);
+    assert_eq!(st.sp, sp0);
+}
+
+#[test]
 fn csinc_true_branch_is_rn_false_branch_is_rm_plus_one() {
     // CSINC (op=0, op2=1): cond ? Rn : Rm+1 (ARM pseudocode).
     // Regression: both backends previously swapped the operands
@@ -671,6 +739,36 @@ fn simd_three_same_add_and_max() {
     run(&words, &mut st, &mut mem);
     assert_eq!(st.v[2], pack(101, -3, 3, 6));
     assert_eq!(st.v[3], pack(100, 2, 10, 3));
+}
+
+#[test]
+fn simd_permute_zip_uzp_trn_variants() {
+    // zip1/uzp1/trn1 .8b: Q=0,U=0,size=00,bit21=0,bit10=0,
+    // opcodes 00111 / 00011 / 00101, Rm=1, Rn=0.
+    // Regression: permute encodings were undecodable (guest
+    // entered them in std thread/debug code paths).
+    let perm = |op: u32, rd: u32| -> u32 { (0b01110 << 24) | (1 << 16) | (op << 11) | rd };
+    let words = [
+        perm(0b00111, 2),
+        perm(0b00011, 3),
+        perm(0b00101, 4),
+        synth::ret(),
+    ];
+    let pack8 = |b: [u8; 8]| -> u128 {
+        let mut v = 0u128;
+        for (i, x) in b.iter().enumerate() {
+            v |= (u128::from(*x)) << (8 * i);
+        }
+        v
+    };
+    let mut st = GuestState::default();
+    st.v[0] = pack8([0, 1, 2, 3, 4, 5, 6, 7]);
+    st.v[1] = pack8([10, 11, 12, 13, 14, 15, 16, 17]);
+    let mut mem = fresh_mem();
+    run(&words, &mut st, &mut mem);
+    assert_eq!(st.v[2], pack8([0, 10, 1, 11, 2, 12, 3, 13])); // zip1
+    assert_eq!(st.v[3], pack8([0, 2, 4, 6, 10, 12, 14, 16])); // uzp1
+    assert_eq!(st.v[4], pack8([0, 10, 2, 12, 4, 14, 6, 16])); // trn1
 }
 
 #[test]

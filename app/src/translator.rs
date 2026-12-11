@@ -615,6 +615,12 @@ fn translate_instr(
             rn,
             rd,
         } => {
+            // Logical immediate: Rn=31 is always ZR (all four
+            // forms); Rd=31 is SP for AND/ORR/EOR (opc 0,1,2) and
+            // ZR for ANDS (opc=3) - ARM pseudocode: `if d == 31
+            // then SP = ZeroExtend(result)`. Regression: `and sp,
+            // x9, #~0x7f` frame alignment was discarded,
+            // collapsing guest frames.
             load_guest_c(buf, &mut ctx.cache, Reg::Rax, rn, false);
             buf.mov_imm(Reg::Rcx, imm as i64, OpSize::Q);
             let op = match opc {
@@ -625,12 +631,16 @@ fn translate_instr(
             buf.alu_reg(op, Operand::Reg(Reg::Rax), Reg::Rcx, size(sf));
             if opc == 3 {
                 ctx.flags_pending = Some(false);
-            }
-            store_guest(buf, Reg::Rax, rd, false);
-            if rd != 31 {
-                ctx.cache.note_store(rd, false, Reg::Rax);
+                store_guest(buf, Reg::Rax, rd, false);
+                if rd != 31 {
+                    ctx.cache.note_store(rd, false, Reg::Rax);
+                } else {
+                    ctx.cache.invalidate_host(Reg::Rax);
+                }
             } else {
-                ctx.cache.invalidate_host(Reg::Rax);
+                // AND/ORR/EOR immediate: Rd=31 writes SP.
+                store_guest(buf, Reg::Rax, rd, true);
+                ctx.cache.note_store(rd, true, Reg::Rax);
             }
             Ok(())
         }
@@ -1652,6 +1662,16 @@ fn translate_instr(
             rn,
             rd,
         } => lower_simd_three_same(buf, ctx, pc, idx, q, u, scalar, size, opcode, rm, rn, rd),
+        Decoded::SimdPermute {
+            q,
+            scalar,
+            size,
+            kind,
+            second,
+            rm,
+            rn,
+            rd,
+        } => lower_simd_permute(buf, q, scalar, size, kind, second, rm, rn, rd),
         Decoded::SimdCmpZero {
             q,
             u,
@@ -3080,6 +3100,62 @@ fn store_fp_lane(buf: &mut CodeBuffer, vreg: u8, byte_off: u32, src: Reg, access
         8 => buf.movsd_store(m, src),
         _ => buf.movups_store(m, src),
     }
+}
+
+#[allow(clippy::too_many_arguments)] // register-shaped SIMD operands
+fn lower_simd_permute(
+    buf: &mut CodeBuffer,
+    q: bool,
+    scalar: bool,
+    size: u32,
+    kind: u32,
+    second: bool,
+    rm: u8,
+    rn: u8,
+    rd: u8,
+) -> Result<(), TranslateError> {
+    // Scalar permute forms operate on .2S (size=3 encoding):
+    // esize/width override. Vector forms use size/Q normally.
+    let (esize, width_bits): (u32, u32) = if scalar {
+        (32, 64)
+    } else {
+        (8 << size, if q { 128 } else { 64 })
+    };
+    let lanes = width_bits / esize;
+    let half = lanes / 2;
+    for i in 0..lanes {
+        let second_off = if second { half } else { 0 };
+        let (sreg, sidx): (u8, u32) = match kind {
+            // ZIP: interleave low (1) / high (2) halves pairwise.
+            7 => {
+                if i % 2 == 0 {
+                    (rn, second_off + i / 2)
+                } else {
+                    (rm, second_off + i / 2)
+                }
+            }
+            // UZP: concatenate even (1) / odd (2) elements.
+            3 => {
+                let base = second as u32;
+                if i < half {
+                    (rn, 2 * i + base)
+                } else {
+                    (rm, 2 * (i - half) + base)
+                }
+            }
+            // TRN: pairwise transpose of even (1) / odd (2) pairs.
+            _ => {
+                let base = 2 * (i / 2) + second as u32;
+                if i % 2 == 0 { (rn, base) } else { (rm, base) }
+            }
+        };
+        load_lane(buf, Reg::Rax, sreg, sidx * (esize / 8), esize);
+        store_lane(buf, rd, i * (esize / 8), esize, Reg::Rax);
+    }
+    if width_bits < 128 {
+        zero_v_range(buf, rd, width_bits / 8);
+    }
+    Ok(())
 }
 
 #[allow(clippy::too_many_arguments)]

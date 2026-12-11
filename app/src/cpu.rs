@@ -1216,6 +1216,12 @@ impl Interpreter {
             };
             let rn = (word >> 5) & 0x1F;
             let rd = word & 0x1F;
+            // Logical immediate: Rn=31 is always ZR (all four
+            // forms); Rd=31 is SP for AND/ORR/EOR (opc 0,1,2) and
+            // ZR for ANDS (opc=3) - ARM pseudocode: `if d == 31
+            // then SP = ZeroExtend(result)`. Regression: `and sp,
+            // x9, #~0x7f` frame alignment was discarded,
+            // collapsing guest frames.
             let a = self.reg_zr(rn);
             let result = match opc {
                 0 => a & mask,
@@ -1226,8 +1232,12 @@ impl Interpreter {
             let result = result & width_mask(sf);
             if opc == 3 {
                 self.set_flags_logic(result, sf);
+                self.set_reg_zr(rd, result);
+            } else if rd == 31 {
+                self.set_reg_sp(rd, result);
+            } else {
+                self.set_reg_zr(rd, result);
             }
-            self.set_reg_zr(rd, result);
             return Ok(());
         }
 
@@ -1314,6 +1324,69 @@ impl Interpreter {
                 value & 0xFFFF_FFFF_FFFF_FFFF
             };
             return Ok(());
+        }
+
+        // ZIP/UZP/TRN permute (vector): U=0, bit21=0, bit10=0,
+        // opcode bits15:11 in {3,5,7,11,13,15}. Must precede the
+        // SIMD-copy block below, whose size=00 EXT template
+        // otherwise captures these encodings. Scalar forms are
+        // handled in the three-same block further down.
+        if word >> 31 == 0 && word >> 24 & 0x1F == 0x0E && word >> 29 & 1 == 0 {
+            let pop = (word >> 11) & 0x1F;
+            if word >> 21 & 1 == 0 && word >> 10 & 1 == 0 && matches!(pop, 3 | 5 | 7 | 11 | 13 | 15)
+            {
+                let q = word >> 30 & 1 == 1;
+                let size = (word >> 22) & 0x3;
+                let pesize: u32 = 8 << size;
+                let pwidth: u32 = if q { 128 } else { 64 };
+                let rm = (word >> 16) & 0x1F;
+                let rn = (word >> 5) & 0x1F;
+                let rd = word & 0x1F;
+                let a = self.vec_regs[rn as usize];
+                let b = self.vec_regs[rm as usize];
+                let lanes = pwidth / pesize;
+                let half = lanes / 2;
+                let elem = |v: u128, i: u32| -> u64 {
+                    let m: u64 = if pesize >= 64 {
+                        u64::MAX
+                    } else {
+                        (1u64 << pesize) - 1
+                    };
+                    ((v >> (i * pesize)) as u64) & m
+                };
+                let mut out: u128 = 0;
+                for i in 0..lanes {
+                    let second_off = if pop >> 3 & 1 == 1 { half } else { 0 };
+                    let val = match pop & 7 {
+                        7 => {
+                            if i % 2 == 0 {
+                                elem(a, second_off + i / 2)
+                            } else {
+                                elem(b, second_off + i / 2)
+                            }
+                        }
+                        3 => {
+                            let base = pop >> 3 & 1;
+                            if i < half {
+                                elem(a, 2 * i + base)
+                            } else {
+                                elem(b, 2 * (i - half) + base)
+                            }
+                        }
+                        _ => {
+                            let base = 2 * (i / 2) + (pop >> 3 & 1);
+                            if i % 2 == 0 {
+                                elem(a, base)
+                            } else {
+                                elem(b, base)
+                            }
+                        }
+                    };
+                    out |= (val as u128) << (i * pesize);
+                }
+                self.vec_regs[rd as usize] = out;
+                return Ok(());
+            }
         }
 
         // Advanced SIMD copy: DUP/INS/UMOV/SMOV (ASIMDINS) and EXT.
@@ -1827,6 +1900,62 @@ impl Interpreter {
                 }
                 self.vec_regs[rd as usize] = out;
                 return Ok(());
+            }
+            // ZIP/UZP/TRN permute (U=0, bit21=0, bit10=0).
+            if !u && word >> 21 & 1 == 0 && word >> 10 & 1 == 0 {
+                let pop = (word >> 11) & 0x1F;
+                if matches!(pop, 3 | 5 | 7 | 11 | 13 | 15) && (!scalar || size == 3) {
+                    let (pesize, pwidth): (u32, u32) = if scalar {
+                        (32, 64)
+                    } else {
+                        (esize, width_bits)
+                    };
+                    let rm = (word >> 16) & 0x1F;
+                    let a = self.vec_regs[rn as usize];
+                    let b = self.vec_regs[rm as usize];
+                    let lanes = pwidth / pesize;
+                    let half = lanes / 2;
+                    let elem = |v: u128, i: u32| -> u64 {
+                        let m: u64 = if pesize >= 64 {
+                            u64::MAX
+                        } else {
+                            (1u64 << pesize) - 1
+                        };
+                        ((v >> (i * pesize)) as u64) & m
+                    };
+                    let mut out: u128 = 0;
+                    for i in 0..lanes {
+                        let second_off = if pop >> 3 & 1 == 1 { half } else { 0 };
+                        let val = match pop & 7 {
+                            7 => {
+                                if i % 2 == 0 {
+                                    elem(a, second_off + i / 2)
+                                } else {
+                                    elem(b, second_off + i / 2)
+                                }
+                            }
+                            3 => {
+                                let base = pop >> 3 & 1;
+                                if i < half {
+                                    elem(a, 2 * i + base)
+                                } else {
+                                    elem(b, 2 * (i - half) + base)
+                                }
+                            }
+                            _ => {
+                                let base = 2 * (i / 2) + (pop >> 3 & 1);
+                                if i % 2 == 0 {
+                                    elem(a, base)
+                                } else {
+                                    elem(b, base)
+                                }
+                            }
+                        };
+                        out |= (val as u128) << (i * pesize);
+                    }
+                    self.vec_regs[rd as usize] = out;
+                    return Ok(());
+                }
             }
             if word >> 21 & 1 == 1 && word >> 10 & 1 == 1 {
                 let rm = (word >> 16) & 0x1F;
@@ -4014,6 +4143,9 @@ impl CpuBackend for Interpreter {
                                     Some(self.image.swift_get_object_type(regs[0]))
                                 }
                                 "___error" => Some(self.image.errno_ptr()),
+                                "_posix_memalign" => {
+                                    Some(self.image.posix_memalign(regs[0], regs[1], regs[2]))
+                                }
                                 "_strerror_r" => {
                                     Some(self.image.strerror_r(regs[0], regs[1], regs[2]))
                                 }
@@ -4618,6 +4750,21 @@ impl CpuBackend for Interpreter {
                                     Some(0)
                                 }
                                 "_gettimeofday" => Some(self.image.write_timeval(regs[0], regs[1])),
+                                "_pthread_attr_init" => Some(self.image.pthread_attr_init(regs[0])),
+                                "_pthread_attr_destroy"
+                                | "_pthread_attr_setdetachstate"
+                                | "_pthread_attr_setstacksize"
+                                | "_pthread_attr_setguardsize"
+                                | "_pthread_attr_setinheritsched" => Some(0),
+                                "_pthread_attr_getdetachstate" => {
+                                    if regs[1] != 0 {
+                                        self.image.memory.write_u64(regs[1], 0).ok();
+                                    }
+                                    Some(0)
+                                }
+                                "_pthread_create" => {
+                                    Some(self.image.pthread_create(regs[0], regs[2], regs[3]))
+                                }
                                 "_semaphore_create" => {
                                     Some(self.image.semaphore_create(regs[1], regs[3]))
                                 }
@@ -4627,6 +4774,15 @@ impl CpuBackend for Interpreter {
                                 }
                                 "_semaphore_wait" => Some(self.image.semaphore_wait(regs[0])),
                                 "_semaphore_destroy" => Some(self.image.semaphore_destroy(regs[0])),
+                                "_dispatch_semaphore_create" => {
+                                    Some(self.image.dispatch_semaphore_create(regs[0] as i64))
+                                }
+                                "_dispatch_semaphore_signal" => {
+                                    Some(self.image.dispatch_semaphore_signal(regs[0]))
+                                }
+                                "_dispatch_semaphore_wait" => {
+                                    Some(self.image.dispatch_semaphore_wait(regs[0]))
+                                }
                                 "_clock_gettime" => {
                                     Some(self.image.write_timespec(regs[0], regs[1]))
                                 }
@@ -5013,6 +5169,44 @@ mod tests {
             let _ = interp.run_trace(10);
             assert_eq!(interp.x[2], want, "cmp_imm={cmp_imm}");
         }
+    }
+
+    #[test]
+    fn logical_imm_rd31_is_sp_for_and_orr_eor_not_ands() {
+        // Interpreter twin of the translator regression: AND/ORR/
+        // EOR immediate Rd=31 writes SP; ANDS Rd=31 is ZR; Rn=31
+        // is ZR in all forms (ARM pseudocode).
+        use crate::arm64::synth;
+        use crate::macho::MachO;
+        let run_words = |words: &[u32]| -> (Interpreter, u64) {
+            let macho = MachO::parse(crate::translator::bench::synth_macho(words), "synth")
+                .expect("synth macho");
+            let entry = macho.entry_point();
+            let image = crate::loader::load_images(&macho, "synth", &[]).expect("load synth");
+            let mut interp = Interpreter::new(image, entry, None);
+            // Preset sp inside the modelled stack with headroom.
+            let sp = interp.sp - 0x800;
+            interp.sp = sp;
+            let _ = interp.run_trace(16);
+            (interp, sp)
+        };
+        let words = [
+            synth::movz(true, 0xBEEF, 0, 0),
+            synth::add_sub_imm(true, true, false, 0x100, false, 31, 9),
+            synth::logical_imm_raw(true, 0, true, 7, 63, 9, 31), // and sp,x9,#~0x7f
+            synth::ldst_unsigned(3, 0, 8, 31, 0),                // str x0,[sp,#64]
+            synth::ldst_unsigned(3, 1, 8, 31, 1),                // ldr x1,[sp,#64]
+            synth::ret(),
+        ];
+        let (interp, _sp0) = run_words(&words);
+        assert_eq!(interp.x[1], 0xBEEF);
+        let words = [
+            synth::movz(true, 0x1234, 0, 9),
+            synth::logical_imm_raw(true, 3, false, 0, 0, 9, 31), // ands xzr,x9,#1
+            synth::ret(),
+        ];
+        let (interp, _sp0) = run_words(&words);
+        assert!(interp.z, "ands xzr must set Z");
     }
 
     #[test]

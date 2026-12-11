@@ -352,6 +352,19 @@ pub enum Decoded {
         rn: u8,
         rd: u8,
     },
+    /// ZIP1/ZIP2/UZP1/UZP2/TRN1/TRN2 permute: kind = opcode&7
+    /// (3=UZP, 5=TRN, 7=ZIP), second = opcode>>3 (1 forms use
+    /// odd/high-half elements). Encoding U=0, bit21=0, bit10=0.
+    SimdPermute {
+        q: bool,
+        scalar: bool,
+        size: u32,
+        kind: u32,
+        second: bool,
+        rm: u8,
+        rn: u8,
+        rd: u8,
+    },
     SimdMisc {
         q: bool,
         u: bool,
@@ -883,6 +896,36 @@ pub fn decode(word: u32) -> Result<Decoded, DecodeError> {
             bit11: (word >> 11) & 1,
             rd,
         });
+    }
+
+    // ZIP/UZP/TRN permute: U=0, bits28:24=01110, bit21=0,
+    // opcode bits15:11 = 00011/00101/00111/01011/01101/01111,
+    // bit10=0. Must precede the SIMD-copy block below, whose
+    // size=00 EXT template otherwise captures these encodings.
+    // Scalar forms are only defined at size=3 (.D/.2S pair).
+    {
+        let pop = (word >> 11) & 0x1F;
+        let pscalar = word >> 28 & 1 == 1;
+        let psize = (word >> 22) & 0x3;
+        if word >> 31 == 0
+            && word >> 24 & 0x1F == 0x0E
+            && word >> 29 & 1 == 0
+            && word >> 21 & 1 == 0
+            && word >> 10 & 1 == 0
+            && matches!(pop, 3 | 5 | 7 | 11 | 13 | 15)
+            && (!pscalar || psize == 3)
+        {
+            return Ok(Decoded::SimdPermute {
+                q: word >> 30 & 1 == 1,
+                scalar: pscalar,
+                size: psize,
+                kind: pop & 7,
+                second: pop >> 3 & 1 == 1,
+                rm: ((word >> 16) & 0x1F) as u8,
+                rn,
+                rd,
+            });
+        }
     }
 
     // Advanced SIMD copy (DUP/INS/UMOV/SMOV/EXT):

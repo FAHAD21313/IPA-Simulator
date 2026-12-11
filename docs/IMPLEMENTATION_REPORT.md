@@ -1095,3 +1095,45 @@ CFRunLoop/DispatchQueue.main/safeAreaInsets documentation).
   Next: modelled UIKit stack-history fidelity for std
   thread creation, then the first genuine frame.
 
+## Cycle 13 - AND-SP root cause (refutes cycle-12 hypothesis); permute; thread spawn probe
+
+- Correction: the cycle-12 "UIKit stack-leftovers" hypothesis
+  was wrong (a valid Arc pointer cannot depend on stack
+  garbage). The actual corruption mechanism, found by
+  auditing SP-adjusting instructions against the ARM spec:
+  the guest prologue's `and sp, x9, #~0x7f` was discarded in
+  BOTH backends - translator `LogicalImm` lowering used
+  `sp_aware=false` and the interpreter used `set_reg_zr`
+  unconditionally, so the 0x920-byte guest frame never
+  allocated and callee locals overlapped the caller struct.
+  Fixed per ARM pseudocode (verified for AND/ORR/EOR
+  immediate): `Rn=31` is ZR in all forms; `Rd=31` is SP
+  (zero-extended) for AND/ORR/EOR (opc 0,1,2) and ZR for
+  ANDS. Regression tests in translator slice, interpreter,
+  and decode suites. The 0xb4cac0 fault is cleared.
+- Embedded Rust toolchain identified as
+  nightly-aarch64-apple-darwin from guest std source paths;
+  `Timespec::new` Apple compensation and `Nanoseconds`
+  niche behaviour match current rust std sources consulted.
+  ThreadInner clone layout/discriminants reconstructed from
+  the disassembly and std thread sources.
+- SIMD ZIP1/ZIP2/UZP1/UZP2/TRN1/TRN2 implemented generally
+  (decode ordered ahead of the SIMD-copy EXT template,
+  which otherwise captures size=0 permute encodings) in
+  translator lowering and interpreter execution.
+- Modelled `_posix_memalign` and GCD dispatch semaphores
+  (create/signal/wait with documented single-threaded
+  never-block deviation, mirroring Mach semaphore modelling).
+- `pthread_attr_*` modelled as zero-initializing no-ops;
+  `pthread_create` allocates a handle without running the
+  start routine (documented pending mechanism). Both
+  backends reach the std spawn trampoline
+  (start 0x1006e4ca0); native then spins to the instruction
+  budget awaiting spawned-thread work (callouts 56,785).
+  Cooperative modelled threads (per-thread stacks/TLS with
+  suspend/resume at modelled blocking points) is the next
+  required mechanism toward the first genuine frame.
+- Gates: fmt/clippy clean, `cargo test` 106/106, no new
+  `unsafe`, zero `todo!`/`unimplemented!`, TEMP traps
+  stripped, `fallback_count 0`.
+

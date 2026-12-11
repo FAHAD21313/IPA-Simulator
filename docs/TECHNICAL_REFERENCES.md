@@ -213,6 +213,26 @@ not simulated capabilities.
 - ARM A-profile A64 ISA (DDI0487): DMB/DSB/ISB barrier
   semantics and encodings; CSINC pseudocode (cycle 11).
 
+## Cycle 13 references
+
+- ARM A-profile A64 ISA (DDI0487)/AAPCS64: logical-immediate
+  operand rules - `Rn=31` is ZR in all forms; `Rd=31` is SP
+  (ZeroExtend) for AND/ORR/EOR immediate and ZR for ANDS
+  (pseudocode: `if d == 31 then SP = ZeroExtend(result)`);
+  CSINC pseudocode (cycle 11); SIMD ZIP/UZP/TRN permute
+  element semantics.
+- Apple "Writing ARM64 code for Apple platforms" + AAPCS64:
+  stack pointer conventions (SP-aware instruction forms).
+- Rust std (nightly-aarch64-apple-darwin toolchain embedded
+  in guest; sources consulted at rust-lang/rust main, matching
+  the guest's `Timespec::new` behaviour):
+  `library/std/src/sys/pal/unix/time.rs`,
+  `library/std/src/thread/local.rs` (LocalKey lazy init),
+  `library/std/src/thread/mod.rs` (ThreadInner layout/clone
+  for spawn), `core::num::niche_types::Nanoseconds`.
+- Rust reference `type-layout.html` / `MaybeUninit`
+  documentation for the clone-struct padding analysis.
+
 ## Earlier cycles (still load-bearing)
 
 - Swift 6.0.3 `Metadata.h`/`ProtocolConformance.cpp` (witness
