@@ -17,7 +17,9 @@
 //! calls, and guest-memory layout constants live in
 //! loader/guest_memory.rs.
 
-use super::*;
+use super::{
+    CfDisplayLink, CfTimer, DispatchQueueKind, LoadedImage, displaylink_due, timer_next_fire,
+};
 
 impl LoadedImage {
     /// The main run loop object: allocated once (32-byte CFType-shaped

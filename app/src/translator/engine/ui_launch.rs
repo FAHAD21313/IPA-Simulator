@@ -12,7 +12,7 @@
 //! state lives in the loader. The interpreter mirror is
 //! cpu::ui_launch.
 
-use super::*;
+use super::{DynEngine, GUEST_CALLBACK_SENTINEL, GuestState, UI_PRESERVE_X0, UiStage};
 
 impl DynEngine {
     /// Jump to a guest lifecycle IMP through the sentinel callback

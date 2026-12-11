@@ -10,7 +10,10 @@
 //! the parent namespace with a glob import so call sites are
 //! unchanged.
 
-use super::*;
+use super::{
+    AluOp, Cc, CodeBuffer, EXIT_MEMORY_FAULT, LdStKind, LowerCtx, LowerMode, MEM_BASE, MEM_VA, Mem,
+    OpSize, Operand, Reg, STATE, ShiftOp, TranslateError, load_guest_c, store_guest, v_disp,
+};
 
 pub(super) fn mask_for(width: u32, sf: bool) -> u64 {
     let datasize: u32 = if sf { 64 } else { 32 };

@@ -11,7 +11,7 @@
 //! fabricated and stored by the parent loader module; Swift
 //! metadata lives in loader.rs (pending swift_meta split).
 
-use super::*;
+use super::LoadedImage;
 
 impl LoadedImage {
     #[allow(clippy::too_many_arguments)] // register-file shaped ObjC call

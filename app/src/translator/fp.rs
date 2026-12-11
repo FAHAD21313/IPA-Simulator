@@ -11,7 +11,9 @@
 //! these helpers for its scalar cores. Re-exported into the
 //! parent namespace so translate_instr call sites are unchanged.
 
-use super::*;
+use super::{
+    AluOp, Cc, CodeBuffer, LowerCtx, Mem, NZCV_DISP, OpSize, Operand, Reg, STATE, ShiftOp, size,
+};
 
 /// Flip the sign bit of an FP scalar in XMM `dst` using XMM temp `tmp_xmm`
 /// (loaded from GPR `tmp_gpr`).

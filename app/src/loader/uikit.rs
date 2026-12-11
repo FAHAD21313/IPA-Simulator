@@ -12,7 +12,7 @@
 //! in the backends (cpu::ui_launch, engine ui_launch); this
 //! module is the shared guest-side object model they query.
 
-use super::*;
+use super::LoadedImage;
 
 impl LoadedImage {
     /// Cached UIScreen singleton object.

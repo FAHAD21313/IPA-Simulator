@@ -14,7 +14,7 @@
 //! ride the loader's `pending_block` / resume-code handoff.
 //! The engine mirror is `translator::engine::scheduler`.
 
-use super::*;
+use super::{AppError, FrameCompletion, HostCallFrame, InterpCtx, Interpreter};
 
 impl Interpreter {
     /// Save the live CPU context into the current thread's slot.

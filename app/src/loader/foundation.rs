@@ -11,7 +11,7 @@
 //! types (CFData/CFString/timers/runloop) live in loader/
 //! darwin.rs; UIKit objects in loader/uikit.rs.
 
-use super::*;
+use super::LoadedImage;
 
 impl LoadedImage {
     /// `Data._bridgeToObjectiveC()`: decode the three-word Data

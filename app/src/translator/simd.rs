@@ -11,8 +11,11 @@
 //! translator/fp.rs. Re-exported into the parent namespace so
 //! translate_instr call sites are unchanged.
 
-use super::fp::*;
 use super::*;
+use super::{
+    AluOp, Cc, CodeBuffer, LowerCtx, Mem, OpSize, Operand, Reg, STATE, ShiftOp, TranslateError,
+    v_disp,
+};
 
 pub(super) fn op_size(esize: u32) -> OpSize {
     match esize {

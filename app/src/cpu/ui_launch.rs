@@ -14,7 +14,7 @@
 //! the translator engine ui_launch module; shared guest-side state
 //! lives in the loader.
 
-use super::*;
+use super::{FrameCompletion, HostCallFrame, Interpreter, UiAdvanceResult, UiBegin, UiLaunchState};
 
 impl Interpreter {
     /// Start the delegate launch for `UIApplicationMain`: resolve the

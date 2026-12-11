@@ -13,7 +13,10 @@
 //! ride the loader pending_block / resume-code handoff. The
 //! interpreter mirror is cpu::scheduler.
 
-use super::*;
+use super::{
+    DynEngine, EngineOutcome, GUEST_CALLBACK_SENTINEL, GuestState, THREAD_EXIT_MARKER,
+    THREAD_SLICE_INSTRS, ThreadCtx,
+};
 
 impl DynEngine {
     /// Save the live CPU/callback context into the current

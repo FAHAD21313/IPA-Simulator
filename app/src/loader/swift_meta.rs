@@ -14,7 +14,10 @@
 //! (TypeMetadataOutcome, WitnessOutcome) stay in the parent
 //! module as storage-level contracts.
 
-use super::*;
+use super::{
+    LoadedImage, TypeMetadataOutcome, WITNESS_FIRST_REQUIREMENT_OFFSET, WitnessOutcome,
+    parse_nominal_name,
+};
 
 impl LoadedImage {
     /// Decode a binary typeref mangling stream: symbolic references
