@@ -1420,3 +1420,302 @@ fn arena_flush_recompiles_cleanly() {
     assert_eq!(st2.x[0], 1275);
     assert_eq!(engine.stats.fallback_count, 0);
 }
+
+// ---- Cycle 18: specification-derived atomic tests (DDI0487) ----
+// These assert architectural semantics (result registers, widths,
+// reservation behaviour), not merely backend parity.
+
+fn cas_word(size: u32, rs: u32, rt: u32, rn: u32) -> u32 {
+    (size << 30) | (0x08 << 24) | (1 << 23) | (1 << 21) | (rs << 16) | (31 << 10) | (rn << 5) | rt
+}
+fn casp_word(sz: u32, rs: u32, rt: u32, rn: u32) -> u32 {
+    (sz << 30) | (0x08 << 24) | (1 << 21) | (rs << 16) | (31 << 10) | (rn << 5) | rt
+}
+fn ldxr_word(size: u32, rt: u32, rn: u32) -> u32 {
+    (size << 30) | (0x08 << 24) | (1 << 22) | (31 << 16) | (31 << 10) | (rn << 5) | rt
+}
+fn stxr_word(size: u32, rs: u32, rt: u32, rn: u32) -> u32 {
+    (size << 30) | (0x08 << 24) | (rs << 16) | (31 << 10) | (rn << 5) | rt
+}
+fn ldxp_word(size: u32, rt: u32, rt2: u32, rn: u32) -> u32 {
+    (size << 30) | (0x08 << 24) | (1 << 22) | (1 << 21) | (31 << 16) | (rt2 << 10) | (rn << 5) | rt
+}
+fn stxp_word(size: u32, rs: u32, rt: u32, rt2: u32, rn: u32) -> u32 {
+    (size << 30) | (0x08 << 24) | (1 << 21) | (rs << 16) | (rt2 << 10) | (rn << 5) | rt
+}
+fn mov64(rd: u32, v: u64) -> Vec<u32> {
+    vec![
+        synth::movz(true, (v & 0xFFFF) as u16, 0, rd),
+        synth::movk(true, ((v >> 16) & 0xFFFF) as u16, 1, rd),
+        synth::movk(true, ((v >> 32) & 0xFFFF) as u16, 2, rd),
+        synth::movk(true, ((v >> 48) & 0xFFFF) as u16, 3, rd),
+    ]
+}
+fn mov32(rd: u32, v: u32) -> Vec<u32> {
+    vec![
+        synth::movz(false, (v & 0xFFFF) as u16, 0, rd),
+        synth::movk(false, ((v >> 16) & 0xFFFF) as u16, 1, rd),
+    ]
+}
+fn str_x(rt: u32, rn: u32, byte_off: u32) -> u32 {
+    synth::ldst_unsigned(3, 0, byte_off / 8, rn, rt)
+}
+fn ldr_x(rt: u32, rn: u32, byte_off: u32) -> u32 {
+    synth::ldst_unsigned(3, 1, byte_off / 8, rn, rt)
+}
+
+#[test]
+fn cas32_success_loaded_value_returns_in_rs_not_rt() {
+    // DDI0487: CAS compares Rs, stores Rt on match, writes the
+    // loaded value back to Rs (zero-extended); Rt is unchanged.
+    let mut w = vec![synth::mov_reg(5, 0)];
+    w.extend(mov32(1, 0x1122_3344));
+    w.extend(mov32(2, 0xAABB_CCDD));
+    w.push(cas_word(2, 1, 2, 5));
+    w.push(str_x(1, 5, 16));
+    w.push(str_x(2, 5, 24));
+    w.push(synth::ret());
+    let (mut image, entry) = image_from_words(&w);
+    let cell = image.host_malloc(64);
+    image.memory.write_u64(cell, 0x1122_3344).expect("seed");
+    let mut engine = DynEngine::new(image).expect("engine");
+    let mut st = GuestState::default();
+    st.x[0] = cell;
+    let _ = engine.run(entry, &mut st);
+    let img = &engine.ctx().image;
+    assert_eq!(img.memory.read_u64(cell).expect("cell"), 0xAABB_CCDD);
+    assert_eq!(img.memory.read_u64(cell + 16).expect("rs"), 0x1122_3344);
+    assert_eq!(img.memory.read_u64(cell + 24).expect("rt"), 0xAABB_CCDD);
+    assert_eq!(engine.stats.fallback_count, 0);
+}
+
+#[test]
+fn cas32_failure_leaves_memory_and_rt_untouched() {
+    let mut w = vec![synth::mov_reg(5, 0)];
+    w.extend(mov32(1, 0xDEAD_BEEF));
+    w.extend(mov32(2, 0xAABB_CCDD));
+    w.push(cas_word(2, 1, 2, 5));
+    w.push(str_x(1, 5, 16));
+    w.push(str_x(2, 5, 24));
+    w.push(synth::ret());
+    let (mut image, entry) = image_from_words(&w);
+    let cell = image.host_malloc(64);
+    image.memory.write_u64(cell, 0x1122_3344).expect("seed");
+    let mut engine = DynEngine::new(image).expect("engine");
+    let mut st = GuestState::default();
+    st.x[0] = cell;
+    let _ = engine.run(entry, &mut st);
+    let img = &engine.ctx().image;
+    assert_eq!(img.memory.read_u64(cell).expect("cell"), 0x1122_3344);
+    assert_eq!(img.memory.read_u64(cell + 16).expect("rs"), 0x1122_3344);
+    assert_eq!(img.memory.read_u64(cell + 24).expect("rt"), 0xAABB_CCDD);
+}
+
+#[test]
+fn casb_byte_compare_and_zeroextended_writeback() {
+    // CASB: compare/store low byte only; Rs gets the loaded byte
+    // zero-extended into W(Rs); Rt keeps its full previous value.
+    let mut w = vec![synth::mov_reg(5, 0)];
+    w.extend(mov32(1, 0x142));
+    w.extend(mov32(2, 0x1FF));
+    w.push(cas_word(0, 1, 2, 5));
+    w.push(str_x(1, 5, 16));
+    w.push(str_x(2, 5, 24));
+    w.push(synth::ret());
+    let (mut image, entry) = image_from_words(&w);
+    let cell = image.host_malloc(64);
+    image.memory.write_u64(cell, 0x42).expect("seed");
+    let mut engine = DynEngine::new(image).expect("engine");
+    let mut st = GuestState::default();
+    st.x[0] = cell;
+    let _ = engine.run(entry, &mut st);
+    let img = &engine.ctx().image;
+    assert_eq!(img.memory.read_u64(cell).expect("cell") & 0xFF, 0xFF);
+    assert_eq!(img.memory.read_u64(cell + 16).expect("rs"), 0x42);
+    assert_eq!(img.memory.read_u64(cell + 24).expect("rt"), 0x1FF);
+}
+
+#[test]
+fn casp64_pair_compare_store_and_writeback() {
+    let mut w = vec![synth::mov_reg(6, 0)];
+    w.extend(mov64(2, 0x1111_2222_3333_4444));
+    w.extend(mov64(3, 0x5555_6666_7777_8888));
+    w.extend(mov64(4, 0xAAAA_BBBB_CCCC_DDDD));
+    w.extend(mov64(5, 0x9999_8888_7777_6666));
+    w.push(casp_word(1, 2, 4, 6));
+    w.push(str_x(2, 6, 32));
+    w.push(str_x(3, 6, 40));
+    w.push(str_x(4, 6, 48));
+    w.push(synth::ret());
+    let (mut image, entry) = image_from_words(&w);
+    let cell = image.host_malloc(96);
+    image
+        .memory
+        .write_u64(cell, 0x1111_2222_3333_4444)
+        .expect("seed lo");
+    image
+        .memory
+        .write_u64(cell + 8, 0x5555_6666_7777_8888)
+        .expect("seed hi");
+    let mut engine = DynEngine::new(image).expect("engine");
+    let mut st = GuestState::default();
+    st.x[0] = cell;
+    let _ = engine.run(entry, &mut st);
+    let img = &engine.ctx().image;
+    assert_eq!(
+        img.memory.read_u64(cell).expect("lo"),
+        0xAAAA_BBBB_CCCC_DDDD
+    );
+    assert_eq!(
+        img.memory.read_u64(cell + 8).expect("hi"),
+        0x9999_8888_7777_6666
+    );
+    assert_eq!(
+        img.memory.read_u64(cell + 32).expect("rs"),
+        0x1111_2222_3333_4444
+    );
+    assert_eq!(
+        img.memory.read_u64(cell + 40).expect("rs1"),
+        0x5555_6666_7777_8888
+    );
+    assert_eq!(
+        img.memory.read_u64(cell + 48).expect("rt"),
+        0xAAAA_BBBB_CCCC_DDDD
+    );
+}
+
+#[test]
+fn ldxr_stxr_success_and_clrex_failure() {
+    // Success: LDXR then STXR in the same slice stores, status 0.
+    let mut w = vec![synth::mov_reg(5, 0), ldxr_word(3, 1, 5)];
+    w.extend(mov64(2, 0xCAFE_F00D));
+    w.push(stxr_word(3, 3, 2, 5));
+    w.push(str_x(3, 5, 16));
+    w.push(str_x(1, 5, 24));
+    w.push(synth::ret());
+    let (mut image, entry) = image_from_words(&w);
+    let cell = image.host_malloc(64);
+    image.memory.write_u64(cell, 0x1234).expect("seed");
+    let mut engine = DynEngine::new(image).expect("engine");
+    let mut st = GuestState::default();
+    st.x[0] = cell;
+    let _ = engine.run(entry, &mut st);
+    let img = &engine.ctx().image;
+    assert_eq!(img.memory.read_u64(cell).expect("cell"), 0xCAFE_F00D);
+    assert_eq!(img.memory.read_u64(cell + 16).expect("status"), 0);
+    assert_eq!(img.memory.read_u64(cell + 24).expect("loaded"), 0x1234);
+
+    // Failure: CLREX between LDXR and STXR clears the reservation;
+    // STXR writes nothing and reports status 1.
+    let mut w = vec![synth::mov_reg(5, 0), ldxr_word(3, 1, 5), 0xD503_305F];
+    w.extend(mov64(2, 0xCAFE_F00D));
+    w.push(stxr_word(3, 3, 2, 5));
+    w.push(str_x(3, 5, 16));
+    w.push(synth::ret());
+    let (mut image, entry) = image_from_words(&w);
+    let cell = image.host_malloc(64);
+    image.memory.write_u64(cell, 0x1234).expect("seed");
+    let mut engine = DynEngine::new(image).expect("engine");
+    let mut st = GuestState::default();
+    st.x[0] = cell;
+    let _ = engine.run(entry, &mut st);
+    let img = &engine.ctx().image;
+    assert_eq!(img.memory.read_u64(cell).expect("cell"), 0x1234);
+    assert_eq!(img.memory.read_u64(cell + 16).expect("status"), 1);
+}
+
+#[test]
+fn exclusive_pair_sizes_32_and_64() {
+    // size=2: two 32-bit elements (zero-extended loads);
+    // size=3: two 64-bit elements. STXP after LDXP succeeds.
+    let mut w = vec![synth::mov_reg(5, 0), ldxp_word(2, 1, 2, 5)];
+    w.push(str_x(1, 5, 32));
+    w.push(str_x(2, 5, 40));
+    w.push(ldxp_word(3, 3, 4, 5));
+    w.push(str_x(3, 5, 48));
+    w.push(str_x(4, 5, 56));
+    w.extend(mov32(6, 0x5566_7788));
+    w.extend(mov32(7, 0x99AA_BBCC));
+    w.push(ldxp_word(2, 9, 10, 5));
+    w.push(stxp_word(2, 8, 6, 7, 5));
+    w.push(str_x(8, 5, 64));
+    w.push(synth::ret());
+    let (mut image, entry) = image_from_words(&w);
+    let cell = image.host_malloc(96);
+    image
+        .memory
+        .write_u64(cell, 0x1122_3344_AABB_CCDD)
+        .expect("seed lo");
+    image.memory.write_u64(cell + 8, 0x99).expect("seed hi");
+    let mut engine = DynEngine::new(image).expect("engine");
+    let mut st = GuestState::default();
+    st.x[0] = cell;
+    let _ = engine.run(entry, &mut st);
+    let img = &engine.ctx().image;
+    assert_eq!(img.memory.read_u64(cell + 32).expect("w1"), 0xAABB_CCDD);
+    assert_eq!(img.memory.read_u64(cell + 40).expect("w2"), 0x1122_3344);
+    assert_eq!(
+        img.memory.read_u64(cell + 48).expect("x3"),
+        0x1122_3344_AABB_CCDD
+    );
+    assert_eq!(img.memory.read_u64(cell + 56).expect("x4"), 0x99);
+    assert_eq!(img.memory.read_u64(cell + 64).expect("status"), 0);
+    assert_eq!(
+        img.memory.read_u64(cell).expect("lo32"),
+        0x99AA_BBCC_5566_7788
+    );
+}
+
+#[test]
+fn exclusive_cross_thread_interference_fails_stxr() {
+    // Deterministic: spawned thread reserves, flags, then spins
+    // past one quantum; main performs an interfering store; the
+    // spawned thread's STXR must fail (status 1, no store).
+    let mut main_w = vec![
+        synth::mov_reg(5, 0),
+        synth::add_sub_imm(true, false, false, 64, false, 5, 5),
+        ldr_x(1, 5, 0),
+        synth::cbz(true, -1, 1),
+    ];
+    main_w.extend(mov64(3, 0xDEAD_BEEF_CAFE_F00D));
+    main_w.push(str_x(3, 0, 0));
+    main_w.push(synth::branch(false, 0));
+    let thread_start_idx = main_w.len();
+    let mut tw = vec![synth::mov_reg(5, 0), ldxr_word(3, 1, 5)];
+    tw.extend(mov64(2, 1));
+    tw.push(synth::add_sub_imm(true, false, false, 64, false, 5, 6));
+    tw.push(str_x(2, 6, 0));
+    tw.extend(mov64(3, 60_000));
+    tw.push(synth::add_sub_imm(true, true, true, 1, false, 3, 3));
+    tw.push(synth::b_cond(1, -1));
+    tw.extend(mov64(4, 0x777));
+    tw.push(stxr_word(3, 7, 4, 5));
+    tw.push(str_x(7, 0, 80));
+    tw.push(synth::ret());
+    let mut words = main_w;
+    words.extend(tw);
+    let (mut image, entry) = image_from_words(&words);
+    let cell = image.host_malloc(128);
+    image.memory.write_u64(cell, 0x1111).expect("seed");
+    let out = image.host_malloc(8);
+    assert_eq!(
+        image.pthread_create(out, 0, entry + (thread_start_idx as u64) * 4, cell),
+        0
+    );
+    let mut engine = DynEngine::new(image).expect("engine");
+    engine.config.max_instructions = 4_000_000;
+    let mut st = GuestState::default();
+    st.x[0] = cell;
+    let outcome = engine.run(entry, &mut st);
+    assert!(
+        matches!(outcome, EngineOutcome::BudgetExceeded),
+        "{outcome}"
+    );
+    let img = &engine.ctx().image;
+    assert_eq!(
+        img.memory.read_u64(cell).expect("cell"),
+        0xDEAD_BEEF_CAFE_F00D
+    );
+    assert_eq!(img.memory.read_u64(cell + 80).expect("status"), 1);
+    assert_eq!(engine.stats.fallback_count, 0);
+}

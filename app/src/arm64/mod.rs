@@ -1704,4 +1704,133 @@ mod tests {
             Err(DecodeError::Unsupported { word: 0xFFFF_FFFF })
         );
     }
+
+    #[test]
+    fn exclusive_cas_classification_cycle18() {
+        // Word builders mirroring the DDI0487 encoding layout:
+        // size[31:30] 001000[29:24] o2[23] L[22] o1[21] Rs[20:16]
+        // o0[15] Rt2[14:10] Rn[9:5] Rt[4:0].
+        fn w(
+            size: u32,
+            o2: u32,
+            l: u32,
+            o1: u32,
+            rs: u32,
+            o0: u32,
+            rt2: u32,
+            rn: u32,
+            rt: u32,
+        ) -> u32 {
+            (size << 30)
+                | (0x08 << 24)
+                | (o2 << 23)
+                | (l << 22)
+                | (o1 << 21)
+                | (rs << 16)
+                | (o0 << 15)
+                | (rt2 << 10)
+                | (rn << 5)
+                | rt
+        }
+        let excl = |word: u32| match decode(word) {
+            Ok(Decoded::Exclusive {
+                access,
+                load,
+                pair,
+                cas,
+                cas_pair,
+                acq_rel,
+                ..
+            }) => (access, load, pair, cas, cas_pair, acq_rel),
+            other => panic!("expected Exclusive, got {other:?} for {word:#x}"),
+        };
+        // CAS family (o2=1,o1=1,Rt2=11111): CASB/CASH/CAS32/CAS64.
+        assert_eq!(
+            excl(w(0, 1, 0, 1, 1, 0, 31, 2, 3)),
+            (1, false, false, true, false, false)
+        );
+        assert_eq!(
+            excl(w(1, 1, 1, 1, 1, 1, 31, 2, 3)),
+            (2, true, false, true, false, false)
+        );
+        assert_eq!(
+            excl(w(2, 1, 0, 1, 1, 0, 31, 2, 3)),
+            (4, false, false, true, false, false)
+        );
+        assert_eq!(
+            excl(w(3, 1, 1, 1, 1, 1, 31, 2, 3)),
+            (8, true, false, true, false, false)
+        );
+        // CAS with Rs=31 (XZR compare) is valid.
+        assert_eq!(
+            excl(w(2, 1, 0, 1, 31, 0, 31, 2, 3)),
+            (4, false, false, true, false, false)
+        );
+        // CASP (o2=0,o1=1,Rt2=11111, bit31=0): element access 4<<sz.
+        assert_eq!(
+            excl(w(0, 0, 0, 1, 2, 0, 31, 5, 4)),
+            (4, false, false, false, true, false)
+        );
+        assert_eq!(
+            excl(w(1, 0, 1, 1, 2, 1, 31, 5, 4)),
+            (8, true, false, false, true, false)
+        );
+        // LDXP/STXP pairs: size=10 -> 32-bit elements, size=11 -> 64-bit.
+        assert_eq!(
+            excl(w(2, 0, 1, 1, 31, 0, 2, 5, 1)),
+            (4, true, true, false, false, false)
+        );
+        assert_eq!(
+            excl(w(3, 0, 0, 1, 7, 1, 2, 5, 1)),
+            (8, false, true, false, false, false)
+        );
+        // LDAR/STLR family (o2=1,o1=0,Rs=Rt2=11111): plain acq/rel.
+        assert_eq!(
+            excl(w(0, 1, 1, 0, 31, 1, 31, 20, 8)),
+            (1, true, false, false, false, true)
+        );
+        assert_eq!(
+            excl(w(1, 1, 0, 0, 31, 1, 31, 20, 8)),
+            (2, false, false, false, false, true)
+        );
+        assert_eq!(
+            excl(w(3, 1, 1, 0, 31, 1, 31, 20, 8)),
+            (8, true, false, false, false, true)
+        );
+        // Reserved encodings.
+        assert!(
+            decode(w(2, 1, 0, 1, 1, 0, 5, 2, 3)).is_err(),
+            "CAS Rt2!=11111"
+        );
+        assert!(
+            decode(w(2, 0, 0, 1, 2, 0, 31, 5, 4)).is_err(),
+            "CASP bit31 set"
+        );
+        assert!(
+            decode(w(0, 0, 0, 1, 3, 0, 31, 5, 4)).is_err(),
+            "CASP odd Rs"
+        );
+        assert!(
+            decode(w(0, 0, 0, 1, 2, 0, 31, 5, 5)).is_err(),
+            "CASP odd Rt"
+        );
+        assert!(
+            decode(w(0, 0, 1, 1, 31, 0, 2, 5, 1)).is_err(),
+            "LDXP size 00"
+        );
+        assert!(
+            decode(w(1, 0, 0, 1, 7, 0, 2, 5, 1)).is_err(),
+            "STXP size 01"
+        );
+        assert!(
+            decode(w(0, 1, 1, 0, 3, 1, 31, 20, 8)).is_err(),
+            "LDAR Rs!=11111"
+        );
+        assert!(
+            decode(w(0, 1, 1, 0, 31, 1, 4, 20, 8)).is_err(),
+            "LDAR Rt2!=11111"
+        );
+        // CLREX exact word.
+        assert_eq!(decode(0xD503_305F).unwrap(), Decoded::Clrex);
+    }
 }

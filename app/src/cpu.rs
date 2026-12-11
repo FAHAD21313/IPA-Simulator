@@ -3227,7 +3227,17 @@ impl CpuBackend for Interpreter {
             }
             // Scheduling quantum: round-robin switch at slice
             // expiry (only when another thread is runnable).
-            if self.executed.saturating_sub(slice_start) >= 100_000 && self.host_frames.is_empty() {
+            // Spawned threads always carry their ThreadExit
+            // sentinel frame, so "no live host call in progress"
+            // means every frame is a ThreadExit completion (a
+            // UiStage/DispatchOnce frame would block switching).
+            // Without this, a spinning spawned thread could never
+            // be preempted (Cycle-18 interference-test finding).
+            let only_thread_exit_frames = self
+                .host_frames
+                .iter()
+                .all(|f| matches!(f.completion, FrameCompletion::ThreadExit));
+            if self.executed.saturating_sub(slice_start) >= 100_000 && only_thread_exit_frames {
                 match self.switch_to_next(true) {
                     Ok(_) => {
                         slice_start = self.executed;
@@ -5023,5 +5033,143 @@ mod tests {
     fn width_masks() {
         assert_eq!(width_mask(true), u64::MAX);
         assert_eq!(width_mask(false), 0xFFFF_FFFF);
+    }
+
+    // ---- Cycle 18: interpreter atomic semantics (DDI0487) ----
+
+    fn cas_word_i(size: u32, rs: u32, rt: u32, rn: u32) -> u32 {
+        (size << 30)
+            | (0x08 << 24)
+            | (1 << 23)
+            | (1 << 21)
+            | (rs << 16)
+            | (31 << 10)
+            | (rn << 5)
+            | rt
+    }
+    fn ldxr_word_i(size: u32, rt: u32, rn: u32) -> u32 {
+        (size << 30) | (0x08 << 24) | (1 << 22) | (31 << 16) | (31 << 10) | (rn << 5) | rt
+    }
+    fn stxr_word_i(size: u32, rs: u32, rt: u32, rn: u32) -> u32 {
+        (size << 30) | (0x08 << 24) | (rs << 16) | (31 << 10) | (rn << 5) | rt
+    }
+
+    #[test]
+    fn cas32_rs_writeback_interpreter() {
+        use crate::arm64::synth;
+        use crate::macho::MachO;
+        let mut w = vec![
+            synth::mov_reg(5, 0),
+            synth::movz(false, 0x3344, 0, 1),
+            synth::movk(false, 0x1122, 1, 1),
+            synth::movz(false, 0xCCDD, 0, 2),
+            synth::movk(false, 0xAABB, 1, 2),
+            cas_word_i(2, 1, 2, 5),
+            synth::ldst_unsigned(3, 0, 2, 5, 1),
+            synth::ldst_unsigned(3, 0, 3, 5, 2),
+            synth::ret(),
+        ];
+        let macho =
+            MachO::parse(crate::translator::bench::synth_macho(&w), "synth").expect("synth macho");
+        let entry = macho.entry_point();
+        let mut image = crate::loader::load_images(&macho, "synth", &[]).expect("load synth");
+        let cell = image.host_malloc(64);
+        image.memory.write_u64(cell, 0x1122_3344).expect("seed");
+        let mut interp = Interpreter::new(image, entry, None);
+        interp.x[0] = cell;
+        let _ = interp.run_trace(10000);
+        assert_eq!(
+            interp.image.memory.read_u64(cell).expect("cell"),
+            0xAABB_CCDD
+        );
+        assert_eq!(
+            interp.image.memory.read_u64(cell + 16).expect("rs"),
+            0x1122_3344
+        );
+        assert_eq!(
+            interp.image.memory.read_u64(cell + 24).expect("rt"),
+            0xAABB_CCDD
+        );
+    }
+
+    #[test]
+    fn stxr_fails_after_clrex_interpreter() {
+        use crate::arm64::synth;
+        use crate::macho::MachO;
+        let w = vec![
+            synth::mov_reg(5, 0),
+            ldxr_word_i(3, 1, 5),
+            0xD503_305F,
+            synth::movz(true, 0xF00D, 0, 2),
+            synth::movk(true, 0xCAFE, 1, 2),
+            stxr_word_i(3, 3, 2, 5),
+            synth::ldst_unsigned(3, 0, 2, 5, 3),
+            synth::ret(),
+        ];
+        let macho =
+            MachO::parse(crate::translator::bench::synth_macho(&w), "synth").expect("synth macho");
+        let entry = macho.entry_point();
+        let mut image = crate::loader::load_images(&macho, "synth", &[]).expect("load synth");
+        let cell = image.host_malloc(64);
+        image.memory.write_u64(cell, 0x1234).expect("seed");
+        let mut interp = Interpreter::new(image, entry, None);
+        interp.x[0] = cell;
+        let _ = interp.run_trace(10000);
+        assert_eq!(interp.image.memory.read_u64(cell).expect("cell"), 0x1234);
+        assert_eq!(interp.image.memory.read_u64(cell + 16).expect("status"), 1);
+    }
+
+    #[test]
+    fn exclusive_cross_thread_interference_interpreter() {
+        use crate::arm64::synth;
+        use crate::macho::MachO;
+        let mut main_w = vec![
+            synth::mov_reg(5, 0),
+            synth::add_sub_imm(true, false, false, 64, false, 5, 5),
+            synth::ldst_unsigned(3, 1, 0, 5, 1),
+            synth::cbz(true, -1, 1),
+            synth::movz(true, 0xF00D, 0, 3),
+            synth::movk(true, 0xCAFE, 1, 3),
+            synth::movk(true, 0xBEEF, 2, 3),
+            synth::movk(true, 0xDEAD, 3, 3),
+            synth::ldst_unsigned(3, 0, 0, 0, 3),
+            synth::branch(false, 0),
+        ];
+        let thread_start_idx = main_w.len();
+        let mut tw = vec![synth::mov_reg(5, 0), ldxr_word_i(3, 1, 5)];
+        tw.extend([
+            synth::movz(true, 1, 0, 2),
+            synth::add_sub_imm(true, false, false, 64, false, 5, 6),
+            synth::ldst_unsigned(3, 0, 0, 6, 2),
+            synth::movz(true, 0xEA60, 0, 3),
+            synth::add_sub_imm(true, true, true, 1, false, 3, 3),
+            synth::b_cond(1, -1),
+            synth::movz(true, 0x777, 0, 4),
+            stxr_word_i(3, 7, 4, 5),
+            synth::ldst_unsigned(3, 0, 10, 0, 7),
+            synth::ret(),
+        ]);
+        let mut words = main_w;
+        words.extend(tw);
+        let macho = MachO::parse(crate::translator::bench::synth_macho(&words), "synth")
+            .expect("synth macho");
+        let entry = macho.entry_point();
+        let mut image = crate::loader::load_images(&macho, "synth", &[]).expect("load synth");
+        let cell = image.host_malloc(128);
+        image.memory.write_u64(cell, 0x1111).expect("seed");
+        let out = image.host_malloc(8);
+        assert_eq!(
+            image.pthread_create(out, 0, entry + (thread_start_idx as u64) * 4, cell),
+            0
+        );
+        let mut interp = Interpreter::new(image, entry, None);
+        interp.x[0] = cell;
+        interp.instruction_limit = 4_000_000;
+        let _ = interp.run_trace(100000);
+        assert_eq!(
+            interp.image.memory.read_u64(cell).expect("cell"),
+            0xDEAD_BEEF_CAFE_F00D
+        );
+        assert_eq!(interp.image.memory.read_u64(cell + 80).expect("status"), 1);
     }
 }
