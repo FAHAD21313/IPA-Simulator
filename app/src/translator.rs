@@ -1889,7 +1889,13 @@ fn translate_instr(
                         buf.shift_imm(ShiftOp::Shr, Reg::Rdx, imms as u8, w);
                         buf.alu_imm(AluOp::And, Reg::Rdx, 1, w);
                         buf.neg_reg(Reg::Rdx, w);
-                        buf.shift_imm(ShiftOp::Shl, Reg::Rdx, (lsb + width) as u8, w);
+                        if lsb + width >= datasize {
+                            // Fill mask is empty; shifting by the
+                            // datasize would be masked to 0 by x86.
+                            buf.alu_reg(AluOp::Xor, Operand::Reg(Reg::Rdx), Reg::Rdx, w);
+                        } else {
+                            buf.shift_imm(ShiftOp::Shl, Reg::Rdx, (lsb + width) as u8, w);
+                        }
                         emit_and_mask(buf, Reg::Rax, width, sf);
                         buf.shift_imm(ShiftOp::Shl, Reg::Rax, lsb as u8, w);
                         buf.alu_reg(AluOp::Or, Operand::Reg(Reg::Rax), Reg::Rdx, w);
@@ -1945,6 +1951,10 @@ fn translate_instr(
                 buf.shift_imm(ShiftOp::Shl, Reg::Rcx, (datasize - imms) as u8, size(sf));
                 buf.shift_imm(ShiftOp::Shr, Reg::Rax, imms as u8, size(sf));
                 buf.alu_reg(AluOp::Or, Operand::Reg(Reg::Rax), Reg::Rcx, size(sf));
+            } else if !sf {
+                // EXTR Wd, Wn, Wm, #0 is a plain W-register copy:
+                // zero-extend (32-bit writeback), not raw X load.
+                buf.mov_reg(Reg::Rax, Operand::Reg(Reg::Rax), OpSize::D);
             }
             store_guest(buf, Reg::Rax, rd, false);
             if rd != 31 {
@@ -2084,7 +2094,13 @@ fn translate_instr(
                     }
                     buf.alu_reg(AluOp::Cmp, Operand::Reg(Reg::Rax), Reg::Rdx, w);
                     buf.jcc_label(Cc::Ne, guard_label);
-                    buf.mov_reg(Reg::Rax, Operand::Reg(Reg::Rdx), OpSize::Q);
+                    // 32-bit form must zero-extend (W writeback);
+                    // a full Q mov would leave sign-extension junk.
+                    buf.mov_reg(
+                        Reg::Rax,
+                        Operand::Reg(Reg::Rdx),
+                        if sf { OpSize::Q } else { OpSize::D },
+                    );
                     buf.jmp_label(done_label);
                     buf.mark_label(guard_label);
                     buf.cqo(w);

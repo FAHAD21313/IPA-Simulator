@@ -2028,3 +2028,79 @@ fn ccmp_taken_and_nztaken_paths() {
     assert_eq!(img.memory.read_u64(cell + 16).expect("ccmn"), 0xAA);
     assert_eq!(engine.stats.fallback_count, 0);
 }
+
+fn dp2_word(sf: bool, opcode: u32, rm: u32, rn: u32, rd: u32) -> u32 {
+    (u32::from(sf) << 31) | (0xD6 << 21) | (rm << 16) | (opcode << 10) | (rn << 5) | rd
+}
+
+#[test]
+fn sdiv32_overflow_wraps_and_zero_extends() {
+    // SDIV W3, W1, W2 with W1=INT32_MIN, W2=-1: architectural
+    // result is INT32_MIN (0x80000000) with upper bits zeroed --
+    // the x86 idiv overflow path must not #DE and must not leave
+    // sign-extension junk in the upper half. UDIV by XZR = 0.
+    let mut w = vec![];
+    w.extend(mov32(1, 0x8000_0000));
+    w.extend(mov32(2, 0xFFFF_FFFF));
+    w.push(dp2_word(false, 0b000011, 2, 1, 3));
+    w.push(str_x(3, 0, 0));
+    w.push(synth::movz(false, 5, 0, 4));
+    w.push(dp2_word(false, 0b000010, 31, 4, 5));
+    w.push(str_x(5, 0, 8));
+    w.push(synth::ret());
+    let (mut image, entry) = image_from_words(&w);
+    let cell = image.host_malloc(32);
+    let mut engine = DynEngine::new(image).expect("engine");
+    let mut st = GuestState::default();
+    st.x[0] = cell;
+    let _ = engine.run(entry, &mut st);
+    let img = &engine.ctx().image;
+    assert_eq!(img.memory.read_u64(cell).expect("sdiv"), 0x8000_0000);
+    assert_eq!(img.memory.read_u64(cell + 8).expect("udiv0"), 0);
+}
+
+#[test]
+fn extr32_imm0_zero_extends() {
+    // EXTR W3, W1, W1, #0 is a W-register copy: upper bits of the
+    // source X register must not leak into the result.
+    let extr0 = 0x1380_0000u32 | (1 << 16) | (1 << 5) | 3;
+    let mut w = vec![];
+    w.extend(mov64(1, 0xDEAD_0000_1122_3344));
+    w.push(extr0);
+    w.push(str_x(3, 0, 0));
+    w.push(synth::ret());
+    let (mut image, entry) = image_from_words(&w);
+    let cell = image.host_malloc(32);
+    let mut engine = DynEngine::new(image).expect("engine");
+    let mut st = GuestState::default();
+    st.x[0] = cell;
+    let _ = engine.run(entry, &mut st);
+    let img = &engine.ctx().image;
+    assert_eq!(img.memory.read_u64(cell).expect("extr"), 0x1122_3344);
+}
+
+#[test]
+fn sbfiz_sign_fill_at_full_width() {
+    // SBFIZ X3, X1, #32, #32 (SBFM immr=32, imms=31): the field
+    // lands at bits[63:32] with an empty sign-fill mask above
+    // bit 63. Shifting the fill mask by 64 must yield 0 (x86
+    // would mask the count to 0 and wrongly produce all-ones).
+    let sbfiz =
+        (1u32 << 31) | (0b100110 << 23) | (1 << 22) | (32 << 16) | (31 << 10) | (1 << 5) | 3;
+    let mut w = vec![];
+    w.extend(mov32(1, 0x8000_0000));
+    w.push(sbfiz);
+    w.push(str_x(3, 0, 0));
+    w.push(synth::ret());
+    let (mut image, entry) = image_from_words(&w);
+    let cell = image.host_malloc(32);
+    let mut engine = DynEngine::new(image).expect("engine");
+    let mut st = GuestState::default();
+    st.x[0] = cell;
+    let _ = engine.run(entry, &mut st);
+    let img = &engine.ctx().image;
+    assert_eq!(
+        img.memory.read_u64(cell).expect("sbfiz"),
+        0x8000_0000_0000_0000
+    );
+}

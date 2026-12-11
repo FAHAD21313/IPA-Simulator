@@ -923,8 +923,10 @@ impl Interpreter {
             return Ok(());
         }
 
-        // EXTR (incl. ROR immediate when Rn == Rm).
-        if word & 0x1FE0_0000 == 0x13C0_0000 {
+        // EXTR (incl. ROR immediate when Rn == Rm). Pattern must
+        // match the decoder's (0x1FA0_0000/0x1380_0000) so 32-bit
+        // EXTR (N=0) is not rejected (Cycle-19 audit finding).
+        if word & 0x1FA0_0000 == 0x1380_0000 {
             let sf = word >> 31 == 1;
             let n = word >> 22 & 1;
             if n != u64::from(word >> 31) as u32 {
@@ -939,7 +941,7 @@ impl Interpreter {
             let rn = (word >> 5) & 0x1F;
             let rd = word & 0x1F;
             let result = if imms == 0 {
-                self.reg_zr(rn)
+                self.reg_zr(rn) & width_mask(sf)
             } else {
                 ((self.reg_zr(rn) >> imms) | (self.reg_zr(rm) << (datasize - imms)))
                     & width_mask(sf)
@@ -2994,6 +2996,9 @@ impl Interpreter {
             let shift_type = (word >> 22) & 0x3;
             let rm = (word >> 16) & 0x1F;
             let imm6 = (word >> 10) & 0x3F;
+            if !sf && imm6 >= 32 {
+                return Err(Self::unsupported(word, cur));
+            }
             let rn = (word >> 5) & 0x1F;
             let rd = word & 0x1F;
             if shift_type == 3 {
@@ -3028,6 +3033,9 @@ impl Interpreter {
             let shift_type = (word >> 22) & 0x3;
             let rm = (word >> 16) & 0x1F;
             let imm6 = (word >> 10) & 0x3F;
+            if !sf && imm6 >= 32 {
+                return Err(Self::unsupported(word, cur));
+            }
             let rn = (word >> 5) & 0x1F;
             let rd = word & 0x1F;
             let mut b = self.shifted(self.reg_zr(rm), shift_type, imm6, sf);
@@ -5413,6 +5421,61 @@ mod tests {
         assert_eq!(
             interp.image.memory.read_u64(cell + 8).expect("nztaken"),
             0xBB
+        );
+    }
+
+    #[test]
+    fn extr32_and_sdiv32_edges_interpreter() {
+        use crate::arm64::synth;
+        use crate::macho::MachO;
+        fn dp2(sf: bool, opcode: u32, rm: u32, rn: u32, rd: u32) -> u32 {
+            (u32::from(sf) << 31) | (0xD6 << 21) | (rm << 16) | (opcode << 10) | (rn << 5) | rd
+        }
+        // EXTR W3, W1, W1, #0 with garbage upper bits in X1.
+        let extr0 = 0x1380_0000u32 | (1 << 16) | (1 << 5) | 3;
+        let w = vec![
+            synth::movz(true, 0x3344, 0, 1),
+            synth::movk(true, 0x1122, 1, 1),
+            synth::movk(true, 0x0000, 2, 1),
+            synth::movk(true, 0xDEAD, 3, 1),
+            extr0,
+            synth::ldst_unsigned(3, 0, 0, 0, 3),
+            synth::ret(),
+        ];
+        let macho =
+            MachO::parse(crate::translator::bench::synth_macho(&w), "synth").expect("synth macho");
+        let entry = macho.entry_point();
+        let mut image = crate::loader::load_images(&macho, "synth", &[]).expect("load synth");
+        let cell = image.host_malloc(32);
+        let mut interp = Interpreter::new(image, entry, None);
+        interp.x[0] = cell;
+        let _ = interp.run_trace(10000);
+        assert_eq!(
+            interp.image.memory.read_u64(cell).expect("extr"),
+            0x1122_3344
+        );
+
+        // SDIV W3, W1, W2 = INT32_MIN / -1 -> 0x80000000 (zero-extended).
+        let w = vec![
+            synth::movz(false, 0x0000, 0, 1),
+            synth::movk(false, 0x8000, 1, 1),
+            synth::movz(false, 0xFFFF, 0, 2),
+            synth::movk(false, 0xFFFF, 1, 2),
+            dp2(false, 0b000011, 2, 1, 3),
+            synth::ldst_unsigned(3, 0, 0, 0, 3),
+            synth::ret(),
+        ];
+        let macho =
+            MachO::parse(crate::translator::bench::synth_macho(&w), "synth").expect("synth macho");
+        let entry = macho.entry_point();
+        let mut image = crate::loader::load_images(&macho, "synth", &[]).expect("load synth");
+        let cell = image.host_malloc(32);
+        let mut interp = Interpreter::new(image, entry, None);
+        interp.x[0] = cell;
+        let _ = interp.run_trace(10000);
+        assert_eq!(
+            interp.image.memory.read_u64(cell).expect("sdiv"),
+            0x8000_0000
         );
     }
 }
