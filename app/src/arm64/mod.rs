@@ -628,6 +628,12 @@ pub fn decode(word: u32) -> Result<Decoded, DecodeError> {
         let set_flags = word >> 29 & 1 == 1;
         let rm = ((word >> 16) & 0x1F) as u8;
         if word >> 21 & 1 == 1 {
+            if word >> 22 & 0x3 != 0 {
+                return Err(DecodeError::Reserved {
+                    word,
+                    why: "ADD/SUB extended fixed bits[23:22] must be 00",
+                });
+            }
             if (word >> 10) & 0x7 > 4 {
                 return Err(DecodeError::Reserved {
                     word,
@@ -1927,5 +1933,16 @@ mod tests {
         let ccmp_o2 =
             (1u32 << 31) | (1 << 30) | (1 << 29) | (0xD2 << 21) | (4 << 16) | (1 << 10) | (3 << 5);
         assert!(decode(ccmp_o2).is_err(), "CCMP o2 bit set");
+        // ADD/SUB extended fixed bits[23:22] must be 00.
+        let ext_bits23 = ext_ok | (1 << 23);
+        assert!(decode(ext_bits23).is_err(), "extended bit23 set");
+        let ext_bits22 = ext_ok | (1 << 22);
+        assert!(decode(ext_bits22).is_err(), "extended bit22 set");
+        // MOV wide: hw>1 requires sf=1 (decoder side; interpreter
+        // mirror is covered in cpu tests).
+        let movz_w_hw2 = (2 << 29) | (0b100101 << 23) | (2 << 21) | (1 << 5);
+        assert!(decode(movz_w_hw2).is_err(), "MOVZ W hw=2");
+        let movz_x_hw2 = (1 << 31) | (2 << 29) | (0b100101 << 23) | (2 << 21) | (1 << 5);
+        assert!(decode(movz_x_hw2).is_ok(), "MOVZ X hw=2");
     }
 }

@@ -2630,6 +2630,9 @@ impl Interpreter {
             let sf = word >> 31 == 1;
             let opc = (word >> 29) & 0x3;
             let hw = (word >> 21) & 0x3;
+            if !sf && hw > 1 {
+                return Err(Self::unsupported(word, cur));
+            }
             let imm16 = u64::from((word >> 5) & 0xFFFF);
             let rd = word & 0x1F;
             let mask = width_mask(sf);
@@ -2952,8 +2955,8 @@ impl Interpreter {
             return Ok(());
         }
 
-        // ADD/SUB extended register.
-        if word & 0x1F00_0000 == 0x0B00_0000 && word >> 21 & 1 == 1 {
+        // ADD/SUB extended register (fixed bits[23:22] == 00).
+        if word & 0x1F00_0000 == 0x0B00_0000 && word >> 21 & 1 == 1 && word >> 22 & 0x3 == 0 {
             let sf = word >> 31 == 1;
             let sub = word >> 30 & 1 == 1;
             let setflags = word >> 29 & 1 == 1;
@@ -5051,7 +5054,7 @@ mod tests {
         let words = [
             synth::movz(true, 0xBEEF, 0, 0),
             synth::add_sub_imm(true, true, false, 0x100, false, 31, 9),
-            synth::logical_imm_raw(true, 0, true, 7, 63, 9, 31), // and sp,x9,#~0x7f
+            synth::logical_imm_raw(true, 0, true, 7, 56, 9, 31), // and sp,x9,#~0x7f
             synth::ldst_unsigned(3, 0, 8, 31, 0),                // str x0,[sp,#64]
             synth::ldst_unsigned(3, 1, 8, 31, 1),                // ldr x1,[sp,#64]
             synth::ret(),
@@ -5557,5 +5560,36 @@ mod tests {
             interp.image.memory.read_u64(cell).expect("rev32"),
             0x6745_2301_EFCD_AB89
         );
+    }
+
+    #[test]
+    fn reserved_movwide_hw_and_extended_fixed_bits_interpreter() {
+        use crate::arm64::synth;
+        use crate::macho::MachO;
+        fn run_words(words: &[u32]) -> TraceOutcome {
+            let macho = MachO::parse(crate::translator::bench::synth_macho(words), "synth")
+                .expect("synth macho");
+            let entry = macho.entry_point();
+            let image = crate::loader::load_images(&macho, "synth", &[]).expect("load synth");
+            let mut interp = Interpreter::new(image, entry, None);
+            interp.run_trace(16)
+        }
+        // MOVZ W0, #1, LSL #32: hw=2 requires sf=1 (reserved for W).
+        let w = [synth::movz(false, 1, 2, 0), synth::ret()];
+        let out = run_words(&w);
+        assert_eq!(out.stop_reason, TraceStop::UnsupportedInstruction);
+        // ADD extended with fixed bit23 set is not an ADD/SUB form.
+        let ext_bits23 = (1u32 << 31)
+            | (1 << 29)
+            | (0x0B << 24)
+            | (1 << 23)
+            | (1 << 21)
+            | (4 << 16)
+            | (2 << 13)
+            | (31 << 5)
+            | 3;
+        let w = [ext_bits23, synth::ret()];
+        let out = run_words(&w);
+        assert_eq!(out.stop_reason, TraceStop::UnsupportedInstruction);
     }
 }

@@ -45,6 +45,11 @@ pub fn decode_bit_masks(n: bool, immr: u32, imms: u32, datasize: u32) -> Option<
     }
     let levels = esize - 1;
     let s = imms & levels;
+    // DecodeBitMasks (DDI0487): S == levels would make the element
+    // all-ones, which is reserved for logical immediates.
+    if s == levels {
+        return None;
+    }
     let r = immr & levels;
     let elem: u64 = if s + 1 >= 64 {
         u64::MAX
@@ -658,6 +663,9 @@ mod tests {
         }
         let levels = esize - 1;
         let s = imms & levels;
+        if s == levels {
+            return None;
+        }
         let r = immr & levels;
         let mut elem: u64 = 0;
         for _ in 0..=s {

@@ -244,7 +244,7 @@ fn logical_imm_and_rd31_writes_sp() {
     let words = [
         synth::movz(true, 0xBEEF, 0, 0),
         synth::add_sub_imm(true, true, false, 0x100, false, 31, 9), // sub x9,sp,#0x100
-        synth::logical_imm_raw(true, 0, true, 7, 63, 9, 31),        // and sp,x9,#~0x7f
+        synth::logical_imm_raw(true, 0, true, 7, 56, 9, 31),        // and sp,x9,#~0x7f
         synth::ldst_unsigned(3, 0, 8, 31, 0),                       // str x0,[sp,#64]
         synth::ldst_unsigned(3, 1, 8, 31, 1),                       // ldr x1,[sp,#64]
         synth::ret(),
