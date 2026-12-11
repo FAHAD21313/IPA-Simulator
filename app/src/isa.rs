@@ -224,6 +224,14 @@ pub fn dp1_source(opcode: u32, sf: bool, value: u64) -> Option<u64> {
         Some(match opcode {
             0 => value.reverse_bits(),
             1 => ((value & 0x00FF_00FF_00FF_00FF) << 8) | ((value >> 8) & 0x00FF_00FF_00FF_00FF),
+            // REV32 (64-bit form): byte-reverse within each 32-bit half.
+            // Swap at u32 width BEFORE widening/shifting (a u64
+            // swap_bytes on the widened value would move the target
+            // half to the top bits, which the <<32 then discards).
+            2 => {
+                u64::from((value as u32).swap_bytes())
+                    | (u64::from(((value >> 32) as u32).swap_bytes()) << 32)
+            }
             3 => value.swap_bytes(),
             4 => u64::from(value.leading_zeros()),
             5 => {

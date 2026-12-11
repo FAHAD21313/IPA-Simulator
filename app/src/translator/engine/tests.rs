@@ -2192,3 +2192,26 @@ fn extr_distinct_operands_both_widths() {
         0x0246_8ACF_1357_9BDF
     );
 }
+
+#[test]
+fn rev32_64bit_form_reverses_each_half() {
+    // REV32 Xd, Xn (sf=1, DP1 opcode 2) is valid: byte-reverse
+    // within each 32-bit half independently.
+    let mut w = vec![];
+    w.extend(mov64(1, 0x0123_4567_89AB_CDEF));
+    w.push(dp1_word(true, 2, 1, 2));
+    w.push(str_x(2, 0, 0));
+    w.push(synth::ret());
+    let (mut image, entry) = image_from_words(&w);
+    let cell = image.host_malloc(32);
+    let mut engine = DynEngine::new(image).expect("engine");
+    let mut st = GuestState::default();
+    st.x[0] = cell;
+    let outcome = engine.run(entry, &mut st);
+    assert!(matches!(outcome, EngineOutcome::MainReturned), "{outcome}");
+    let img = &engine.ctx().image;
+    assert_eq!(
+        img.memory.read_u64(cell).expect("rev32"),
+        0x6745_2301_EFCD_AB89
+    );
+}

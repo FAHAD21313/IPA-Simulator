@@ -5525,4 +5525,37 @@ mod tests {
             0x2244_668A
         );
     }
+
+    #[test]
+    fn rev32_64bit_interpreter() {
+        use crate::arm64::synth;
+        use crate::macho::MachO;
+        let rev32 = (1u32 << 31) | 0x5AC0_0000 | (2 << 10) | (1 << 5) | 2;
+        let w = vec![
+            synth::movz(true, 0xCDEF, 0, 1),
+            synth::movk(true, 0x89AB, 1, 1),
+            synth::movk(true, 0x4567, 2, 1),
+            synth::movk(true, 0x0123, 3, 1),
+            synth::ldst_unsigned(3, 0, 1, 0, 1),
+            rev32,
+            synth::ldst_unsigned(3, 0, 0, 0, 2),
+            synth::ret(),
+        ];
+        let macho =
+            MachO::parse(crate::translator::bench::synth_macho(&w), "synth").expect("synth macho");
+        let entry = macho.entry_point();
+        let mut image = crate::loader::load_images(&macho, "synth", &[]).expect("load synth");
+        let cell = image.host_malloc(32);
+        let mut interp = Interpreter::new(image, entry, None);
+        interp.x[0] = cell;
+        let _ = interp.run_trace(10000);
+        assert_eq!(
+            interp.image.memory.read_u64(cell + 8).expect("x1"),
+            0x0123_4567_89AB_CDEF
+        );
+        assert_eq!(
+            interp.image.memory.read_u64(cell).expect("rev32"),
+            0x6745_2301_EFCD_AB89
+        );
+    }
 }

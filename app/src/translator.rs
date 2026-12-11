@@ -2031,6 +2031,12 @@ fn translate_instr(
                     swar_swap(buf, 0x00FF_00FF, 8, sz);
                     swar_swap(buf, 0x0000_FFFF, 16, sz);
                 }
+                2 if sf => {
+                    // REV32 (64-bit form): reverse bytes within each
+                    // 32-bit half independently (no halfword swap).
+                    swar_swap(buf, 0x00FF_00FF_00FF_00FF, 8, sz);
+                    swar_swap(buf, 0x0000_FFFF_0000_FFFF, 16, sz);
+                }
                 3 if sf => {
                     swar_swap(buf, 0x00FF_00FF_00FF_00FF, 8, sz);
                     swar_swap(buf, 0x0000_FFFF_0000_FFFF, 16, sz);

@@ -772,11 +772,7 @@ pub fn decode(word: u32) -> Result<Decoded, DecodeError> {
     // (RBIT/REV/CLZ/CLS). Checked before the 2-source form (bit 30 set).
     if word & 0x7FE0_0000 == 0x5AC0_0000 {
         let opcode = (word >> 10) & 0x3F;
-        if (word >> 16) & 0x1F != 0
-            || !(0..=5).contains(&opcode)
-            || (opcode == 2 && sf)
-            || (opcode == 3 && !sf)
-        {
+        if (word >> 16) & 0x1F != 0 || !(0..=5).contains(&opcode) || (opcode == 3 && !sf) {
             return Err(DecodeError::Reserved {
                 word,
                 why: "invalid DP1-source encoding",
