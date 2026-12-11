@@ -2221,14 +2221,8 @@ fn vector_fmla_fused_lane0() {
     // FMLA V3.4S, V0.4S, V1.4S: the accumulator is Rd's previous
     // value (preset in V3 lane0 = c). Lane0 distinguishes fused
     // (2^-24) from unfused (0); lane1: 1*1+0 = 1.
-    let fmla = (1u32 << 30)
-        | (0b01110 << 24)
-        | (1 << 21)
-        | (1 << 16)
-        | (0b11001 << 11)
-        | (1 << 10)
-        | (0 << 5)
-        | 3;
+    let fmla =
+        (1u32 << 30) | (0b01110 << 24) | (1 << 21) | (1 << 16) | (0b11001 << 11) | (1 << 10) | 3;
     let words = [fmla, synth::ret()];
     let (image, entry) = image_from_words(&words);
     let mut engine = DynEngine::new(image).expect("engine");

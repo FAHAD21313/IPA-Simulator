@@ -1898,7 +1898,9 @@ impl Interpreter {
                         (0b01101, true) => x.min(y),
                         // SABD: full unsigned element-width absolute
                         // difference (no saturation of the difference).
-                        (0b01110, false) => (sx(x) - sx(y)).abs() as u64,
+                        (0b01110, false) => {
+                            u64::try_from((sx(x) - sx(y)).unsigned_abs()).unwrap_or(u64::MAX)
+                        }
                         (0b01110, true) => x.abs_diff(y),
                         // SABA: saturating signed accumulate of the diff.
                         (0b01111, false) => {
