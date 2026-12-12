@@ -1066,9 +1066,11 @@ fn translated_block_preserves_callee_saved_xmm() {
 
 #[test]
 fn sabd_uabd_saba_uaba_extremes() {
-    // Cycle-20: 8-bit lanes. SABD must not saturate the difference
-    // (-128 vs 127 -> 0xFF); UABD must actually subtract;
-    // SABA/UABA saturate the ACCUMULATION only.
+    // Cycle-20/20.1: 8-bit lanes. SABD must not saturate the
+    // difference (-128 vs 127 -> 0xFF); UABD must actually subtract;
+    // SABA/UABA accumulate with WRAPPING (Cycle-20.1 correction of
+    // the original saturating test expectations: acc 250 + diff 28
+    // wraps to 22, it does not saturate to 255).
     fn w3(q: bool, u: bool, size: u32, opcode: u32, rm: u32, rn: u32, rd: u32) -> u32 {
         (u32::from(q) << 30)
             | (u32::from(u) << 29)
@@ -1095,10 +1097,10 @@ fn sabd_uabd_saba_uaba_extremes() {
     // Rm lanes: 127, -128, 100, 200-as-u8, 0, 100, 1, 1, ...
     st.v[1] = p16([0x7F, 0x80, 100, 200, 0, 100, 1, 1, 0, 0, 0, 0, 0, 0, 0, 0]);
     // Accumulator for SABA (v4 preset via Rd load) / UABA (v5):
-    // SABA lane0 acc=100 -> +255 saturates to 127. UABA lane0
-    // acc=200, |10-200|=190 -> 390 saturates to 255.
+    // SABA lane0 acc=100 + diff 255 wraps to 99. UABA lane2
+    // acc=250 + diff 28 wraps to 22.
     st.v[4] = p16([100, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]);
-    st.v[5] = p16([200, 10, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]);
+    st.v[5] = p16([200, 10, 250, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]);
     let mut mem = fresh_mem();
     run(&words, &mut st, &mut mem);
     // SABD: |−128−127|=255, |127−(−128)|=255, |−128−100|=228,
@@ -1113,16 +1115,17 @@ fn sabd_uabd_saba_uaba_extremes() {
         st.v[3],
         p16([1, 1, 28, 190, 0, 0, 254, 0, 0, 0, 0, 0, 0, 0, 0, 0])
     );
-    // SABA: lane0 saturates 100+255 -> 127; lane1: 0+255 -> 127;
-    // lane2: 0+228 -> 127; lane3: 0+66 -> 66
+    // SABA (wrapping): lane0: (100+255) mod 256 = 99; lane1: 255;
+    // lane2: 228; lane3: 66
     assert_eq!(
         st.v[4],
-        p16([127, 127, 127, 66, 0, 0, 2, 0, 0, 0, 0, 0, 0, 0, 0, 0])
+        p16([99, 255, 228, 66, 0, 0, 2, 0, 0, 0, 0, 0, 0, 0, 0, 0])
     );
-    // UABA: lane0: 200+|128-127|=201; lane1: 10+1=11; lane3: 0+190
+    // UABA (wrapping): lane0: 200+1=201; lane1: 10+1=11;
+    // lane2: (250+28) mod 256 = 22; lane3: 190
     assert_eq!(
         st.v[5],
-        p16([201, 11, 28, 190, 0, 0, 254, 0, 0, 0, 0, 0, 0, 0, 0, 0])
+        p16([201, 11, 22, 190, 0, 0, 254, 0, 0, 0, 0, 0, 0, 0, 0, 0])
     );
 }
 
@@ -1353,4 +1356,27 @@ fn simd_fcvt_n_upper_half_aliasing_cycle20() {
         | (u128::from(3.0f32.to_bits()) << 64)
         | (u128::from(1.0f32.to_bits()) << 96);
     assert_eq!(st.v[0], expect, "fcvtn Rd==Rn");
+}
+
+#[test]
+fn simd_write_then_gpr_read_same_number_no_cache_contamination() {
+    // Cycle 20.1 defect 4: the SABA/UABA translator arms called
+    // ctx.cache.note_store(rd, ...) where rd is a VECTOR register
+    // number, fabricating GPR residency for X<rd>. A following
+    // integer instruction reading X0 must see the real GPR value.
+    let saba = (1u32 << 30) | (0b01110 << 24) | (1 << 21) | (1 << 16) | (0b01111 << 11) | (1 << 10); // saba v0.16b, v0(acc), v1 ; rd=rn=0
+    let words = [
+        saba,
+        synth::add_shifted(true, false, false, 1, 0, 0), // add x0, x0, x1
+        synth::ret(),
+    ];
+    let mut st = GuestState::default();
+    st.x[0] = 0x2A;
+    st.x[1] = 7;
+    st.v[0] = u128::from(200u8); // acc+rn lane0 = 200 (signed -56; staged in rdx by the arm)
+    st.v[1] = u128::from(10u8); // rm lane0 = 10 -> signed diff 66, acc wraps (200+66)%256=10
+    let mut mem = fresh_mem();
+    run(&words, &mut st, &mut mem);
+    assert_eq!(st.x[0], 0x31, "X0 must be the real GPR value 0x2A+7");
+    assert_eq!(st.v[0] as u8, 10, "saba lane0 wrapped 200+66");
 }

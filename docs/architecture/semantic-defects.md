@@ -361,7 +361,11 @@ implementation-defined choice within DDI0487's allowances:
 
 - **Where:** interpreter three-same saturating arms and translator
   saturating arms (SQADD/UQADD/SQSUB/UQSUB/SQXTN/UQXTN/SQXTUN/
-  SABA/UABA/SQABS/SQNEG and scalar forms) in cpu.rs / simd.rs.
+  SQABS/SQNEG and scalar forms) in cpu.rs / simd.rs. (SABA/UABA
+  were listed here in Cycle 20 in error: they accumulate with
+  wrapping arithmetic and never saturate — corrected in Cycle 20.1,
+  which also fixed both backends' accumulation from saturating to
+  wrapping.)
 - **Defect:** DDI0487 requires QC=1 in FPSR once any Advanced SIMD
   saturating operation saturates since QC was last written 0. Bit 27
   is guest-writable via MSR FPSR (mask includes it) but no op sets
@@ -370,7 +374,7 @@ implementation-defined choice within DDI0487's allowances:
   only through MRS FPSR after saturating ops.
 - **Fix direction:** interpreter: OR FPSR.QC in each saturating arm
   when the clamp engages. Translator: per-arm saturation detection
-  (compare-based, as in the SABA/UABA arms) OR-ing QC into
+  (compare-based, as in the SQXTN clamp arms) OR-ing QC into
   state.fpsr directly.
 
 ## SD-23: translator software-fallback FMA can double-round huge finite operands

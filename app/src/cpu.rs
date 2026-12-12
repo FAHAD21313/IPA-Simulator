@@ -1987,16 +1987,15 @@ impl Interpreter {
                             u64::try_from((sx(x) - sx(y)).unsigned_abs()).unwrap_or(u64::MAX)
                         }
                         (0b01110, true) => x.abs_diff(y),
-                        // SABA: saturating signed accumulate of the diff.
+                        // SABA: wrapping (non-saturating) signed
+                        // accumulate of |x-y| at element width.
                         (0b01111, false) => {
-                            let temp = (sx(x) - sx(y)).abs();
-                            let max = (1i128 << (esize - 1)) - 1;
-                            (sx(d) + temp).min(max) as u64
+                            let temp = (sx(x) - sx(y)).unsigned_abs();
+                            (sx(d) + temp as i128) as u64 & (mask128 as u64)
                         }
-                        // UABA: saturating unsigned accumulate.
-                        (0b01111, true) => {
-                            ((d as u128 + x.abs_diff(y) as u128).min(mask128)) as u64
-                        }
+                        // UABA: wrapping unsigned accumulate (no
+                        // saturation, no QC; see SABA note).
+                        (0b01111, true) => d.wrapping_add(x.abs_diff(y)) & (mask128 as u64),
                         (0b10110, false) => {
                             let v = (sx(x) * sx(y)) << 1;
                             sat_s(v >> esize)
@@ -5739,7 +5738,7 @@ mod tests {
         ]);
         interp.vec_regs[1] = p16([0x7F, 0x80, 100, 200, 0, 100, 1, 1, 0, 0, 0, 0, 0, 0, 0, 0]);
         interp.vec_regs[4] = p16([100, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]);
-        interp.vec_regs[5] = p16([200, 10, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]);
+        interp.vec_regs[5] = p16([200, 10, 250, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]);
         let _ = interp.run_trace(10000);
         assert_eq!(
             interp.vec_regs[2],
@@ -5749,13 +5748,15 @@ mod tests {
             interp.vec_regs[3],
             p16([1, 1, 28, 190, 0, 0, 254, 0, 0, 0, 0, 0, 0, 0, 0, 0])
         );
+        // SABA/UABA wrap (Cycle 20.1): 100+255 -> 99; 0+255 -> 255;
+        // UABA lane2: (250+28) mod 256 = 22.
         assert_eq!(
             interp.vec_regs[4],
-            p16([127, 127, 127, 66, 0, 0, 2, 0, 0, 0, 0, 0, 0, 0, 0, 0])
+            p16([99, 255, 228, 66, 0, 0, 2, 0, 0, 0, 0, 0, 0, 0, 0, 0])
         );
         assert_eq!(
             interp.vec_regs[5],
-            p16([201, 11, 28, 190, 0, 0, 254, 0, 0, 0, 0, 0, 0, 0, 0, 0])
+            p16([201, 11, 22, 190, 0, 0, 254, 0, 0, 0, 0, 0, 0, 0, 0, 0])
         );
     }
 
