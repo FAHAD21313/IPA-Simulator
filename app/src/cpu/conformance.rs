@@ -207,6 +207,9 @@ fn check_golden(backend: &str, observed: &dyn Fn(&Value) -> String) {
         let finding = c["finding"].as_str().unwrap_or("?");
         let expected = c["expected"].as_str().unwrap();
         let obs = observed(c);
+        if std::env::var_os("CONFORMANCE_DEBUG").is_some() {
+            eprintln!("golden/{backend}/{id}: observed={obs} expected={expected}");
+        }
         let pass = obs == expected;
         let known_fail = expected_failures.get(id).is_some();
         if pass == known_fail {
@@ -306,6 +309,23 @@ fn conformance_divergences_replay() {
         if kind != "SAME" {
             divergent.insert(format!("{w:08x}:{trial}"));
         }
+    }
+    if std::env::var_os("CONFORMANCE_UPDATE_REGISTRY").is_some() {
+        // Development maintenance mode: rewrite the baseline keys
+        // and panic-word list in expected_failures.json from this
+        // replay. Never set in CI.
+        let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("tests/conformance/expected_failures.json");
+        let mut reg: Value =
+            serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
+        let mut keys: Vec<String> = divergent.into_iter().collect();
+        keys.sort();
+        reg["divergences_baseline_keys"] = serde_json::json!(keys);
+        panics.sort();
+        reg["divergences_interp_panic_words"] = serde_json::json!(panics);
+        std::fs::write(&path, serde_json::to_string_pretty(&reg).unwrap() + "\n").unwrap();
+        eprintln!("registry divergences updated: {} keys", keys.len());
+        return;
     }
     assert_eq!(
         divergent,

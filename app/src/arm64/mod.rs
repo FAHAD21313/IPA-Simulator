@@ -363,6 +363,37 @@ pub enum Decoded {
         bit11: u32,
         rd: u8,
     },
+    /// Advanced SIMD shift by immediate (vector/scalar):
+    /// immh bits22:19, immb bits18:16, opcode bits15:11,
+    /// bit10 = 1. Element size/shift derive from immh:immb.
+    SimdShiftImm {
+        q: bool,
+        u: bool,
+        scalar: bool,
+        immh: u32,
+        immb: u32,
+        opcode: u32,
+        rn: u8,
+        rd: u8,
+    },
+    /// Advanced SIMD by indexed element (vector/scalar): raw
+    /// fields size bits23:22, L bit21, M bit20, Rm-low bits19:16,
+    /// opcode bits15:12, H bit11. Index/Rm-high-bit derivation is
+    /// family-specific (integer vs FP, element size) and lives in
+    /// the lowering helpers.
+    SimdByElem {
+        q: bool,
+        u: bool,
+        scalar: bool,
+        size: u32,
+        l: u32,
+        m: u32,
+        rm_lo: u32,
+        opcode: u32,
+        h: u32,
+        rn: u8,
+        rd: u8,
+    },
     SimdLogical {
         q: bool,
         u: u32,
@@ -947,9 +978,14 @@ pub fn decode(word: u32) -> Result<Decoded, DecodeError> {
         });
     }
 
-    // Advanced SIMD modified immediate (MOVI/MVNI/FMOV vector):
-    // 0 Q op 01111 ... (template bits28-24 = 01111).
-    if word >> 31 == 0 && word >> 24 & 0x1F == 0x0F {
+    // Advanced SIMD modified immediate (MOVI/MVNI/ORR/BIC/FMOV vector):
+    // 0 Q op 01111 00000 (bits28:19 = 0111100000) abc cmode o2 1 defgh.
+    // Cycle 23 ISA-01: the previous guard (bits28:24 only) also
+    // captured shift-by-immediate (bits28:23 = 011110) and
+    // by-indexed-element (bit10 = 0) encodings, executing them as
+    // MOVI/MVNI. The full template requires bits23:19 = 00000 and
+    // bit10 = 1.
+    if word >> 31 == 0 && (word >> 19) & 0x3FF == 0b0111100000 && word >> 10 & 1 == 1 {
         let cmode = (word >> 12) & 0xF;
         if cmode == 0b1111 && (word >> 19) & 0x3F != 0b100000 {
             return Err(DecodeError::Reserved {
@@ -966,6 +1002,56 @@ pub fn decode(word: u32) -> Result<Decoded, DecodeError> {
             bit11: (word >> 11) & 1,
             rd,
         });
+    }
+
+    // Advanced SIMD shift by immediate (vector/scalar):
+    // 0 Q U 011110 immh immb opcode(15:11) 1 Rn Rd, immh != 0000.
+    // Scalar forms have bits31:30 = 01 and bit28 = 1.
+    {
+        let scalar = word >> 28 & 1 == 1;
+        if word >> 31 == 0
+            && (word >> 23) & 0x3F == 0b011110
+            && word >> 10 & 1 == 1
+            && (word >> 19) & 0xF != 0
+            && (!scalar || word >> 30 & 1 == 1)
+        {
+            return Ok(Decoded::SimdShiftImm {
+                q: word >> 30 & 1 == 1,
+                u: word >> 29 & 1 == 1,
+                scalar,
+                immh: (word >> 19) & 0xF,
+                immb: (word >> 16) & 0x7,
+                opcode: (word >> 11) & 0x1F,
+                rn,
+                rd,
+            });
+        }
+    }
+
+    // Advanced SIMD by indexed element (vector/scalar):
+    // 0 Q U 01111 size L M Rm-lo opcode(15:12) H 0 Rn Rd.
+    // Scalar forms have bits31:30 = 01 and bit28 = 1.
+    {
+        let scalar = word >> 28 & 1 == 1;
+        if word >> 31 == 0
+            && (word >> 24) & 0x1F == 0x0F
+            && word >> 10 & 1 == 0
+            && (!scalar || word >> 30 & 1 == 1)
+        {
+            return Ok(Decoded::SimdByElem {
+                q: word >> 30 & 1 == 1,
+                u: word >> 29 & 1 == 1,
+                scalar,
+                size: (word >> 22) & 0x3,
+                l: (word >> 21) & 1,
+                m: (word >> 20) & 1,
+                rm_lo: (word >> 16) & 0xF,
+                opcode: (word >> 12) & 0xF,
+                h: (word >> 11) & 1,
+                rn,
+                rd,
+            });
+        }
     }
 
     // ZIP/UZP/TRN permute: U=0, bits28:24=01110, bit21=0,
@@ -2056,20 +2142,29 @@ mod tests {
 
     /// Cycle 23 Phase A (ISA-08): every word the independent oracle
     /// (LLVM 18 + Arm MRS tables) calls unallocated must be rejected
-    /// by `decode`. The accepted set must match the tracked baseline
-    /// list exactly - improvements shrink it via registry updates,
-    /// regressions grow it and fail here.
+    /// by `decode`. The accepted set is tracked against a derived
+    /// baseline file (initially the audit TSV; the audit dataset
+    /// itself is never modified). `CONFORMANCE_UPDATE_REGISTRY=1`
+    /// regenerates the derived baseline + registry count after a
+    /// reviewed decoder change (never set in CI).
     #[test]
     fn conformance_decode_rejects_unallocated() {
         let all = include_str!("../../tests/conformance/unallocated_all.txt");
-        let accepted_tsv =
-            include_str!("../../tests/conformance/unallocated_accepted_by_decoder.tsv");
-        let baseline: std::collections::HashSet<u32> = accepted_tsv
-            .lines()
-            .skip(1)
-            .filter(|l| !l.trim().is_empty())
-            .map(|l| u32::from_str_radix(l.split('\t').next().unwrap().trim(), 16).unwrap())
-            .collect();
+        let conf_dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/conformance");
+        let derived_path = conf_dir.join("decode_accepted_current.tsv");
+        let parse_tsv = |text: &str| -> std::collections::HashSet<u32> {
+            text.lines()
+                .filter(|l| !l.trim().is_empty() && !l.starts_with("word\t"))
+                .map(|l| u32::from_str_radix(l.split('\t').next().unwrap().trim(), 16).unwrap())
+                .collect()
+        };
+        let baseline: std::collections::HashSet<u32> = if derived_path.exists() {
+            parse_tsv(&std::fs::read_to_string(&derived_path).unwrap())
+        } else {
+            parse_tsv(include_str!(
+                "../../tests/conformance/unallocated_accepted_by_decoder.tsv"
+            ))
+        };
         let mut accepted: std::collections::HashSet<u32> = std::collections::HashSet::new();
         for line in all.lines().filter(|l| !l.trim().is_empty()) {
             let w = u32::from_str_radix(line.trim(), 16).unwrap();
@@ -2077,10 +2172,31 @@ mod tests {
                 accepted.insert(w);
             }
         }
+        if std::env::var_os("CONFORMANCE_UPDATE_REGISTRY").is_some() {
+            let mut words: Vec<u32> = accepted.iter().copied().collect();
+            words.sort_unstable();
+            let body = words
+                .iter()
+                .map(|w| format!("{w:08x}"))
+                .collect::<Vec<_>>()
+                .join("\n");
+            std::fs::write(&derived_path, body + "\n").unwrap();
+            let reg_path = conf_dir.join("expected_failures.json");
+            let mut reg: serde_json::Value =
+                serde_json::from_str(&std::fs::read_to_string(&reg_path).unwrap()).unwrap();
+            reg["decode_unallocated_accepted_baseline"] = serde_json::json!(words.len());
+            std::fs::write(
+                &reg_path,
+                serde_json::to_string_pretty(&reg).unwrap() + "\n",
+            )
+            .unwrap();
+            eprintln!("ISA-08 derived baseline updated: {} accepted", words.len());
+            return;
+        }
         assert_eq!(
             accepted,
             baseline,
-            "ISA-08 accepted-set drift: newly accepted={:?} newly rejected={:?} — update expected_failures.json",
+            "ISA-08 accepted-set drift: newly accepted={:?} newly rejected={:?} — regenerate derived baseline via CONFORMANCE_UPDATE_REGISTRY=1 after review",
             accepted.difference(&baseline).take(10).collect::<Vec<_>>(),
             baseline.difference(&accepted).take(10).collect::<Vec<_>>()
         );

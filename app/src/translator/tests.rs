@@ -798,7 +798,7 @@ fn simd_fp_three_same_and_modimm() {
     let fadd =
         (1u32 << 30) | (0b01110 << 24) | (1 << 21) | (1 << 16) | (0b11010 << 11) | (1 << 10) | 2;
     // movi v3.4s, 0x11 : cmode=1110 byte replicate imm8=0x11: 0 Q 0 01111 00000 abc 1110 0 defgh rd: op bit29=0, imm8=0x11: abc=0, defgh=0x11=10001
-    let movi = (1u32 << 30) | (0b01111 << 24) | (0b1110 << 12) | (0x11 << 5) | 3;
+    let movi = (1u32 << 30) | (0b01111 << 24) | (0b1110 << 12) | (1 << 10) | (0x11 << 5) | 3;
     let words = [fadd, movi, synth::ret()];
     let mut st = GuestState::default();
     let packf = |a: f32, b: f32, c: f32, d: f32| -> u128 {
@@ -980,7 +980,7 @@ fn exclusive_ldxr_stxr_refcount_loop() {
 fn simd_modimm_does_not_stale_register_cache() {
     // mov x9, addr; movi v0,0 (clobbers rax temp); ldr x0,[x9] must
     // reload x9 from guest state, not forward a stale rax value.
-    let movi = (1u32 << 30) | (0b01111 << 24) | (0b1110 << 12);
+    let movi = (1u32 << 30) | (0b01111 << 24) | (0b1110 << 12) | (1 << 10);
     let words2 = [
         synth::adrp(9, 0),
         synth::add_sub_imm(true, false, false, 0x40, false, 9, 9),

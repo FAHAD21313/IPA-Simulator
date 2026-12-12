@@ -82,7 +82,20 @@ pub(super) fn load_staged_lane(
         buf.shift_imm(ShiftOp::Shr, dst, shift as u8, OpSize::Q);
     }
     if esize < 64 {
-        buf.alu_imm(AluOp::And, dst, ((1u64 << esize) - 1) as i64, OpSize::Q);
+        let mask = (1u64 << esize) - 1;
+        if mask <= i32::MAX as u64 {
+            buf.alu_imm(AluOp::And, dst, mask as i64, OpSize::Q);
+        } else {
+            // Cycle 23: imm32-sign-extended AND with 0xFFFFFFFF
+            // would be a no-op mask; materialize via a scratch reg
+            // that is neither the staged pair nor dst.
+            let scratch = [Reg::R10, Reg::R11, Reg::R8, Reg::R9]
+                .into_iter()
+                .find(|&r| r != pair.0 && r != pair.1 && r != dst)
+                .unwrap_or(Reg::R10);
+            buf.mov_imm(scratch, mask as i64, OpSize::Q);
+            buf.alu_reg(AluOp::And, Operand::Reg(dst), scratch, OpSize::Q);
+        }
     }
 }
 
@@ -410,9 +423,11 @@ pub(super) fn lower_simd_three_same(
                 store_lane(buf, rd, off, esize, Reg::Rdx);
             }
             (0b01000, _) => {
-                // SSHL (u=0) / USHL (u=1): shift amount from rm lane (signed).
+                // SSHL (u=0) / USHL (u=1): shift amount is the signed
+                // LOW BYTE of the rm lane (Cycle 23 INT-03), not the
+                // full element sign-extended.
                 load_lane(buf, Reg::Rax, rn, off, esize);
-                load_lane_sx(buf, Reg::Rcx, rm, off, esize);
+                load_lane_sx(buf, Reg::Rcx, rm, off, 8);
                 emit_shift_by_lane(buf, ctx, esize, wop, !u);
                 store_lane(buf, rd, off, esize, Reg::Rax);
             }
@@ -425,8 +440,9 @@ pub(super) fn lower_simd_three_same(
             }
         }
     }
-    if scalar {
-        zero_v_range(buf, rd, esize / 8);
+    // Cycle 23 ISA-05: Q=0 vector results also zero the upper half.
+    if width_bits < 128 {
+        zero_v_range(buf, rd, width_bits / 8);
     }
     Ok(())
 }
@@ -594,8 +610,8 @@ pub(super) fn lower_simd_fp_three_same(
             buf.mark_label(store_label);
             store_lane(buf, rd, off, fesize, Reg::Rax);
         }
-        if scalar {
-            zero_v_range(buf, rd, access);
+        if width_bits < 128 {
+            zero_v_range(buf, rd, width_bits / 8);
         }
         return Ok(());
     }
@@ -715,8 +731,8 @@ pub(super) fn lower_simd_fp_three_same(
         }
         store_fp_lane(buf, rd, off, Reg::Rax, access);
     }
-    if scalar {
-        zero_v_range(buf, rd, access);
+    if width_bits < 128 {
+        zero_v_range(buf, rd, width_bits / 8);
     }
     Ok(())
 }
@@ -944,7 +960,7 @@ pub(super) fn lower_simd_misc(
             let minv: i64 = if esize >= 64 {
                 i64::MIN
             } else {
-                -(1i64 << (esize - 1))
+                -1i64 << (esize - 1)
             };
             let maxv: i64 = if esize >= 64 {
                 i64::MAX
@@ -1212,8 +1228,8 @@ pub(super) fn lower_simd_misc(
                 buf.fp_arith(0xF2, 0x51, Reg::Rax, Operand::Reg(Reg::Rax));
                 store_fp_lane(buf, rd, lane * 8, Reg::Rax, 8);
             }
-            if scalar {
-                zero_v_range(buf, rd, 8);
+            if width_bits < 128 {
+                zero_v_range(buf, rd, width_bits / 8);
             }
         }
         0b011100 | 0b011101 if size >= 2 => {
@@ -1235,8 +1251,8 @@ pub(super) fn lower_simd_misc(
                 }
                 store_fp_lane(buf, rd, lane * 8, Reg::Rcx, 8);
             }
-            if scalar {
-                zero_v_range(buf, rd, 8);
+            if width_bits < 128 {
+                zero_v_range(buf, rd, width_bits / 8);
             }
         }
         0b011000..=0b011111 => {
@@ -1263,8 +1279,8 @@ pub(super) fn lower_simd_misc(
                             emit_ucvtf64(buf, ctx, ftype);
                             store_fp_lane(buf, rd, lane * 8, Reg::Rax, 8);
                         }
-                        if scalar {
-                            zero_v_range(buf, rd, 8);
+                        if width_bits < 128 {
+                            zero_v_range(buf, rd, width_bits / 8);
                         }
                         return Ok(());
                     }
@@ -1371,8 +1387,8 @@ pub(super) fn lower_simd_misc(
                     }
                 }
             }
-            if scalar {
-                zero_v_range(buf, rd, fesize / 8);
+            if width_bits < 128 {
+                zero_v_range(buf, rd, width_bits / 8);
             }
         }
         0b001100..=0b001111 => {
@@ -1425,11 +1441,566 @@ pub(super) fn lower_simd_misc(
                     }
                 }
             }
-            if scalar {
-                zero_v_range(buf, rd, 8);
+            if width_bits < 128 {
+                zero_v_range(buf, rd, width_bits / 8);
             }
         }
         _ => return Err(unsupported("SIMD misc op6 not in slice yet")),
+    }
+    Ok(())
+}
+
+/// Clamp rax (signed) to the esize signed range. No-op for esize=64.
+fn clamp_signed_lane(buf: &mut CodeBuffer, esize: u32) {
+    if esize >= 64 {
+        return;
+    }
+    let max_pos = (1i64 << (esize - 1)) - 1;
+    let min_pos = -((1i64) << (esize - 1));
+    buf.mov_imm(Reg::Rcx, max_pos, OpSize::Q);
+    buf.alu_reg(AluOp::Cmp, Operand::Reg(Reg::Rax), Reg::Rcx, OpSize::Q);
+    buf.cmovcc(Cc::G, Reg::Rax, Reg::Rcx);
+    buf.mov_imm(Reg::Rcx, min_pos, OpSize::Q);
+    buf.alu_reg(AluOp::Cmp, Operand::Reg(Reg::Rax), Reg::Rcx, OpSize::Q);
+    buf.cmovcc(Cc::L, Reg::Rax, Reg::Rcx);
+}
+
+/// Clamp rax (unsigned) to [0, 2^esize-1]. No-op for esize=64.
+fn clamp_unsigned_lane(buf: &mut CodeBuffer, esize: u32) {
+    if esize >= 64 {
+        return;
+    }
+    let max_u = ((1u64 << esize) - 1) as i64;
+    buf.mov_imm(Reg::Rcx, max_u, OpSize::Q);
+    buf.alu_reg(AluOp::Cmp, Operand::Reg(Reg::Rax), Reg::Rcx, OpSize::Q);
+    buf.cmovcc(Cc::A, Reg::Rax, Reg::Rcx);
+}
+
+/// Advanced SIMD shift by immediate (Cycle 23 ISA-01). Element size
+/// and shift derive from immh:immb: esize is the smallest power of
+/// two >= 8 with t < 2*esize (t = immh:immb); right shifts use
+/// shift = 2*esize - t, left/long shifts use shift = t - esize.
+#[allow(clippy::too_many_arguments)]
+pub(super) fn lower_simd_shift_imm(
+    buf: &mut CodeBuffer,
+    ctx: &mut LowerCtx,
+    pc: u64,
+    q: bool,
+    u: bool,
+    scalar: bool,
+    immh: u32,
+    immb: u32,
+    opcode: u32,
+    rn: u8,
+    rd: u8,
+) -> Result<(), TranslateError> {
+    let unsupported = |what: &'static str| TranslateError::Unsupported { pc, word: 0, what };
+    let t: u32 = (immh << 3) | immb;
+    let mut esize: u32 = 8;
+    while t >= 2 * esize {
+        esize *= 2;
+    }
+    let op5 = opcode;
+    // Stage the source register (alias-safe for Rd==Rn accumulators).
+    load_v128(buf, Reg::R8, Reg::R9, rn);
+
+    // --- Narrowing group (SHRN/RSHRN/SQSHRN/SQRD?SHRN/UQSHRN/UQR?SHRN) ---
+    if matches!(op5, 0b10000..=0b10011) {
+        if scalar {
+            return Err(unsupported("scalar narrowing shift-immediate"));
+        }
+        if immh >= 8 {
+            return Err(unsupported("narrowing immh[3] set"));
+        }
+        // esize here is the DESTINATION element size (t in [e,2e)).
+        let (signed, rounding, saturate) = match (op5, u) {
+            (0b10000, false) => (true, false, false), // SHRN
+            (0b10001, false) => (true, true, false),  // RSHRN
+            (0b10010, false) => (true, false, true),  // SQSHRN
+            (0b10011, false) => (true, true, true),   // SQRSHRN
+            (0b10010, true) => (false, false, true),  // UQSHRN
+            (0b10011, true) => (false, true, true),   // UQRSHRN
+            _ => return Err(unsupported("narrowing opcode/U form")),
+        };
+        let shift = 2 * esize - t;
+        let src_esize = esize * 2;
+        let dest_lanes = 64 / esize;
+        let part_off = if q { 8 } else { 0 };
+        for i in 0..dest_lanes {
+            let src_off = part_off + i * (src_esize / 8);
+            if signed {
+                load_staged_lane_sx(buf, Reg::Rax, (Reg::R8, Reg::R9), src_off, src_esize);
+            } else {
+                load_staged_lane(buf, Reg::Rax, (Reg::R8, Reg::R9), src_off, src_esize);
+            }
+            if rounding && shift > 0 {
+                buf.alu_imm(AluOp::Add, Reg::Rax, 1i64 << (shift - 1), OpSize::Q);
+            }
+            if shift >= 64 {
+                if signed {
+                    buf.shift_imm(ShiftOp::Sar, Reg::Rax, 63, OpSize::Q);
+                } else {
+                    buf.alu_reg(AluOp::Xor, Operand::Reg(Reg::Rax), Reg::Rax, OpSize::Q);
+                }
+            } else if signed {
+                buf.shift_imm(ShiftOp::Sar, Reg::Rax, shift as u8, OpSize::Q);
+            } else {
+                buf.shift_imm(ShiftOp::Shr, Reg::Rax, shift as u8, OpSize::Q);
+            }
+            if saturate {
+                if signed {
+                    clamp_signed_lane(buf, esize);
+                } else {
+                    clamp_unsigned_lane(buf, esize);
+                }
+            }
+            store_lane(buf, rd, i * (esize / 8), esize, Reg::Rax);
+        }
+        zero_v_range(buf, rd, 8);
+        return Ok(());
+    }
+
+    // --- Long group (SSHLL/USHLL) ---
+    if op5 == 0b10100 {
+        if scalar {
+            return Err(unsupported("scalar long shift-immediate"));
+        }
+        let dest_esize = esize * 2;
+        // Long forms always write a 128-bit destination; Q selects
+        // which 64-bit source half (like narrowing part).
+        let width_bits: u32 = 128;
+        let lanes = width_bits / dest_esize;
+        let shift = t - esize;
+        let part_off = if q { 8 } else { 0 };
+        for lane in 0..lanes {
+            let src_off = part_off + lane * (esize / 8);
+            if u {
+                load_staged_lane(buf, Reg::Rax, (Reg::R8, Reg::R9), src_off, esize);
+            } else {
+                load_staged_lane_sx(buf, Reg::Rax, (Reg::R8, Reg::R9), src_off, esize);
+            }
+            if shift > 0 {
+                buf.shift_imm(ShiftOp::Shl, Reg::Rax, shift as u8, OpSize::Q);
+            }
+            store_lane(buf, rd, lane * (dest_esize / 8), dest_esize, Reg::Rax);
+        }
+        if width_bits < 128 {
+            zero_v_range(buf, rd, width_bits / 8);
+        }
+        return Ok(());
+    }
+
+    // --- Right-shift group (bits15:14 = 00) ---
+    if op5 >> 2 == 0 {
+        let o1 = (op5 >> 1) & 1 == 1;
+        let o0 = op5 & 1 == 1;
+        let signed = !u;
+        let rounding = o1;
+        let accum = o0;
+        let shift = 2 * esize - t;
+        let width_bits: u32 = if scalar {
+            esize
+        } else if q {
+            128
+        } else {
+            64
+        };
+        let lanes = width_bits / esize;
+        for lane in 0..lanes {
+            let off = lane * (esize / 8);
+            if signed {
+                load_staged_lane_sx(buf, Reg::Rax, (Reg::R8, Reg::R9), off, esize);
+            } else {
+                load_staged_lane(buf, Reg::Rax, (Reg::R8, Reg::R9), off, esize);
+            }
+            if rounding && shift > 0 && shift < 64 {
+                buf.alu_imm(AluOp::Add, Reg::Rax, 1i64 << (shift - 1), OpSize::Q);
+            }
+            if shift >= 64 {
+                // Rounding shift >= esize yields 0; plain signed
+                // overshift sign-fills, unsigned yields 0.
+                if signed && !rounding {
+                    buf.shift_imm(ShiftOp::Sar, Reg::Rax, 63, OpSize::Q);
+                } else {
+                    buf.alu_reg(AluOp::Xor, Operand::Reg(Reg::Rax), Reg::Rax, OpSize::Q);
+                }
+            } else if signed {
+                buf.shift_imm(ShiftOp::Sar, Reg::Rax, shift as u8, OpSize::Q);
+            } else {
+                buf.shift_imm(ShiftOp::Shr, Reg::Rax, shift as u8, OpSize::Q);
+            }
+            if accum {
+                if signed {
+                    load_lane_sx(buf, Reg::Rcx, rd, off, esize);
+                } else {
+                    load_lane(buf, Reg::Rcx, rd, off, esize);
+                }
+                buf.alu_reg(AluOp::Add, Operand::Reg(Reg::Rcx), Reg::Rax, op_size(esize));
+                buf.mov_reg(Reg::Rax, Operand::Reg(Reg::Rcx), OpSize::Q);
+                // Lanes above esize in the host register are
+                // discarded by store_lane's esize-byte store.
+            }
+            store_lane(buf, rd, off, esize, Reg::Rax);
+        }
+        if width_bits < 128 {
+            zero_v_range(buf, rd, width_bits / 8);
+        }
+        return Ok(());
+    }
+
+    // --- SRI / SLI / SHL / saturating-left ---
+    let width_bits: u32 = if scalar {
+        esize
+    } else if q {
+        128
+    } else {
+        64
+    };
+    let lanes = width_bits / esize;
+    match op5 {
+        0b01000 => {
+            // SRI (U=1): result = (dest & ~mask) | (src >> shift),
+            // mask = Ones(esize) >> shift.
+            if !u {
+                return Err(unsupported("SRI requires U=1"));
+            }
+            let shift = 2 * esize - t;
+            let mask: u64 = if shift >= 64 {
+                0
+            } else if esize >= 64 {
+                u64::MAX >> shift
+            } else {
+                (((1u128 << esize) - 1) >> shift) as u64
+            };
+            for lane in 0..lanes {
+                let off = lane * (esize / 8);
+                load_lane(buf, Reg::Rcx, rd, off, esize);
+                load_staged_lane(buf, Reg::Rax, (Reg::R8, Reg::R9), off, esize);
+                if shift >= 64 {
+                    buf.alu_reg(AluOp::Xor, Operand::Reg(Reg::Rax), Reg::Rax, OpSize::Q);
+                } else if shift > 0 {
+                    buf.shift_imm(ShiftOp::Shr, Reg::Rax, shift as u8, OpSize::Q);
+                }
+                buf.mov_imm(Reg::Rdx, mask as i64, OpSize::Q);
+                buf.alu_imm(AluOp::Xor, Reg::Rdx, -1, OpSize::Q);
+                buf.alu_reg(AluOp::And, Operand::Reg(Reg::Rcx), Reg::Rdx, OpSize::Q);
+                buf.alu_reg(AluOp::Or, Operand::Reg(Reg::Rcx), Reg::Rax, OpSize::Q);
+                store_lane(buf, rd, off, esize, Reg::Rcx);
+            }
+        }
+        0b01010 if !u => {
+            // SHL: left shift by t - esize.
+            let shift = t - esize;
+            for lane in 0..lanes {
+                let off = lane * (esize / 8);
+                load_staged_lane(buf, Reg::Rax, (Reg::R8, Reg::R9), off, esize);
+                if shift > 0 {
+                    buf.shift_imm(ShiftOp::Shl, Reg::Rax, shift as u8, OpSize::Q);
+                }
+                store_lane(buf, rd, off, esize, Reg::Rax);
+            }
+        }
+        0b01010 => {
+            // SLI (U=1): result = (dest & ~mask) | (src << shift),
+            // mask = Ones(esize) << shift.
+            let shift = t - esize;
+            let mask: u64 = if esize >= 64 {
+                u64::MAX << shift
+            } else {
+                ((((1u128 << esize) - 1) << shift) & ((1u128 << esize) - 1)) as u64
+            };
+            for lane in 0..lanes {
+                let off = lane * (esize / 8);
+                load_lane(buf, Reg::Rcx, rd, off, esize);
+                load_staged_lane(buf, Reg::Rax, (Reg::R8, Reg::R9), off, esize);
+                if shift > 0 {
+                    buf.shift_imm(ShiftOp::Shl, Reg::Rax, shift as u8, OpSize::Q);
+                }
+                buf.mov_imm(Reg::Rdx, mask as i64, OpSize::Q);
+                buf.alu_imm(AluOp::Xor, Reg::Rdx, -1, OpSize::Q);
+                buf.alu_reg(AluOp::And, Operand::Reg(Reg::Rcx), Reg::Rdx, OpSize::Q);
+                buf.mov_imm(Reg::Rdx, mask as i64, OpSize::Q);
+                buf.alu_reg(AluOp::And, Operand::Reg(Reg::Rax), Reg::Rdx, OpSize::Q);
+                buf.alu_reg(AluOp::Or, Operand::Reg(Reg::Rcx), Reg::Rax, OpSize::Q);
+                store_lane(buf, rd, off, esize, Reg::Rcx);
+            }
+        }
+        0b01110 | 0b01100 => {
+            // Saturating left shift: SQSHL (u=0,01110), UQSHL (u=1,01110),
+            // SQSHLU (u=1,01100). Input signed except UQSHL unsigned.
+            let signed_in = !(u && op5 == 0b01110);
+            let signed_out = !u;
+            if op5 == 0b01100 && !u {
+                return Err(unsupported("SQSHLU requires U=1"));
+            }
+            let shift = t - esize;
+            for lane in 0..lanes {
+                let off = lane * (esize / 8);
+                if signed_in {
+                    load_staged_lane_sx(buf, Reg::Rax, (Reg::R8, Reg::R9), off, esize);
+                } else {
+                    load_staged_lane(buf, Reg::Rax, (Reg::R8, Reg::R9), off, esize);
+                }
+                if esize >= 64 {
+                    // Pre-shift saturation bounds (host-side constants).
+                    let done = ctx.fresh_label();
+                    let setmax = ctx.fresh_label();
+                    let setmin = ctx.fresh_label();
+                    if signed_out {
+                        let hi = i64::MAX >> shift;
+                        let lo = i64::MIN >> shift;
+                        buf.mov_imm(Reg::Rcx, hi, OpSize::Q);
+                        buf.alu_reg(AluOp::Cmp, Operand::Reg(Reg::Rax), Reg::Rcx, OpSize::Q);
+                        buf.jcc_label(Cc::G, setmax);
+                        buf.mov_imm(Reg::Rcx, lo, OpSize::Q);
+                        buf.alu_reg(AluOp::Cmp, Operand::Reg(Reg::Rax), Reg::Rcx, OpSize::Q);
+                        buf.jcc_label(Cc::L, setmin);
+                        if shift > 0 {
+                            buf.shift_imm(ShiftOp::Shl, Reg::Rax, shift as u8, OpSize::Q);
+                        }
+                        buf.jmp_label(done);
+                        buf.mark_label(setmax);
+                        buf.mov_imm(Reg::Rax, i64::MAX, OpSize::Q);
+                        buf.jmp_label(done);
+                        buf.mark_label(setmin);
+                        buf.mov_imm(Reg::Rax, i64::MIN, OpSize::Q);
+                        buf.mark_label(done);
+                    } else {
+                        // Unsigned out: SQSHLU (signed input) maps
+                        // negatives to 0 before the bound check;
+                        // UQSHL (unsigned input) skips that step.
+                        if signed_in {
+                            let notneg = ctx.fresh_label();
+                            buf.test_reg(Operand::Reg(Reg::Rax), Reg::Rax, OpSize::Q);
+                            buf.jcc_label(Cc::Ns, notneg);
+                            buf.alu_reg(AluOp::Xor, Operand::Reg(Reg::Rax), Reg::Rax, OpSize::Q);
+                            buf.jmp_label(done);
+                            buf.mark_label(notneg);
+                        }
+                        let hi = u64::MAX >> shift;
+                        buf.mov_imm(Reg::Rcx, hi as i64, OpSize::Q);
+                        buf.alu_reg(AluOp::Cmp, Operand::Reg(Reg::Rax), Reg::Rcx, OpSize::Q);
+                        buf.jcc_label(Cc::A, setmax);
+                        if shift > 0 {
+                            buf.shift_imm(ShiftOp::Shl, Reg::Rax, shift as u8, OpSize::Q);
+                        }
+                        buf.jmp_label(done);
+                        buf.mark_label(setmax);
+                        buf.mov_imm(Reg::Rax, -1, OpSize::Q);
+                        buf.mark_label(done);
+                    }
+                } else {
+                    if shift > 0 {
+                        buf.shift_imm(ShiftOp::Shl, Reg::Rax, shift as u8, OpSize::Q);
+                    }
+                    if signed_out {
+                        clamp_signed_lane(buf, esize);
+                    } else if signed_in {
+                        // SQSHLU: clamp to [0, 2^e-1] unsigned.
+                        let notneg = ctx.fresh_label();
+                        let done = ctx.fresh_label();
+                        buf.test_reg(Operand::Reg(Reg::Rax), Reg::Rax, OpSize::Q);
+                        buf.jcc_label(Cc::Ns, notneg);
+                        buf.alu_reg(AluOp::Xor, Operand::Reg(Reg::Rax), Reg::Rax, OpSize::Q);
+                        buf.jmp_label(done);
+                        buf.mark_label(notneg);
+                        clamp_unsigned_lane(buf, esize);
+                        buf.mark_label(done);
+                    } else {
+                        clamp_unsigned_lane(buf, esize);
+                    }
+                }
+                store_lane(buf, rd, off, esize, Reg::Rax);
+            }
+        }
+        _ => {
+            return Err(unsupported("SIMD shift-immediate opcode not in slice"));
+        }
+    }
+    if width_bits < 128 {
+        zero_v_range(buf, rd, width_bits / 8);
+    }
+    Ok(())
+}
+
+/// Advanced SIMD by indexed element (Cycle 23 ISA-01). Integer
+/// forms (MUL/MLA/MLS, long SMULL/UMULL/SMLAL/UMLAL/SMLSL/UMLSL,
+/// SQDMULH/SQRDMULH) and FP forms (FMUL/FMULX/FMLA/FMLS at S/D
+/// element sizes) are lowered; half-precision FP by-element and
+/// dot-product forms stop explicitly as unsupported.
+#[allow(clippy::too_many_arguments)]
+pub(super) fn lower_simd_by_elem(
+    buf: &mut CodeBuffer,
+    ctx: &mut LowerCtx,
+    pc: u64,
+    q: bool,
+    u: bool,
+    scalar: bool,
+    size: u32,
+    l: u32,
+    m: u32,
+    rm_lo: u32,
+    opcode: u32,
+    h: u32,
+    rn: u8,
+    rd: u8,
+) -> Result<(), TranslateError> {
+    let unsupported = |what: &'static str| TranslateError::Unsupported { pc, word: 0, what };
+    // FP S/D forms carry the bit23 marker (size >= 2) AND FP
+    // opcodes (FMUL/FMULX = 1001, FMLA/FMLS = x001 with U=0);
+    // integer size=10 forms (MUL=1000 etc.) share size>=2 and
+    // must not be routed here.
+    let is_fp_sd = size >= 2 && (opcode == 0b1001 || ((opcode & 0b1101) == 0b0001 && !u));
+    if is_fp_sd {
+        // FP single/double: bit23=1 marker, sz = size&1.
+        // S: index=(H:L), Rmhi=M. D: index=H, L must be 0.
+        let is_d = size & 1 == 1;
+        let (index, rm): (u32, u8) = if is_d {
+            if l != 0 {
+                return Err(unsupported("FP by-element D index L!=0"));
+            }
+            (h, ((m << 4) | rm_lo) as u8)
+        } else {
+            (((h << 1) | l), ((m << 4) | rm_lo) as u8)
+        };
+        let fesize: u32 = if is_d { 64 } else { 32 };
+        let ftype: u32 = if is_d { 1 } else { 0 };
+        let p: u8 = if is_d { 0xF2 } else { 0xF3 };
+        let access = fesize / 8;
+        let width_bits: u32 = if scalar {
+            fesize
+        } else if q {
+            128
+        } else {
+            64
+        };
+        let lanes = width_bits / fesize;
+        // Stage the indexed element in xmm1 (Rcx) before any store,
+        // so Rd==Rm aliasing cannot corrupt it.
+        load_fp_lane(buf, Reg::Rcx, rm, index * access, ftype);
+        for lane in 0..lanes {
+            let off = lane * access;
+            load_fp_lane(buf, Reg::Rax, rn, off, ftype);
+            match (opcode, u) {
+                (0b1001, _) => {
+                    // FMUL / FMULX (mul; FTZ differences are the
+                    // documented SD-19 limitation).
+                    buf.fp_arith(p, 0x59, Reg::Rax, Operand::Reg(Reg::Rcx));
+                }
+                (0b0001, false) | (0b0101, false) => {
+                    // FMLA / FMLS: acc = Rd lane.
+                    load_fp_lane(buf, Reg::Rdx, rd, off, ftype);
+                    if opcode == 0b0101 {
+                        emit_sign_xor(buf, Reg::Rax, Reg::R8, Reg::R9, ftype);
+                    }
+                    emit_fused_scalar(buf, ctx, is_d);
+                }
+                _ => return Err(unsupported("FP by-element opcode not in slice")),
+            }
+            store_fp_lane(buf, rd, off, Reg::Rax, access);
+        }
+        if width_bits < 128 {
+            zero_v_range(buf, rd, width_bits / 8);
+        }
+        return Ok(());
+    }
+    if size == 0 {
+        // Half-precision FP by-element and 8-bit integer forms
+        // (size=00): explicit unsupported in this slice.
+        return Err(unsupported("by-element size=0 form not in slice"));
+    }
+    // Integer forms. size=01 (16-bit): index=(H:L:M), Rmhi=0.
+    // size=10 (32-bit): index=(H:L), Rmhi=M. Size=11 scalar
+    // integer by-element is not in this slice.
+    let (index, rm): (u32, u8) = match size {
+        1 => (((h << 2) | (l << 1) | m), rm_lo as u8),
+        2 => (((h << 1) | l), ((m << 4) | rm_lo) as u8),
+        _ => return Err(unsupported("integer by-element size not in slice")),
+    };
+    let esize: u32 = 8 << size;
+    let is_long = matches!((opcode, u), (0b1010, _) | (0b0010, _) | (0b0110, _));
+    let dest_esize = if is_long { esize * 2 } else { esize };
+    if is_long && scalar {
+        return Err(unsupported("scalar long by-element"));
+    }
+    let width_bits: u32 = if scalar {
+        dest_esize
+    } else if q {
+        128
+    } else {
+        64
+    };
+    let lanes = width_bits / dest_esize;
+    let signed_long = !u;
+    // Stage the indexed element (sign-extended for long/signed
+    // forms and SQDMULH family, zero-extended otherwise).
+    let elem_signed = is_long && signed_long || matches!(opcode, 0b1100 | 0b1101);
+    if elem_signed {
+        load_lane_sx(buf, Reg::Rcx, rm, index * (esize / 8), esize);
+    } else {
+        load_lane(buf, Reg::Rcx, rm, index * (esize / 8), esize);
+    }
+    load_v128(buf, Reg::R10, Reg::R11, rn);
+    for lane in 0..lanes {
+        let src_off = lane * (esize / 8);
+        let dst_off = lane * (dest_esize / 8);
+        let src_signed = (is_long && signed_long) || matches!(opcode, 0b1100 | 0b1101);
+        if src_signed {
+            load_staged_lane_sx(buf, Reg::Rax, (Reg::R10, Reg::R11), src_off, esize);
+        } else {
+            load_staged_lane(buf, Reg::Rax, (Reg::R10, Reg::R11), src_off, esize);
+        }
+        match (opcode, u) {
+            (0b1000, false) => {
+                // MUL (low half of product).
+                buf.imul_reg(Reg::Rax, Reg::Rcx, op_size(esize));
+            }
+            (0b0000, true) => {
+                // MLA: acc += Rn * elem.
+                load_lane(buf, Reg::Rdx, rd, dst_off, esize);
+                buf.imul_reg(Reg::Rax, Reg::Rcx, op_size(esize));
+                buf.alu_reg(AluOp::Add, Operand::Reg(Reg::Rax), Reg::Rdx, op_size(esize));
+            }
+            (0b0100, true) => {
+                // MLS: acc -= Rn * elem.
+                load_lane(buf, Reg::Rdx, rd, dst_off, esize);
+                buf.imul_reg(Reg::Rax, Reg::Rcx, op_size(esize));
+                buf.alu_reg(AluOp::Sub, Operand::Reg(Reg::Rdx), Reg::Rax, op_size(esize));
+                buf.mov_reg(Reg::Rax, Operand::Reg(Reg::Rdx), OpSize::Q);
+            }
+            (0b1010, _) => {
+                // SMULL / UMULL (long).
+                buf.imul_reg(Reg::Rax, Reg::Rcx, OpSize::Q);
+            }
+            (0b0010, _) => {
+                // SMLAL / UMLAL (long accumulate).
+                load_lane(buf, Reg::Rdx, rd, dst_off, dest_esize);
+                buf.imul_reg(Reg::Rax, Reg::Rcx, OpSize::Q);
+                buf.alu_reg(AluOp::Add, Operand::Reg(Reg::Rax), Reg::Rdx, OpSize::Q);
+            }
+            (0b0110, _) => {
+                // SMLSL / UMLSL (long subtract-accumulate).
+                load_lane(buf, Reg::Rdx, rd, dst_off, dest_esize);
+                buf.imul_reg(Reg::Rax, Reg::Rcx, OpSize::Q);
+                buf.alu_reg(AluOp::Sub, Operand::Reg(Reg::Rdx), Reg::Rax, OpSize::Q);
+                buf.mov_reg(Reg::Rax, Operand::Reg(Reg::Rdx), OpSize::Q);
+            }
+            (0b1100, false) | (0b1101, false) => {
+                // SQDMULH / SQRDMULH: saturating doubling mul high.
+                buf.imul_reg(Reg::Rax, Reg::Rcx, OpSize::Q);
+                buf.shift_imm(ShiftOp::Shl, Reg::Rax, 1, OpSize::Q);
+                if opcode == 0b1101 {
+                    buf.alu_imm(AluOp::Add, Reg::Rax, 1i64 << (esize - 1), OpSize::Q);
+                }
+                buf.shift_imm(ShiftOp::Sar, Reg::Rax, esize as u8, OpSize::Q);
+                clamp_signed_lane(buf, esize);
+            }
+            _ => return Err(unsupported("integer by-element opcode not in slice")),
+        }
+        store_lane(buf, rd, dst_off, dest_esize, Reg::Rax);
+    }
+    if width_bits < 128 {
+        zero_v_range(buf, rd, width_bits / 8);
     }
     Ok(())
 }

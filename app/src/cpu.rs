@@ -1115,10 +1115,414 @@ impl Interpreter {
             return self.scalar_io_fp(word, cur, size, opc, rt, addr);
         }
 
-        // Advanced SIMD modified immediate (MOVI/MVNI vector).
-        if word >> 31 == 0 && word >> 24 & 0x1F == 0x0F {
+        // Advanced SIMD shift by immediate (Cycle 23 ISA-01):
+        // 0 Q U 011110 immh immb opcode 1 Rn Rd. Mirrors the
+        // decoder's Decoded::SimdShiftImm classes.
+        if word >> 31 == 0
+            && (word >> 23) & 0x3F == 0b011110
+            && word >> 10 & 1 == 1
+            && (word >> 19) & 0xF != 0
+            && ((word >> 28) & 1 == 0 || word >> 30 & 1 == 1)
+        {
             let q = word >> 30 & 1 == 1;
-            let op = word >> 23 & 1;
+            let u = word >> 29 & 1 == 1;
+            let scalar = word >> 28 & 1 == 1;
+            let immh = (word >> 19) & 0xF;
+            let immb = (word >> 16) & 0x7;
+            let opcode = (word >> 11) & 0x1F;
+            let rn = (word >> 5) & 0x1F;
+            let rd = word & 0x1F;
+            let t: u32 = (immh << 3) | immb;
+            let mut esize: u32 = 8;
+            while t >= 2 * esize {
+                esize *= 2;
+            }
+            let src128 = self.vec_regs[rn as usize];
+            let dst128 = self.vec_regs[rd as usize];
+            let emask = |e: u32| -> u128 {
+                if e >= 128 {
+                    u128::MAX
+                } else if e >= 64 {
+                    u64::MAX as u128
+                } else {
+                    (1u128 << e) - 1
+                }
+            };
+            let lane =
+                |v: u128, i: u32, e: u32| -> u64 { ((v >> (i * e)) as u64) & (emask(e) as u64) };
+            let sx = |v: u64, e: u32| -> i128 { crate::isa::sign_extend(v, e) as i128 };
+            let sat_s = |v: i128, e: u32| -> u64 {
+                let max = (1i128 << (e - 1)) - 1;
+                let min = -(1i128 << (e - 1));
+                (v.clamp(min, max) as u64) & (emask(e) as u64)
+            };
+            let sat_u = |v: i128, e: u32| -> u64 {
+                let max = ((1u128 << e) - 1) as i128;
+                (v.clamp(0, max) as u64) & (emask(e) as u64)
+            };
+            let mut out: u128 = 0;
+            // Narrowing group.
+            if matches!(opcode, 0b10000..=0b10011) {
+                if scalar || immh >= 8 {
+                    return Err(Self::unsupported(word, cur));
+                }
+                let (signed, rounding, saturate) = match (opcode, u) {
+                    (0b10000, false) => (true, false, false),
+                    (0b10001, false) => (true, true, false),
+                    (0b10010, false) => (true, false, true),
+                    (0b10011, false) => (true, true, true),
+                    (0b10010, true) => (false, false, true),
+                    (0b10011, true) => (false, true, true),
+                    _ => return Err(Self::unsupported(word, cur)),
+                };
+                let shift = 2 * esize - t;
+                let src_esize = esize * 2;
+                let src = if q { src128 >> 64 } else { src128 };
+                for i in 0..(64 / esize) {
+                    let v = lane(src, i, src_esize);
+                    let r: u64 = if signed {
+                        let mut x = sx(v, src_esize);
+                        if rounding && shift > 0 {
+                            x += 1i128 << (shift - 1);
+                        }
+                        let r = x >> shift;
+                        if saturate {
+                            sat_s(r, esize)
+                        } else {
+                            (r as u64) & (emask(esize) as u64)
+                        }
+                    } else {
+                        let mut x = u128::from(v);
+                        if rounding && shift > 0 {
+                            x += 1u128 << (shift - 1);
+                        }
+                        let r = x >> shift;
+                        if saturate {
+                            sat_u(r as i128, esize)
+                        } else {
+                            (r as u64) & (emask(esize) as u64)
+                        }
+                    };
+                    out |= u128::from(r) << (i * esize);
+                }
+                self.vec_regs[rd as usize] = out;
+                return Ok(());
+            }
+            // Long group.
+            if opcode == 0b10100 {
+                if scalar {
+                    return Err(Self::unsupported(word, cur));
+                }
+                let dest_esize = esize * 2;
+                let lanes = 128 / dest_esize;
+                let shift = t - esize;
+                let src = if q { src128 >> 64 } else { src128 };
+                for i in 0..lanes {
+                    let v = lane(src, i, esize);
+                    let r: u64 = if u {
+                        ((u128::from(v)) << shift) as u64
+                    } else {
+                        ((sx(v, esize) << shift) as u64) & (emask(dest_esize) as u64)
+                    };
+                    out |= u128::from(r & (emask(dest_esize) as u64)) << (i * dest_esize);
+                }
+                self.vec_regs[rd as usize] = out;
+                return Ok(());
+            }
+            let width_bits: u32 = if scalar {
+                esize
+            } else if q {
+                128
+            } else {
+                64
+            };
+            let lanes = width_bits / esize;
+            if opcode >> 2 == 0 {
+                // Right-shift group.
+                let o1 = (opcode >> 1) & 1 == 1;
+                let o0 = opcode & 1 == 1;
+                let signed = !u;
+                let shift = 2 * esize - t;
+                for i in 0..lanes {
+                    let v = lane(src128, i, esize);
+                    let r: u64 = if signed {
+                        let mut x = sx(v, esize);
+                        if o1 && shift > 0 {
+                            x += 1i128 << (shift - 1);
+                        }
+                        let sh = x >> shift;
+                        if o0 {
+                            ((sx(lane(dst128, i, esize), esize) + sh) as u64)
+                                & (emask(esize) as u64)
+                        } else {
+                            (sh as u64) & (emask(esize) as u64)
+                        }
+                    } else {
+                        let mut x = u128::from(v);
+                        if o1 && shift > 0 {
+                            x += 1u128 << (shift - 1);
+                        }
+                        let sh = x >> shift;
+                        if o0 {
+                            ((u128::from(lane(dst128, i, esize)) + sh) as u64)
+                                & (emask(esize) as u64)
+                        } else {
+                            (sh as u64) & (emask(esize) as u64)
+                        }
+                    };
+                    out |= u128::from(r) << (i * esize);
+                }
+            } else {
+                match opcode {
+                    0b01000 => {
+                        // SRI.
+                        if !u {
+                            return Err(Self::unsupported(word, cur));
+                        }
+                        let shift = 2 * esize - t;
+                        let mask: u128 = emask(esize) >> shift;
+                        for i in 0..lanes {
+                            let s = u128::from(lane(src128, i, esize)) >> shift;
+                            let d = u128::from(lane(dst128, i, esize));
+                            let r = (d & !mask) | s;
+                            out |= (r & emask(esize)) << (i * esize);
+                        }
+                    }
+                    0b01010 if !u => {
+                        // SHL.
+                        let shift = t - esize;
+                        for i in 0..lanes {
+                            let v = lane(src128, i, esize);
+                            let r = ((u128::from(v)) << shift) as u64;
+                            out |= u128::from(r & (emask(esize) as u64)) << (i * esize);
+                        }
+                    }
+                    0b01010 => {
+                        // SLI.
+                        let shift = t - esize;
+                        let mask: u128 = (emask(esize) << shift) & emask(esize);
+                        for i in 0..lanes {
+                            let s = (u128::from(lane(src128, i, esize)) << shift) & emask(esize);
+                            let d = u128::from(lane(dst128, i, esize));
+                            let r = (d & !mask) | s;
+                            out |= (r & emask(esize)) << (i * esize);
+                        }
+                    }
+                    0b01110 | 0b01100 => {
+                        // Saturating left shifts.
+                        let signed_in = !(u && opcode == 0b01110);
+                        let signed_out = !u;
+                        if opcode == 0b01100 && !u {
+                            return Err(Self::unsupported(word, cur));
+                        }
+                        let shift = t - esize;
+                        for i in 0..lanes {
+                            let v = lane(src128, i, esize);
+                            let r: u64 = if signed_out {
+                                sat_s(sx(v, esize) << shift, esize)
+                            } else if signed_in {
+                                sat_u(sx(v, esize) << shift, esize)
+                            } else {
+                                let x = (u128::from(v)) << shift;
+                                if x > emask(esize) {
+                                    emask(esize) as u64
+                                } else {
+                                    x as u64
+                                }
+                            };
+                            out |= u128::from(r & (emask(esize) as u64)) << (i * esize);
+                        }
+                    }
+                    _ => return Err(Self::unsupported(word, cur)),
+                }
+            }
+            self.vec_regs[rd as usize] = out;
+            return Ok(());
+        }
+
+        // Advanced SIMD by indexed element (Cycle 23 ISA-01).
+        if word >> 31 == 0
+            && (word >> 24) & 0x1F == 0x0F
+            && word >> 10 & 1 == 0
+            && ((word >> 28) & 1 == 0 || word >> 30 & 1 == 1)
+        {
+            let q = word >> 30 & 1 == 1;
+            let u = word >> 29 & 1 == 1;
+            let scalar = word >> 28 & 1 == 1;
+            let size = (word >> 22) & 0x3;
+            let l = (word >> 21) & 1;
+            let m = (word >> 20) & 1;
+            let rm_lo = (word >> 16) & 0xF;
+            let opcode = (word >> 12) & 0xF;
+            let h = (word >> 11) & 1;
+            let rn = (word >> 5) & 0x1F;
+            let rd = word & 0x1F;
+            let is_fp_sd = size >= 2 && (opcode == 0b1001 || ((opcode & 0b1101) == 0b0001 && !u));
+            let src128 = self.vec_regs[rn as usize];
+            let dst128 = self.vec_regs[rd as usize];
+            let emask = |e: u32| -> u128 {
+                if e >= 64 {
+                    u64::MAX as u128
+                } else {
+                    (1u128 << e) - 1
+                }
+            };
+            let lane =
+                |v: u128, i: u32, e: u32| -> u64 { ((v >> (i * e)) as u64) & (emask(e) as u64) };
+            let sx = |v: u64, e: u32| -> i128 { crate::isa::sign_extend(v, e) as i128 };
+            if is_fp_sd {
+                let is_d = size & 1 == 1;
+                let (index, rm): (u32, u32) = if is_d {
+                    if l != 0 {
+                        return Err(Self::unsupported(word, cur));
+                    }
+                    (h, (m << 4) | rm_lo)
+                } else {
+                    (((h << 1) | l), ((m << 4) | rm_lo))
+                };
+                let fesize: u32 = if is_d { 64 } else { 32 };
+                let rm128 = self.vec_regs[rm as usize];
+                let elem_bits = lane(rm128, index, fesize);
+                let elem: f64 = if is_d {
+                    f64::from_bits(elem_bits)
+                } else {
+                    f64::from(f32::from_bits(elem_bits as u32))
+                };
+                let width_bits: u32 = if scalar {
+                    fesize
+                } else if q {
+                    128
+                } else {
+                    64
+                };
+                let lanes = width_bits / fesize;
+                let mut out: u128 = 0;
+                for i in 0..lanes {
+                    let xbits = lane(src128, i, fesize);
+                    let x: f64 = if is_d {
+                        f64::from_bits(xbits)
+                    } else {
+                        f64::from(f32::from_bits(xbits as u32))
+                    };
+                    let r: f64 = match (opcode, u) {
+                        (0b1001, _) => x * elem,
+                        (0b0001, false) | (0b0101, false) => {
+                            let dbits = lane(dst128, i, fesize);
+                            let d: f64 = if is_d {
+                                f64::from_bits(dbits)
+                            } else {
+                                f64::from(f32::from_bits(dbits as u32))
+                            };
+                            if opcode == 0b0001 {
+                                x.mul_add(elem, d)
+                            } else {
+                                (-x).mul_add(elem, d)
+                            }
+                        }
+                        _ => return Err(Self::unsupported(word, cur)),
+                    };
+                    let bits = if is_d {
+                        u128::from(r.to_bits())
+                    } else {
+                        u128::from((r as f32).to_bits())
+                    };
+                    out |= (bits & emask(fesize)) << (i * fesize);
+                }
+                self.vec_regs[rd as usize] = out;
+                return Ok(());
+            }
+            if size == 0 {
+                return Err(Self::unsupported(word, cur));
+            }
+            let (index, rm): (u32, u32) = match size {
+                1 => (((h << 2) | (l << 1) | m), rm_lo),
+                2 => (((h << 1) | l), ((m << 4) | rm_lo)),
+                _ => return Err(Self::unsupported(word, cur)),
+            };
+            let esize: u32 = 8 << size;
+            let is_long = matches!((opcode, u), (0b1010, _) | (0b0010, _) | (0b0110, _));
+            if is_long && scalar {
+                return Err(Self::unsupported(word, cur));
+            }
+            let dest_esize = if is_long { esize * 2 } else { esize };
+            let width_bits: u32 = if scalar {
+                dest_esize
+            } else if q {
+                128
+            } else {
+                64
+            };
+            let lanes = width_bits / dest_esize;
+            let rm128 = self.vec_regs[rm as usize];
+            let elem = lane(rm128, index, esize);
+            let signed_long = is_long && !u;
+            let sat_s = |v: i128, e: u32| -> u64 {
+                let max = (1i128 << (e - 1)) - 1;
+                let min = -(1i128 << (e - 1));
+                (v.clamp(min, max) as u64) & (emask(e) as u64)
+            };
+            let mut out: u128 = 0;
+            for i in 0..lanes {
+                let v = lane(src128, i, esize);
+                let r: u64 = match (opcode, u) {
+                    (0b1000, false) => v.wrapping_mul(elem) & (emask(esize) as u64),
+                    (0b0000, true) => {
+                        (lane(dst128, i, esize).wrapping_add(v.wrapping_mul(elem)))
+                            & (emask(esize) as u64)
+                    }
+                    (0b0100, true) => {
+                        (lane(dst128, i, esize).wrapping_sub(v.wrapping_mul(elem)))
+                            & (emask(esize) as u64)
+                    }
+                    (0b1010, _) => {
+                        let p: i128 = if signed_long {
+                            sx(v, esize) * sx(elem, esize)
+                        } else {
+                            (u128::from(v) * u128::from(elem)) as i128
+                        };
+                        (p as u64) & (emask(dest_esize) as u64)
+                    }
+                    (0b0010, _) => {
+                        let acc = lane(dst128, i, dest_esize);
+                        if signed_long {
+                            ((sx(acc, dest_esize) + sx(v, esize) * sx(elem, esize)) as u64)
+                                & (emask(dest_esize) as u64)
+                        } else {
+                            (acc.wrapping_add(v.wrapping_mul(elem))) & (emask(dest_esize) as u64)
+                        }
+                    }
+                    (0b0110, _) => {
+                        let acc = lane(dst128, i, dest_esize);
+                        if signed_long {
+                            ((sx(acc, dest_esize) - sx(v, esize) * sx(elem, esize)) as u64)
+                                & (emask(dest_esize) as u64)
+                        } else {
+                            (acc.wrapping_sub(v.wrapping_mul(elem))) & (emask(dest_esize) as u64)
+                        }
+                    }
+                    (0b1100, false) | (0b1101, false) => {
+                        let prod = (sx(v, esize) * sx(elem, esize)) << 1;
+                        let prod = if opcode == 0b1101 {
+                            prod + (1i128 << (esize - 1))
+                        } else {
+                            prod
+                        };
+                        sat_s(prod >> esize, esize)
+                    }
+                    _ => return Err(Self::unsupported(word, cur)),
+                };
+                out |= u128::from(r & (emask(dest_esize) as u64)) << (i * dest_esize);
+            }
+            self.vec_regs[rd as usize] = out;
+            return Ok(());
+        }
+
+        // Advanced SIMD modified immediate (MOVI/MVNI/ORR/BIC/FMOV
+        // vector). Full template: bits28:19 = 0111100000, bit10=1
+        // (Cycle 23 ISA-01/ISA-04: op is bit29, not bit23).
+        if word >> 31 == 0 && (word >> 19) & 0x3FF == 0b0111100000 && word >> 10 & 1 == 1 {
+            let q = word >> 30 & 1 == 1;
+            let op = word >> 29 & 1;
             let cmode = (word >> 12) & 0xF;
             if cmode == 0b1111 {
                 // FMOV (vector, immediate): bits24-19 == 100000;
@@ -1153,11 +1557,22 @@ impl Interpreter {
             }
             let imm8_raw = (((word >> 16) & 0x7) << 5) | ((word >> 5) & 0x1F);
             let rd = word & 0x1F;
-            // AdvSIMDExpandImm(op, cmode, imm8): spec-exact
-            // expansion incl. cmode=1110/op=1 per-bit 64-bit form
-            // and post-expansion MVNI inversion.
-            let value: u128 = {
+            // AdvSIMDExpandImm raw expansion (Cycle 23 ISA-02/03/04).
+            // cmode even: MOVI/MVNI overwrite (MVNI inverts the lane
+            // except the cmode=1110/op=1 per-bit form); cmode odd:
+            // ORR (op=0) dest |= expanded, BIC (op=1) dest &= ~expanded.
+            let expanded: u128 = {
                 let (lane_bits, lane_val) = crate::isa::expand_simd_imm(op, cmode, imm8_raw);
+                let lane_val: u64 = if cmode & 1 == 0 && op == 1 && cmode != 0b1110 {
+                    let mask = if lane_bits >= 64 {
+                        u64::MAX
+                    } else {
+                        (1u64 << lane_bits) - 1
+                    };
+                    !lane_val & mask
+                } else {
+                    lane_val
+                };
                 let lane_val = u128::from(lane_val);
                 let mut v: u128 = 0;
                 let mut s = 0;
@@ -1166,6 +1581,16 @@ impl Interpreter {
                     s += lane_bits;
                 }
                 v
+            };
+            let value: u128 = if cmode & 1 == 1 {
+                let dest = self.vec_regs[rd as usize];
+                if op == 0 {
+                    dest | expanded
+                } else {
+                    dest & !expanded
+                }
+            } else {
+                expanded
             };
             self.vec_regs[rd as usize] = if q {
                 value
@@ -2073,7 +2498,7 @@ impl Interpreter {
                             sat_s((v + (1i128 << (esize - 1))) >> esize)
                         }
                         (0b01000, false) => {
-                            let amt = sx(y).clamp(-128, 127);
+                            let amt = i32::from(y as u8 as i8).clamp(-127, 127);
                             if amt >= 0 {
                                 (sx(x) << amt) as u64
                             } else {
@@ -2081,7 +2506,7 @@ impl Interpreter {
                             }
                         }
                         (0b01000, true) => {
-                            let amt = sx(y).clamp(-128, 127);
+                            let amt = i32::from(y as u8 as i8).clamp(-127, 127);
                             if amt >= 0 {
                                 ((x as u128) << amt) as u64
                             } else {
@@ -2089,7 +2514,7 @@ impl Interpreter {
                             }
                         }
                         (0b01010, false) => {
-                            let amt = sx(y).clamp(-128, 127);
+                            let amt = i32::from(y as u8 as i8).clamp(-127, 127);
                             if amt >= 0 {
                                 let add = if amt == 0 { 0 } else { 1i128 << (amt - 1) };
                                 ((sx(x) + add) >> amt) as u64
@@ -2098,7 +2523,7 @@ impl Interpreter {
                             }
                         }
                         (0b01010, true) => {
-                            let amt = sx(y).clamp(-128, 127);
+                            let amt = i32::from(y as u8 as i8).clamp(-127, 127);
                             if amt >= 0 {
                                 let add = if amt == 0 { 0u128 } else { 1u128 << (amt - 1) };
                                 (((x as u128) + add) >> amt) as u64
@@ -2107,7 +2532,7 @@ impl Interpreter {
                             }
                         }
                         (0b01001, false) => {
-                            let amt = sx(y).clamp(-128, 127);
+                            let amt = i32::from(y as u8 as i8).clamp(-127, 127);
                             if amt >= 0 {
                                 sat_s(sx(x) << amt)
                             } else {
@@ -2115,7 +2540,7 @@ impl Interpreter {
                             }
                         }
                         (0b01001, true) => {
-                            let amt = sx(y).clamp(-128, 127);
+                            let amt = i32::from(y as u8 as i8).clamp(-127, 127);
                             if amt >= 0 {
                                 sat_u((x as i128) << amt)
                             } else {
@@ -2123,7 +2548,7 @@ impl Interpreter {
                             }
                         }
                         (0b01011, false) => {
-                            let amt = sx(y).clamp(-128, 127);
+                            let amt = i32::from(y as u8 as i8).clamp(-127, 127);
                             if amt >= 0 {
                                 let add = if amt == 0 { 0 } else { 1i128 << (amt - 1) };
                                 sat_s((sx(x) + add) >> amt)
@@ -2132,7 +2557,7 @@ impl Interpreter {
                             }
                         }
                         (0b01011, true) => {
-                            let amt = sx(y).clamp(-128, 127);
+                            let amt = i32::from(y as u8 as i8).clamp(-127, 127);
                             if amt >= 0 {
                                 let add = if amt == 0 { 0 } else { 1i128 << (amt - 1) };
                                 sat_u(((x as i128) + add) >> amt)

@@ -102,19 +102,22 @@ pub fn decode_bit_masks(n: bool, immr: u32, imms: u32, datasize: u32) -> Option<
     )
 }
 
-/// `AdvSIMDExpandImm(op, cmode, imm8)`: returns
-/// (element_bits, lane_value) for MOVI/MVNI modified immediates
-/// (cmode != 0b1111, which is FMOV). Per ARM ARM:
-/// - cmode=1110, op=1 (64-bit form): each imm8 bit expands to a
-///   full byte (bit b -> 0xFF at byte b).
-/// - cmode=1110, op=0 (8-bit form): lane_bits=8, value=imm8.
-/// - cmode=0xx0: 32-bit shifted: imm8 << (8*(cmode>>1)).
-/// - cmode=10x0: 16-bit shifted: imm8 << (8*((cmode>>1)&1)).
-/// - cmode=110x: 32-bit shifting ones: (1 << (8+8*(cmode&1))) - 1.
-/// - op=1 (MVNI) inverts the expanded lane value within its
-///   element width (except the cmode=1110/op=1 64-bit form,
-///   whose expansion already encodes the immediate).
+/// `AdvSIMDExpandImm(op, cmode, imm8)`: returns the RAW expansion
+/// (element_bits, lane_value) per the ARM specification table
+/// (Cycle 23 ISA-03 correction):
+/// - cmode[3:1]=000: (8, imm8)
+/// - 001: (16, imm8<<8); 010: (32, imm8<<16); 011: (32, imm8<<24)
+/// - 100: (16, imm8); 101: (16, imm8<<8)
+/// - 110: (32, cmode<0>=0 ? (imm8<<8)|0xFF : (imm8<<16)|0xFFFF)
+///   (MSL move-and-set-lower forms)
+/// - 111, cmode<0>=0: op=0 -> (8, imm8) byte replicate;
+///   op=1 -> (64, per-bit byte expansion: bit b -> 0xFF at byte b)
+///
+/// cmode=1111 is FMOV and must be handled by callers before this.
+/// MVNI inversion is NOT applied here (callers invert for the
+/// cmode-even/op=1 forms; ORR/BIC use the raw expansion).
 pub fn expand_simd_imm(op: u32, cmode: u32, imm8: u32) -> (u32, u64) {
+    let imm8 = u64::from(imm8 & 0xFF);
     if cmode == 0b1110 && op == 1 {
         let mut v: u64 = 0;
         for b in 0..8u32 {
@@ -124,26 +127,21 @@ pub fn expand_simd_imm(op: u32, cmode: u32, imm8: u32) -> (u32, u64) {
         }
         return (64, v);
     }
-    let (lane_bits, raw): (u32, u64) = match cmode {
-        0b1110 => (8, u64::from(imm8 & 0xFF)),
-        _ if cmode == 0b1000 || cmode == 0b1010 => {
-            (16, u64::from(imm8 & 0xFF) << (((cmode >> 1) & 1) * 8))
+    match cmode >> 1 {
+        0b000 => (8, imm8),
+        0b001 => (16, imm8 << 8),
+        0b010 => (32, imm8 << 16),
+        0b011 => (32, imm8 << 24),
+        0b100 => (16, imm8),
+        0b101 => (16, imm8 << 8),
+        0b110 => {
+            if cmode & 1 == 0 {
+                (32, (imm8 << 8) | 0xFF)
+            } else {
+                (32, (imm8 << 16) | 0xFFFF)
+            }
         }
-        0b1100 | 0b1101 => {
-            let n = 8 + (cmode & 1) * 8;
-            (32, (1u64 << n) - 1)
-        }
-        _ => (32, u64::from(imm8 & 0xFF) << (((cmode >> 1) & 7) * 8)),
-    };
-    if op == 1 {
-        let mask = if lane_bits >= 64 {
-            u64::MAX
-        } else {
-            (1u64 << lane_bits) - 1
-        };
-        (lane_bits, !raw & mask)
-    } else {
-        (lane_bits, raw)
+        _ => (8, imm8), // 111 with cmode<0>=0, op=0
     }
 }
 

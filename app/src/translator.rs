@@ -580,6 +580,8 @@ fn translate_instr(
         Decoded::SimdCopy { .. }
             | Decoded::SimdModImm { .. }
             | Decoded::SimdLogical { .. }
+            | Decoded::SimdShiftImm { .. }
+            | Decoded::SimdByElem { .. }
             | Decoded::SimdThreeSame { .. }
             | Decoded::SimdMisc { .. }
             | Decoded::SimdCmpZero { .. }
@@ -1767,10 +1769,27 @@ fn translate_instr(
                 }
                 v
             } else {
-                // AdvSIMDExpandImm(op, cmode, imm8): spec-exact
-                // expansion incl. cmode=1110/op=1 per-bit 64-bit
-                // form and post-expansion MVNI inversion.
+                // AdvSIMDExpandImm raw expansion (Cycle 23 ISA-02/03).
+                // Instruction selection by cmode<0>/op (bit29):
+                // cmode even: MOVI (op=0) overwrite / MVNI (op=1)
+                // overwrite with per-lane inversion (except the
+                // cmode=1110/op=1 per-bit form, whose expansion
+                // already encodes the immediate); cmode odd:
+                // ORR (op=0) dest |= expanded / BIC (op=1)
+                // dest &= ~expanded - the destination is READ
+                // (previous code overwrote it like MOVI: ISA-02).
                 let (lane_bits, lane_val) = crate::isa::expand_simd_imm(op, cmode, imm8);
+                let is_write = cmode & 1 == 0;
+                let lane_val: u64 = if is_write && op == 1 && cmode != 0b1110 {
+                    let mask = if lane_bits >= 64 {
+                        u64::MAX
+                    } else {
+                        (1u64 << lane_bits) - 1
+                    };
+                    !lane_val & mask
+                } else {
+                    lane_val
+                };
                 let lane_val = u128::from(lane_val);
                 let mut v: u128 = 0;
                 let mut s = 0;
@@ -1785,18 +1804,43 @@ fn translate_instr(
             } else {
                 value & 0xFFFF_FFFF_FFFF_FFFF
             };
-            buf.mov_imm(Reg::Rax, value as u64 as i64, OpSize::Q);
-            buf.mov_to(
-                Operand::Mem(Mem::new(STATE, v_disp(rd))),
-                Reg::Rax,
-                OpSize::Q,
-            );
-            buf.mov_imm(Reg::Rax, (value >> 64) as u64 as i64, OpSize::Q);
-            buf.mov_to(
-                Operand::Mem(Mem::new(STATE, v_disp(rd) + 8)),
-                Reg::Rax,
-                OpSize::Q,
-            );
+            if cmode != 0b1111 && cmode & 1 == 1 {
+                // ORR (op=0) / BIC (op=1): read-modify-write dest.
+                load_v128(buf, Reg::R8, Reg::R9, rd);
+                buf.mov_imm(Reg::Rax, value as u64 as i64, OpSize::Q);
+                buf.mov_imm(Reg::Rcx, (value >> 64) as u64 as i64, OpSize::Q);
+                if op == 0 {
+                    buf.alu_reg(AluOp::Or, Operand::Reg(Reg::R8), Reg::Rax, OpSize::Q);
+                    buf.alu_reg(AluOp::Or, Operand::Reg(Reg::R9), Reg::Rcx, OpSize::Q);
+                } else {
+                    buf.alu_imm(AluOp::Xor, Reg::Rax, -1, OpSize::Q);
+                    buf.alu_imm(AluOp::Xor, Reg::Rcx, -1, OpSize::Q);
+                    buf.alu_reg(AluOp::And, Operand::Reg(Reg::R8), Reg::Rax, OpSize::Q);
+                    buf.alu_reg(AluOp::And, Operand::Reg(Reg::R9), Reg::Rcx, OpSize::Q);
+                }
+                if !q {
+                    // Q=0: destination upper half is zeroed (the
+                    // expanded immediate's masked high half is 0,
+                    // but OR/BIC must not preserve stale dest bits).
+                    buf.alu_reg(AluOp::Xor, Operand::Reg(Reg::R9), Reg::R9, OpSize::Q);
+                }
+                store_v128(buf, rd, Reg::R8, Reg::R9);
+                ctx.cache.invalidate_host(Reg::R8);
+                ctx.cache.invalidate_host(Reg::R9);
+            } else {
+                buf.mov_imm(Reg::Rax, value as u64 as i64, OpSize::Q);
+                buf.mov_to(
+                    Operand::Mem(Mem::new(STATE, v_disp(rd))),
+                    Reg::Rax,
+                    OpSize::Q,
+                );
+                buf.mov_imm(Reg::Rax, (value >> 64) as u64 as i64, OpSize::Q);
+                buf.mov_to(
+                    Operand::Mem(Mem::new(STATE, v_disp(rd) + 8)),
+                    Reg::Rax,
+                    OpSize::Q,
+                );
+            }
             Ok(())
         }
         Decoded::SimdLogical {
@@ -1861,6 +1905,31 @@ fn translate_instr(
             rn,
             rd,
         } => lower_simd_three_same(buf, ctx, pc, idx, q, u, scalar, size, opcode, rm, rn, rd),
+        Decoded::SimdShiftImm {
+            q,
+            u,
+            scalar,
+            immh,
+            immb,
+            opcode,
+            rn,
+            rd,
+        } => lower_simd_shift_imm(buf, ctx, pc, q, u, scalar, immh, immb, opcode, rn, rd),
+        Decoded::SimdByElem {
+            q,
+            u,
+            scalar,
+            size,
+            l,
+            m,
+            rm_lo,
+            opcode,
+            h,
+            rn,
+            rd,
+        } => lower_simd_by_elem(
+            buf, ctx, pc, q, u, scalar, size, l, m, rm_lo, opcode, h, rn, rd,
+        ),
         Decoded::SimdPermute {
             q,
             scalar,
