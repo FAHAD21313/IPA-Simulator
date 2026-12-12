@@ -1364,10 +1364,13 @@ impl DynEngine {
             "_setenv" => img.guest_setenv(a, b, c),
             "_unsetenv" => img.guest_unsetenv(a),
             "_malloc_size" => img.malloc_size(a),
-            "_malloc" => img.host_malloc(a),
-            "_calloc" => img.host_calloc(a, b),
-            "_realloc" => img.host_realloc(a, b),
-            "_free" => 0,
+            "_malloc" => img.guest_malloc(a),
+            "_calloc" => img.guest_calloc(a, b),
+            "_realloc" => img.guest_realloc(a, b),
+            "_free" => {
+                img.guest_free(a);
+                0
+            }
             "_memcpy" | "___memcpy_chk" => {
                 img.mem_copy(a, b, c);
                 a
@@ -1676,7 +1679,7 @@ impl DynEngine {
             "_swift_release" => 0,
             "_swift_isUniquelyReferenced_nonNull_native"
             | "_swift_isUniquelyReferenced_nonNull" => img.swift_is_uniquely_referenced(a),
-            "__Znwm" | "__Znam" | "__ZnwmRKSt9nothrow_t" => img.host_malloc(a),
+            "__Znwm" | "__Znam" | "__ZnwmRKSt9nothrow_t" => img.guest_malloc(a),
             // libc++ __shared_weak_count refcount ops. Layout: vptr
             // at +0, shared_owners at +8, weak_owners at +16 (atomic
             // longs). Decrement-only modelling: when weak hits 0 the
@@ -1698,8 +1701,13 @@ impl DynEngine {
                 img.memory.write_u64(a + off, next).ok();
                 0
             }
-            "__ZdlPv" | "__ZdaPv" | "__cxa_atexit" | "___cxa_atexit" | "__cxa_finalize"
-            | "___cxa_finalize" | "_atexit" => 0,
+            "__ZdlPv" | "__ZdaPv" => {
+                img.guest_free(a);
+                0
+            }
+            "__cxa_atexit" | "___cxa_atexit" | "__cxa_finalize" | "___cxa_finalize" | "_atexit" => {
+                0
+            }
             _ => {
                 // libc++ std::string family (pattern-matched in loader).
                 if crate::loader::cpp_string_symbol_known(symbol) {

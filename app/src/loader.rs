@@ -10,6 +10,7 @@ pub mod foundation;
 pub mod graphics;
 pub mod quartz_core;
 pub use graphics::{FlatOp, FlatRect, affine_concat};
+pub mod guest_heap;
 pub mod guest_memory;
 pub mod objc;
 pub mod swift_meta;
@@ -610,10 +611,17 @@ pub struct LoadedImage {
     /// load for translation-time code-source validation.
     pub exec_ranges: Vec<(u64, u64)>,
     pub initializers: Vec<u64>,
-    heap_next: u64,
+    /// Internal runtime bump cursor (Cycle 21: split from the
+    /// guest malloc arena; see `loader/guest_heap.rs`).
+    internal_next: u64,
     executable_name: String,
     argv_array: Option<u64>,
-    heap_end: u64,
+    /// End of the internal bump region.
+    internal_end: u64,
+    /// Guest malloc arena [arena_start, arena_end) (free-list).
+    arena_start: u64,
+    arena_end: u64,
+    arena_ready: bool,
     trampolines: BTreeMap<u64, u64>,
     trampoline_symbols: BTreeMap<u64, BindInfo>,
     island_range: (u64, u64),
@@ -867,11 +875,14 @@ pub fn load_images(
         stub_ranges: macho.stub_range().into_iter().collect(),
         exec_ranges: Vec::new(),
         initializers: Vec::new(),
-        heap_next: align_up(image_top, 16),
+        internal_next: align_up(image_top, 16),
         objc: objc::ObjcState::default(),
         executable_name: exe.to_string(),
         argv_array: None,
-        heap_end: image_top + HEAP_CAPACITY,
+        internal_end: align_up(image_top, 16) + guest_memory::INTERNAL_HEAP_BYTES,
+        arena_start: align_up(image_top, 16) + guest_memory::INTERNAL_HEAP_BYTES,
+        arena_end: image_top + HEAP_CAPACITY,
+        arena_ready: false,
         trampolines: BTreeMap::new(),
         trampoline_symbols: BTreeMap::new(),
         island_range: (0, 0),
@@ -1634,12 +1645,15 @@ fn parse_legacy_rebases(
 
 impl LoadedImage {
     fn alloc(&mut self, size: u64, align: u64) -> Option<u64> {
-        let va = align_up(self.heap_next, align.max(1));
+        // Internal runtime bump allocator (Cycle 21: bounded by
+        // the internal sub-region so runtime objects can never
+        // collide with the guest malloc arena).
+        let va = align_up(self.internal_next, align.max(1));
         let end = va.checked_add(size)?;
-        if end > self.heap_end {
+        if end > self.internal_end {
             return None;
         }
-        self.heap_next = end;
+        self.internal_next = end;
         Some(va)
     }
 
@@ -1945,19 +1959,6 @@ impl LoadedImage {
             return 0;
         };
         self.malloc_sizes.insert(ptr, size);
-        ptr
-    }
-
-    pub fn host_calloc(&mut self, nmemb: u64, size: u64) -> u64 {
-        let Some(total) = nmemb.checked_mul(size) else {
-            return 0;
-        };
-        let ptr = self.host_malloc(total);
-        if ptr != 0 {
-            self.memory
-                .write_bytes(ptr, &vec![0u8; total as usize])
-                .ok();
-        }
         ptr
     }
 
@@ -2467,24 +2468,6 @@ impl LoadedImage {
         }
     }
 
-    pub fn host_realloc(&mut self, ptr: u64, new_size: u64) -> u64 {
-        if ptr == 0 {
-            return self.host_malloc(new_size);
-        }
-        let Some(new_ptr) = self.alloc(new_size.max(16), 8) else {
-            return 0;
-        };
-        let old_size = self.malloc_sizes.get(&ptr).copied().unwrap_or(new_size);
-        let copy = old_size.min(new_size) as usize;
-        if copy > 0
-            && let Ok(bytes) = self.memory.read_bytes(ptr, copy)
-        {
-            self.memory.write_bytes(new_ptr, &bytes).ok();
-        }
-        self.malloc_sizes.insert(new_ptr, new_size.max(16));
-        new_ptr
-    }
-
     /// `CCRandomGenerateBytes(bytes, count)`: fill with bytes from a
     /// deterministic SplitMix64 stream (guest-visible randomness is
     /// not cryptographic here; the API contract — filled buffer and
@@ -2884,6 +2867,8 @@ impl LoadedImage {
     pub fn malloc_size(&self, ptr: u64) -> u64 {
         if ptr == 0 {
             0
+        } else if let Some(cap) = self.guest_malloc_size(ptr) {
+            cap
         } else {
             self.malloc_sizes.get(&ptr).copied().unwrap_or(0)
         }

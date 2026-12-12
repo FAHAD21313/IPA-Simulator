@@ -3957,7 +3957,7 @@ impl CpuBackend for Interpreter {
                                     self.image.locale_preferred_languages()
                                 }
                                 "__tlv_bootstrap" => self.image.tlv_bootstrap(regs[0]),
-                                "_malloc" => Some(self.image.host_malloc(regs[0])),
+                                "_malloc" => Some(self.image.guest_malloc(regs[0])),
                                 "_malloc_size" => Some(self.image.malloc_size(regs[0])),
                                 "_getenv" => Some(self.image.guest_getenv(regs[0])),
                                 "_os_log_create" => Some(self.image.os_log_create()),
@@ -3974,9 +3974,12 @@ impl CpuBackend for Interpreter {
                                 "_dlsym" => Some(self.image.resolve_dlsym(
                                     &self.image.memory.read_cstring(regs[1]).unwrap_or_default(),
                                 )),
-                                "_calloc" => Some(self.image.host_calloc(regs[0], regs[1])),
-                                "_realloc" => Some(self.image.host_realloc(regs[0], regs[1])),
-                                "_free" => Some(0),
+                                "_calloc" => Some(self.image.guest_calloc(regs[0], regs[1])),
+                                "_realloc" => Some(self.image.guest_realloc(regs[0], regs[1])),
+                                "_free" => {
+                                    self.image.guest_free(regs[0]);
+                                    Some(0)
+                                }
                                 "_CCRandomGenerateBytes" => {
                                     Some(self.image.cc_random_generate_bytes(regs[0], regs[1]))
                                 }
@@ -4195,14 +4198,16 @@ impl CpuBackend for Interpreter {
                                 }
                                 "_swift_task_reportUnexpectedExecutor" => Some(0),
                                 "__Znwm" | "__Znam" | "__ZnwmRKSt9nothrow_t" => {
-                                    Some(self.image.host_malloc(regs[0]))
+                                    Some(self.image.guest_malloc(regs[0]))
                                 }
                                 "__ZNSt3__112__next_primeEm" => {
                                     Some(crate::isa::next_prime_u64(regs[0]))
                                 }
-                                "__ZdlPv" | "__ZdaPv" | "__cxa_atexit" | "__cxa_finalize" => {
+                                "__ZdlPv" | "__ZdaPv" => {
+                                    self.image.guest_free(regs[0]);
                                     Some(0)
                                 }
+                                "__cxa_atexit" | "__cxa_finalize" => Some(0),
                                 "_CGColorCreateDeviceRGB"
                                 | "_CGColorCreateGenericRGB"
                                 | "_CGColorCreateSRGB" => {

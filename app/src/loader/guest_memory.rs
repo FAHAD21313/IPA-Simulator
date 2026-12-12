@@ -298,7 +298,13 @@ impl GuestMemory {
     }
 }
 
+/// Total heap VA window inside the span. Cycle 21 splits it into
+/// an internal-runtime bump region (lower part, never freed,
+/// never guest-visible as malloc storage) and the guest malloc
+/// arena (upper part, free-list allocator in `loader/guest_heap.rs`).
 pub const HEAP_CAPACITY: u64 = 16 * 1024 * 1024;
+/// Internal runtime bump-allocator share of the heap window.
+pub const INTERNAL_HEAP_BYTES: u64 = 4 * 1024 * 1024;
 
 /// Reserved VA span for the bind-trampoline island (above the heap,
 /// below any embedded framework images).
