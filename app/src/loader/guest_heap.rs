@@ -34,6 +34,13 @@ fn align16(x: u64) -> u64 {
     x.div_ceil(16) * 16
 }
 
+/// Checked 16-byte alignment for guest sizes (Cycle 23 MEM-05):
+/// guest-controlled sizes near u64::MAX must fail as NULL, never
+/// wrap to a small allocation or panic the host.
+fn align16_checked(x: u64) -> Option<u64> {
+    x.checked_add(15).map(|v| v & !15)
+}
+
 impl LoadedImage {
     fn arena_word(&self, va: u64) -> u64 {
         self.memory.read_u64(va).unwrap_or(0)
@@ -130,7 +137,13 @@ impl LoadedImage {
     /// Returns 0 (NULL) on arena exhaustion.
     pub fn guest_malloc(&mut self, size: u64) -> u64 {
         self.arena_ensure();
-        let need = align16(size.max(16) + HEADER_BYTES);
+        let Some(need) = size
+            .max(16)
+            .checked_add(HEADER_BYTES)
+            .and_then(align16_checked)
+        else {
+            return 0; // size overflow -> NULL (never wrap/panic)
+        };
         let mut link = self.arena_start;
         loop {
             let cur = self.arena_word(link + 8);
@@ -243,7 +256,13 @@ impl LoadedImage {
         };
         let hdr = ptr - HEADER_BYTES;
         let total = self.arena_word(hdr) & !ALLOC_BIT;
-        let need = align16(new_size.max(16) + HEADER_BYTES);
+        let Some(need) = new_size
+            .max(16)
+            .checked_add(HEADER_BYTES)
+            .and_then(align16_checked)
+        else {
+            return 0; // overflow: original block untouched
+        };
         if need <= total {
             let remainder = total - need;
             if remainder >= MIN_BLOCK {
@@ -283,6 +302,41 @@ mod tests {
         )
         .expect("synth macho");
         load_images(&macho, "synth", &[]).expect("load synth")
+    }
+
+    /// MEM-05: guest-controlled huge sizes must return NULL
+    /// (original block preserved on realloc failure), never wrap
+    /// to a small allocation or panic the host in debug builds.
+    #[test]
+    fn guest_heap_size_overflow_returns_null() {
+        let mut img = image();
+        assert_eq!(img.guest_malloc(u64::MAX - 8), 0, "malloc overflow -> NULL");
+        assert_eq!(img.guest_malloc(u64::MAX - 15), 0);
+        assert_eq!(img.guest_malloc(u64::MAX), 0);
+        let p = img.guest_malloc(32);
+        assert_ne!(p, 0);
+        fill(&mut img, p, 32, 0xCD);
+        assert_eq!(
+            img.guest_realloc(p, u64::MAX - 8),
+            0,
+            "realloc overflow -> NULL"
+        );
+        assert!(check(&img, p, 32, 0xCD), "original block untouched");
+        assert!(
+            img.guest_malloc_size(p).is_some(),
+            "original still allocated"
+        );
+        img.guest_free(p);
+        assert_eq!(
+            img.guest_calloc(1 << 32, 1 << 32),
+            0,
+            "calloc product overflow"
+        );
+        assert_eq!(
+            img.guest_calloc(1, u64::MAX - 8),
+            0,
+            "calloc huge -> NULL via malloc"
+        );
     }
 
     fn fill(img: &mut super::super::LoadedImage, ptr: u64, size: u64, byte: u8) {
