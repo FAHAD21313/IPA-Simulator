@@ -1365,6 +1365,59 @@ impl DynEngine {
             "_unsetenv" => img.guest_unsetenv(a),
             "_malloc_size" => img.malloc_size(a),
             "_malloc" => img.guest_malloc(a),
+            // Cycle 21 Darwin memory APIs over the guest bitmap.
+            "_mmap" => match img
+                .memory
+                .guest_mmap(a, b, c as u8, state.x[3], state.x[4] as i64)
+            {
+                Ok(p) => p,
+                Err(code) => {
+                    img.set_errno(u64::from(code));
+                    u64::MAX
+                }
+            },
+            "_munmap" => {
+                if img.memory.munmap_range(a, b) {
+                    0
+                } else {
+                    img.set_errno(22);
+                    u64::MAX
+                }
+            }
+            "_mprotect" => {
+                if img.memory.mprotect_range(a, b, c as u8) {
+                    0
+                } else {
+                    img.set_errno(22);
+                    u64::MAX
+                }
+            }
+            "_vm_allocate" => {
+                // (task, addr*, size*, prot, flags)
+                match img.memory.read_u64(c) {
+                    Ok(size) => match img.memory.guest_vm_allocate(size, state.x[3] as u8) {
+                        Ok((va, rounded)) => {
+                            img.memory.write_u64(b, va).ok();
+                            img.memory.write_u64(c, rounded).ok();
+                            0
+                        }
+                        Err(k) => u64::from(k),
+                    },
+                    Err(_) => 2,
+                }
+            }
+            "_vm_deallocate" => {
+                // (task, addr, size)
+                if img.memory.munmap_range(b, c) { 0 } else { 3 }
+            }
+            "_vm_protect" => {
+                // (task, addr, size, set_max, prot)
+                if img.memory.mprotect_range(b, c, state.x[4] as u8) {
+                    0
+                } else {
+                    2
+                }
+            }
             "_calloc" => img.guest_calloc(a, b),
             "_realloc" => img.guest_realloc(a, b),
             "_free" => {

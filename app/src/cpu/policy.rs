@@ -67,7 +67,7 @@ pub const BRIDGE_FROM_OBJECTIVE_C: &str =
 
 pub const BRIDGE_TO_OBJECTIVE_C: &str = "_$sSS10FoundationE19_bridgeToObjectiveCSo8NSStringCyF";
 
-const IMPLEMENTED_SYMBOLS: [&str; 286] = [
+const IMPLEMENTED_SYMBOLS: [&str; 292] = [
     "_objc_opt_self",
     "_objc_allocWithZone",
     "_objc_alloc",
@@ -125,6 +125,12 @@ const IMPLEMENTED_SYMBOLS: [&str; 286] = [
     "_calloc",
     "_realloc",
     "_free",
+    "_mmap",
+    "_munmap",
+    "_mprotect",
+    "_vm_allocate",
+    "_vm_deallocate",
+    "_vm_protect",
     "_CCRandomGenerateBytes",
     "_write",
     "_CFRunLoopGetMain",

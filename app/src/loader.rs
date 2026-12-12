@@ -866,6 +866,7 @@ pub fn load_images(
             data,
             stack_top,
             stack_floor,
+            stack_limit: stack_floor + guest_memory::MMAP_WINDOW_BYTES,
             protected: Vec::new(),
             protection_frozen: false,
             perm: Vec::new(),
@@ -1186,8 +1187,10 @@ pub fn load_images(
                 .memory
                 .set_range_prot(isl_lo, isl_hi, PROT_R | PROT_X, true);
         }
+        // Stacks live above the mmap window (window pages stay
+        // unmapped until guest_mmap/vm_allocate grants them).
         image.memory.set_range_prot(
-            stack_floor,
+            stack_floor + guest_memory::MMAP_WINDOW_BYTES,
             stack_top + STACK_HEADROOM_BYTES,
             PROT_R | PROT_W,
             true,

@@ -163,6 +163,14 @@ impl LoadedImage {
         cell
     }
 
+    /// Set the current guest thread's errno cell (Darwin shims).
+    pub fn set_errno(&mut self, code: u64) {
+        let cell = self.errno_ptr();
+        if cell != 0 {
+            let _ = self.memory.write_u64(cell, code);
+        }
+    }
+
     /// Handle of the guest thread currently executing.
     #[allow(dead_code)] // exercised by tests; backends track their own handle
     pub fn current_thread(&self) -> u64 {
@@ -189,7 +197,7 @@ impl LoadedImage {
         let top = self.threading.next_thread_stack_top & !0xF;
         let base = top.checked_sub(STACK_SIZE)?;
         let guard_lo = base.checked_sub(crate::loader::guest_memory::GUEST_PAGE)?;
-        if guard_lo < self.memory.stack_floor() {
+        if guard_lo < self.memory.stack_limit() {
             return None;
         }
         self.memory.set_range_prot(

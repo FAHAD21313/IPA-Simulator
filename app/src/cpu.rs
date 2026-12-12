@@ -4002,6 +4002,76 @@ impl CpuBackend for Interpreter {
                                 }
                                 "__tlv_bootstrap" => self.image.tlv_bootstrap(regs[0]),
                                 "_malloc" => Some(self.image.guest_malloc(regs[0])),
+                                "_mmap" => Some(
+                                    match self.image.memory.guest_mmap(
+                                        regs[0],
+                                        regs[1],
+                                        regs[2] as u8,
+                                        regs[3],
+                                        regs[4] as i64,
+                                    ) {
+                                        Ok(p) => p,
+                                        Err(code) => {
+                                            self.image.set_errno(u64::from(code));
+                                            u64::MAX
+                                        }
+                                    },
+                                ),
+                                "_munmap" => {
+                                    Some(if self.image.memory.munmap_range(regs[0], regs[1]) {
+                                        0
+                                    } else {
+                                        self.image.set_errno(22);
+                                        u64::MAX
+                                    })
+                                }
+                                "_mprotect" => Some(
+                                    if self.image.memory.mprotect_range(
+                                        regs[0],
+                                        regs[1],
+                                        regs[2] as u8,
+                                    ) {
+                                        0
+                                    } else {
+                                        self.image.set_errno(22);
+                                        u64::MAX
+                                    },
+                                ),
+                                "_vm_allocate" => Some(match self.image.memory.read_u64(regs[2]) {
+                                    Ok(size) => {
+                                        match self
+                                            .image
+                                            .memory
+                                            .guest_vm_allocate(size, regs[3] as u8)
+                                        {
+                                            Ok((va, rounded)) => {
+                                                self.image.memory.write_u64(regs[1], va).ok();
+                                                self.image.memory.write_u64(regs[2], rounded).ok();
+                                                0
+                                            }
+                                            Err(k) => u64::from(k),
+                                        }
+                                    }
+                                    Err(_) => 2,
+                                }),
+                                "_vm_deallocate" => {
+                                    Some(if self.image.memory.munmap_range(regs[1], regs[2]) {
+                                        0
+                                    } else {
+                                        3
+                                    })
+                                }
+                                "_vm_protect" => Some(
+                                    if self.image.memory.mprotect_range(
+                                        regs[1],
+                                        regs[2],
+                                        regs[4] as u8,
+                                    ) {
+                                        0
+                                    } else {
+                                        2
+                                    },
+                                ),
                                 "_malloc_size" => Some(self.image.malloc_size(regs[0])),
                                 "_getenv" => Some(self.image.guest_getenv(regs[0])),
                                 "_os_log_create" => Some(self.image.os_log_create()),
