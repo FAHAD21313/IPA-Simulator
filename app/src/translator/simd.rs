@@ -17,7 +17,7 @@ use super::fp::{
 };
 use super::{
     AluOp, Cc, CodeBuffer, LowerCtx, Mem, OpSize, Operand, Reg, STATE, ShiftOp, TranslateError,
-    v_disp,
+    load_v128, v_disp,
 };
 
 pub(super) fn op_size(esize: u32) -> OpSize {
@@ -55,6 +55,51 @@ pub(super) fn store_lane(buf: &mut CodeBuffer, vreg: u8, byte_off: u32, esize: u
         src,
         op_size(esize),
     );
+}
+
+/// Extract the lane at `byte_off` from a staged GPR pair (lo,hi)
+/// into `dst`, zero-extended. Staging a source register into a GPR
+/// pair before any destination store is what makes cross-lane
+/// forms (ZIP/UZP/TRN permutes, REV, upper-half narrowing) correct
+/// when Rd aliases Rn/Rm (Cycle-20 aliasing audit: lane-by-lane
+/// guest-memory load/store corrupts not-yet-read source lanes).
+pub(super) fn load_staged_lane(
+    buf: &mut CodeBuffer,
+    dst: Reg,
+    pair: (Reg, Reg),
+    byte_off: u32,
+    esize: u32,
+) {
+    let (src, shift) = if byte_off < 8 {
+        (pair.0, byte_off * 8)
+    } else {
+        (pair.1, (byte_off - 8) * 8)
+    };
+    if src != dst {
+        buf.mov_reg(dst, Operand::Reg(src), OpSize::Q);
+    }
+    if shift > 0 {
+        buf.shift_imm(ShiftOp::Shr, dst, shift as u8, OpSize::Q);
+    }
+    if esize < 64 {
+        buf.alu_imm(AluOp::And, dst, ((1u64 << esize) - 1) as i64, OpSize::Q);
+    }
+}
+
+/// Sign-extending variant of `load_staged_lane` (mirrors
+/// `load_lane_sx` for staged sources).
+pub(super) fn load_staged_lane_sx(
+    buf: &mut CodeBuffer,
+    dst: Reg,
+    pair: (Reg, Reg),
+    byte_off: u32,
+    esize: u32,
+) {
+    load_staged_lane(buf, dst, pair, byte_off, esize);
+    if esize < 64 {
+        buf.shift_imm(ShiftOp::Shl, dst, (64 - esize) as u8, OpSize::Q);
+        buf.shift_imm(ShiftOp::Sar, dst, (64 - esize) as u8, OpSize::Q);
+    }
 }
 
 pub(super) fn zero_v_range(buf: &mut CodeBuffer, vreg: u8, from_byte: u32) {
@@ -116,6 +161,13 @@ pub(super) fn lower_simd_permute(
     };
     let lanes = width_bits / esize;
     let half = lanes / 2;
+    // Stage both sources into GPR pairs before any store: dest
+    // lanes are written in output order, which overwrites source
+    // lanes still to be read when Rd aliases Rn/Rm (Cycle-20
+    // aliasing audit; the previous lane-by-lane guest-memory
+    // lowering corrupted ZIP/UZP/TRN with Rd==Rn or Rd==Rm).
+    load_v128(buf, Reg::R8, Reg::R9, rn);
+    load_v128(buf, Reg::R10, Reg::R11, rm);
     for i in 0..lanes {
         let second_off = if second { half } else { 0 };
         let (sreg, sidx): (u8, u32) = match kind {
@@ -142,7 +194,12 @@ pub(super) fn lower_simd_permute(
                 if i % 2 == 0 { (rn, base) } else { (rm, base) }
             }
         };
-        load_lane(buf, Reg::Rax, sreg, sidx * (esize / 8), esize);
+        let pair = if sreg == rn {
+            (Reg::R8, Reg::R9)
+        } else {
+            (Reg::R10, Reg::R11)
+        };
+        load_staged_lane(buf, Reg::Rax, pair, sidx * (esize / 8), esize);
         store_lane(buf, rd, i * (esize / 8), esize, Reg::Rax);
     }
     if width_bits < 128 {
@@ -769,10 +826,14 @@ pub(super) fn lower_simd_misc(
     let wop = op_size(esize);
     match op6 {
         0b000000 => {
+            // REV32 (u)/REV64: stage Rn first — byte reversal
+            // reads not-yet-written positions when Rd==Rn
+            // (Cycle-20 aliasing audit).
+            load_v128(buf, Reg::R8, Reg::R9, rn);
             let grp: u32 = if u { 4 } else { 8 };
             for p in 0..width_bits / 8 {
                 let src_p = (p / grp) * grp + (grp - 1 - (p % grp));
-                load_lane(buf, Reg::Rax, rn, src_p, 8);
+                load_staged_lane(buf, Reg::Rax, (Reg::R8, Reg::R9), src_p, 8);
                 store_lane(buf, rd, p, 8, Reg::Rax);
             }
         }
@@ -780,9 +841,10 @@ pub(super) fn lower_simd_misc(
             if u || size != 0 {
                 return Err(unsupported("REV16 requires U=0,size=0"));
             }
+            load_v128(buf, Reg::R8, Reg::R9, rn);
             for p in 0..width_bits / 8 {
                 let src_p = (p / 2) * 2 + (1 - (p % 2));
-                load_lane(buf, Reg::Rax, rn, src_p, 8);
+                load_staged_lane(buf, Reg::Rax, (Reg::R8, Reg::R9), src_p, 8);
                 store_lane(buf, rd, p, 8, Reg::Rax);
             }
         }
@@ -1014,8 +1076,19 @@ pub(super) fn lower_simd_misc(
             } else {
                 -((1i64) << (esize - 1))
             };
+            // Stage Rn (R10/R11; the clamp sub-arms use R8/Rcx):
+            // the upper-half ("2") forms write dest lanes above
+            // mid-register while later source lanes are still
+            // unread when Rd==Rn (Cycle-20 aliasing audit).
+            load_v128(buf, Reg::R10, Reg::R11, rn);
             for i in 0..src_lanes {
-                load_lane_sx(buf, Reg::Rax, rn, i * (src_esize / 8), src_esize);
+                load_staged_lane_sx(
+                    buf,
+                    Reg::Rax,
+                    (Reg::R10, Reg::R11),
+                    i * (src_esize / 8),
+                    src_esize,
+                );
                 match op6 {
                     0b010011 => {
                         buf.shift_imm(ShiftOp::Shl, Reg::Rax, 1, OpSize::Q);
@@ -1110,8 +1183,18 @@ pub(super) fn lower_simd_misc(
                 let src_lanes = width_bits / 64;
                 let dst_lanes = width_bits / 32;
                 let dest_off = if q { dst_lanes / 2 } else { 0 };
+                // Stage Rn's D lanes in xmm8/xmm9: the Q form
+                // writes upper-half S lanes ahead of unread D
+                // source lanes when Rd==Rn (Cycle-20 aliasing
+                // audit). Loads go through movsd (SSE) into xmm0
+                // exactly like the scalar FCVT path.
+                load_fp_lane(buf, Reg::R8, rn, 0, 1);
+                if src_lanes > 1 {
+                    load_fp_lane(buf, Reg::R9, rn, 8, 1);
+                }
                 for i in 0..src_lanes {
-                    load_fp_lane(buf, Reg::Rax, rn, i * 8, 1);
+                    let src = if i == 0 { Reg::R8 } else { Reg::R9 };
+                    buf.movsd_load(Reg::Rax, Operand::Reg(src));
                     buf.fp_arith(0xF2, 0x5A, Reg::Rax, Operand::Reg(Reg::Rax));
                     store_fp_lane(buf, rd, (dest_off + i) * 4, Reg::Rax, 4);
                 }

@@ -291,6 +291,16 @@ pub enum Decoded {
     /// (DDI0487). Guest threads each carry a modelled reservation
     /// (see semantic-defects SD-6 note / Cycle-18 design).
     Clrex,
+    /// MRS/MSR to FPCR or FPSR (Cycle 20): the only system-register
+    /// moves modelled (encodings S3_3_C4_C4_0 / S3_3_C4_C4_1 in the
+    /// op0=11 space, DDI0487 D23.3). `write` = MSR (register ->
+    /// system register); `fpsr` selects FPSR over FPCR. All other
+    /// system-register moves remain loud decode errors.
+    FpSysReg {
+        write: bool,
+        fpsr: bool,
+        rt: u8,
+    },
     FpMovImm {
         ftype: u32,
         imm8: u32,
@@ -1215,6 +1225,27 @@ pub fn decode(word: u32) -> Result<Decoded, DecodeError> {
         return Ok(Decoded::Barrier);
     }
 
+    // MRS/MSR (register) to FPCR/FPSR only (Cycle 20). Template
+    // (DDI0487 D23.3): bits31:22 = 1101010100, L = bit21 (1=MRS),
+    // op0 bits20:19, op1 bits18:16, CRn bits15:12, CRm bits11:8,
+    // op2 bits7:5, Rt bits4:0. FPCR = S3_3_C4_C4_0, FPSR =
+    // S3_3_C4_C4_1. Checked after Hint/CLREX/Barrier, which share
+    // the bits31:22 prefix. Other system-register moves fall
+    // through to the generic loud decode error.
+    if word & 0xFFC0_0000 == 0xD500_0000
+        && (word >> 19) & 0x3 == 0b11
+        && (word >> 16) & 0x7 == 0b011
+        && (word >> 12) & 0xF == 0b0100
+        && (word >> 8) & 0xF == 0b0100
+        && (word >> 5) & 0x7 <= 1
+    {
+        return Ok(Decoded::FpSysReg {
+            write: (word >> 21) & 1 == 0,
+            fpsr: (word >> 5) & 0x7 == 1,
+            rt: rd,
+        });
+    }
+
     // Load/store pair (GPR): opc 101 V=0 mode L imm7 Rt2 Rn Rt
     if word & 0x3E00_0000 == 0x2800_0000 {
         let opc = (word >> 30) & 0x3;
@@ -1676,6 +1707,34 @@ pub(crate) mod synth {
             | (0b1000 << 10)
             | ((rn & 0x1F) << 5)
     }
+    /// FP DP1: grp bits20:15 (0 fmov, 1 fabs, 2 fneg, 3 fsqrt,
+    /// 0b001000/111/110 frintn/i/x, 001001 frintp, 001010 frintm,
+    /// 001011 frintz, 001100 frinta).
+    pub fn fp_dp1(ftype: u32, grp: u32, rn: u32, rd: u32) -> u32 {
+        (0b00011110 << 24)
+            | (ftype << 22)
+            | (1 << 21)
+            | ((grp & 0x3F) << 15)
+            | (0b10000 << 10)
+            | ((rn & 0x1F) << 5)
+            | (rd & 0x1F)
+    }
+    /// MRS Rt, FPCR (0xD53B4400|Rt).
+    pub fn mrs_fpcr(rt: u32) -> u32 {
+        0xD53B_4400 | (rt & 0x1F)
+    }
+    /// MSR FPCR, Rt (0xD51B4400|Rt).
+    pub fn msr_fpcr(rt: u32) -> u32 {
+        0xD51B_4400 | (rt & 0x1F)
+    }
+    /// MRS Rt, FPSR (0xD53B4420|Rt).
+    pub fn mrs_fpsr(rt: u32) -> u32 {
+        0xD53B_4420 | (rt & 0x1F)
+    }
+    /// MSR FPSR, Rt (0xD51B4420|Rt).
+    pub fn msr_fpsr(rt: u32) -> u32 {
+        0xD51B_4420 | (rt & 0x1F)
+    }
     /// FP conversions: rmode 0=N 1=P 2=M 3=Z; opcode 0=fcvtN/Z.. signed, 1 unsigned,
     /// 2 scvtf, 3 ucvtf, 4 fcvta signed, 5 fcvta unsigned, 6 fmov to gp, 7 fmov from gp.
     pub fn fp_conv(sf: bool, ftype: u32, rmode: u32, opcode: u32, rn: u32, rd: u32) -> u32 {
@@ -1944,5 +2003,54 @@ mod tests {
         assert!(decode(movz_w_hw2).is_err(), "MOVZ W hw=2");
         let movz_x_hw2 = (1 << 31) | (2 << 29) | (0b100101 << 23) | (2 << 21) | (1 << 5);
         assert!(decode(movz_x_hw2).is_ok(), "MOVZ X hw=2");
+    }
+
+    #[test]
+    fn fpcr_fpsr_system_moves_cycle20() {
+        // Bases from DDI0487 D23.3 template + C5.2.8/C5.2.10
+        // encodings (S3_3_C4_C4_0 = FPCR, S3_3_C4_C4_1 = FPSR).
+        for rt in [0u32, 1, 17, 30, 31] {
+            assert_eq!(
+                decode(0xD53B_4400 | rt).unwrap(),
+                Decoded::FpSysReg {
+                    write: false,
+                    fpsr: false,
+                    rt: rt as u8
+                }
+            );
+            assert_eq!(
+                decode(0xD51B_4400 | rt).unwrap(),
+                Decoded::FpSysReg {
+                    write: true,
+                    fpsr: false,
+                    rt: rt as u8
+                }
+            );
+            assert_eq!(
+                decode(0xD53B_4420 | rt).unwrap(),
+                Decoded::FpSysReg {
+                    write: false,
+                    fpsr: true,
+                    rt: rt as u8
+                }
+            );
+            assert_eq!(
+                decode(0xD51B_4420 | rt).unwrap(),
+                Decoded::FpSysReg {
+                    write: true,
+                    fpsr: true,
+                    rt: rt as u8
+                }
+            );
+        }
+        // Synth helpers agree with the architectural bases.
+        assert_eq!(synth::mrs_fpcr(3), 0xD53B_4403);
+        assert_eq!(synth::msr_fpsr(31), 0xD51B_443F);
+        // Other system-register moves stay loud decode errors:
+        // MRS X0, TPIDR_EL0 (S3_3_C13_C0_2) and MSR CNTVCT_EL0-style
+        // op2=2 in the FPCR slot must not decode as FpSysReg.
+        assert!(decode(0xD53B_D040).is_err(), "TPIDR_EL0 MRS");
+        assert!(decode(0xD53B_4440).is_err(), "op2=2 in FPCR slot");
+        assert!(decode(0xD53B_4500).is_err(), "CRm=5 in FPCR slot");
     }
 }

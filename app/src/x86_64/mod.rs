@@ -588,6 +588,14 @@ impl CodeBuffer {
         let modrm: u8 = 0xC0 | (((dest.idx() & 7) as u8) << 3) | ((src3.idx() & 7) as u8);
         self.emit(&[0xC4, byte2, byte3, 0xA9, modrm]);
     }
+    /// `ldmxcsr m32` (`0F AE /2`): load MXCSR from a 32-bit memory slot.
+    pub fn ldmxcsr(&mut self, src: Operand) {
+        self.emit_rm(&[0x0F, 0xAE], 2, src, OpSize::D);
+    }
+    /// `stmxcsr m32` (`0F AE /3`): store MXCSR to a 32-bit memory slot.
+    pub fn stmxcsr(&mut self, dst: Operand) {
+        self.emit_rm(&[0x0F, 0xAE], 3, dst, OpSize::D);
+    }
     /// `cvtsi2ss/cvtsi2sd dst_xmm, src_gpr/mem` (`w` for 64-bit source).
     pub fn cvtsi2ss(&mut self, dst: Reg, src: Operand, w: bool) {
         self.emit_sse(0xF3, 0x2A, dst.idx(), src, w);
@@ -765,6 +773,18 @@ mod tests {
         let mut c = CodeBuffer::new();
         c.roundss(Reg::Rax, Operand::Reg(Reg::Rax), 3);
         assert_eq!(hex(&c), "66 0f 3a 0a c0 03");
+    }
+
+    #[test]
+    fn mxcsr_load_store_canonical_bytes() {
+        // ldmxcsr [rsp+160]: 0F AE 94 24 A0 00 00 00 (mod=10, /2, SIB, disp32)
+        let mut c = CodeBuffer::new();
+        c.ldmxcsr(Operand::Mem(Mem::new(Reg::Rsp, 160)));
+        assert_eq!(hex(&c), "0f ae 94 24 a0 00 00 00");
+        // stmxcsr [rsp+164]: /3 -> modrm 0x9C
+        let mut c = CodeBuffer::new();
+        c.stmxcsr(Operand::Mem(Mem::new(Reg::Rsp, 164)));
+        assert_eq!(hex(&c), "0f ae 9c 24 a4 00 00 00");
     }
 
     #[test]

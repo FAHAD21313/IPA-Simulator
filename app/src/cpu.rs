@@ -139,6 +139,12 @@ pub struct Interpreter {
     /// base) for the loaded thread; cleared by CLREX, successful
     /// STXR/STXP, and any guest-thread switch (Cycle 18 policy).
     excl_reservation: Option<u64>,
+    /// FP control register of the loaded thread (Cycle 20),
+    /// masked to `isa::FPCR_WRITABLE_MASK` on MSR writes.
+    fpcr: u32,
+    /// FP status register cumulative flags (Cycle 20), masked to
+    /// `isa::FPSR_WRITABLE_MASK`.
+    fpsr: u32,
 }
 
 /// Saved execution context of a suspended guest thread
@@ -155,6 +161,8 @@ struct InterpCtx {
     v: bool,
     host_frames: Vec<HostCallFrame>,
     excl_reservation: Option<u64>,
+    fpcr: u32,
+    fpsr: u32,
 }
 
 fn sign_extend(value: u64, bits: u32) -> i64 {
@@ -256,6 +264,8 @@ impl Interpreter {
             thread_ctxs: std::collections::BTreeMap::new(),
             current_handle: 0,
             excl_reservation: None,
+            fpcr: 0,
+            fpsr: 0,
         }
     }
 
@@ -344,6 +354,48 @@ impl Interpreter {
         if i != 31 {
             self.x[i as usize] = v;
         }
+    }
+
+    /// Cycle 20: accumulate FPSR cumulative flags for an FP event,
+    /// honouring trap-enable suppression (DDI0487: with the
+    /// corresponding FPCR.*E bit set the PE does not update the
+    /// cumulative bit; the trap itself is not modelled, SD-20).
+    fn fp_raise(&mut self, bits: u32) {
+        use crate::isa::{FPSR_DZC, FPSR_IDC, FPSR_IOC, FPSR_IXC, FPSR_OFC, FPSR_UFC};
+        const MAP: [(u32, u32); 6] = [
+            (FPSR_IOC, 1 << 8),  // IOE
+            (FPSR_DZC, 1 << 9),  // DZE
+            (FPSR_OFC, 1 << 10), // OFE
+            (FPSR_UFC, 1 << 11), // UFE
+            (FPSR_IXC, 1 << 12), // IXE
+            (FPSR_IDC, 1 << 15), // IDE
+        ];
+        for (bit, enable) in MAP {
+            if bits & bit != 0 && self.fpcr & enable == 0 {
+                self.fpsr |= bit;
+            }
+        }
+    }
+
+    /// Cycle-20 FP event detection for two-operand scalar ops:
+    /// IOC when an invalid operation produces a NaN from non-NaN
+    /// inputs; DZC for finite-nonzero / 0 division; OFC|IXC for
+    /// overflow to infinity from finite inputs (divide-by-zero
+    /// excluded: DZC only). `result` is the domain-rounded value
+    /// (f32/f16 cast applied by the caller for S/H forms).
+    fn fp_flags_binary(&mut self, a: f64, b: f64, result: f64, is_div: bool) {
+        use crate::isa::{FPSR_DZC, FPSR_IOC, FPSR_IXC, FPSR_OFC};
+        let mut bits = 0u32;
+        if result.is_nan() && !a.is_nan() && !b.is_nan() {
+            bits |= FPSR_IOC;
+        }
+        if is_div && b == 0.0 && a.is_finite() && a != 0.0 {
+            bits |= FPSR_DZC;
+        }
+        if result.is_infinite() && a.is_finite() && b.is_finite() && bits & FPSR_DZC == 0 {
+            bits |= FPSR_OFC | FPSR_IXC;
+        }
+        self.fp_raise(bits);
     }
 
     fn fault(&self, pc: u64, addr: u64) -> AppError {
@@ -1308,6 +1360,18 @@ impl Interpreter {
                     0 => f64::from((op1 as f32).mul_add(b as f32, add as f32)),
                     _ => op1.mul_add(b, add),
                 };
+                // Cycle-20 FPSR events (interpreter subset, SD-21).
+                let domain = if ftype == 0 {
+                    f64::from(fused as f32)
+                } else {
+                    fused
+                };
+                if domain.is_nan() && !a.is_nan() && !b.is_nan() && !c.is_nan() {
+                    self.fp_raise(crate::isa::FPSR_IOC);
+                }
+                if domain.is_infinite() && a.is_finite() && b.is_finite() && c.is_finite() {
+                    self.fp_raise(crate::isa::FPSR_OFC | crate::isa::FPSR_IXC);
+                }
                 set_f(self, rd, fused);
                 return Ok(());
             }
@@ -1327,6 +1391,9 @@ impl Interpreter {
                     self.z = f.1;
                     self.c = f.2;
                     self.v = f.3;
+                    if a.is_nan() || b.is_nan() {
+                        self.fp_raise(crate::isa::FPSR_IOC);
+                    }
                 } else {
                     let imm4 = word & 0xF;
                     self.n = imm4 & 0x8 != 0;
@@ -1355,6 +1422,9 @@ impl Interpreter {
                 self.z = f.1;
                 self.c = f.2;
                 self.v = f.3;
+                if a.is_nan() || b.is_nan() {
+                    self.fp_raise(crate::isa::FPSR_IOC);
+                }
                 return Ok(());
             }
             if word >> 10 & 0x3 == 0b10 && word >> 21 & 1 == 1 {
@@ -1374,6 +1444,13 @@ impl Interpreter {
                     8 => -(a * b),
                     _ => return Err(Self::unsupported(word, cur)),
                 };
+                // Cycle-20 FPSR events (interpreter subset, SD-21).
+                let domain = match ftype {
+                    0 => f64::from(result as f32),
+                    2 => crate::isa::half_to_f64(crate::isa::f64_to_half(result)),
+                    _ => result,
+                };
+                self.fp_flags_binary(a, b, domain, opcode == 1);
                 set_f(self, rd, result);
                 return Ok(());
             }
@@ -1414,6 +1491,14 @@ impl Interpreter {
                     }
                     _ => return Err(Self::unsupported(word, cur)),
                 };
+                // Cycle-20 FPSR events: FSQRT of negative -> IOC;
+                // FRINTX (001111) signals inexact when it rounds.
+                if grp == 0b000011 && a < 0.0 {
+                    self.fp_raise(crate::isa::FPSR_IOC);
+                }
+                if grp == 0b001111 && a.is_finite() && result.is_finite() && result != a {
+                    self.fp_raise(crate::isa::FPSR_IXC);
+                }
                 // FCVT group (0001xx except BFCVT 000110) needs a
                 // precision-changing store, handled below.
                 if (grp >> 2) == 0b0001 && grp != 0b000110 {
@@ -2015,6 +2100,36 @@ impl Interpreter {
         // observe reordering). Concurrent guest execution would
         // require real barrier semantics (ARM DDI0487).
         if word & 0xFFFF_F01F == 0xD503_301F {
+            return Ok(());
+        }
+
+        // MRS/MSR (register) to FPCR/FPSR only (Cycle 20; mirrors
+        // the decoder's Decoded::FpSysReg). Template bits31:22 =
+        // 1101010100, L=bit21, op0=11, op1=011, CRn=CRm=0100,
+        // op2 = 0 (FPCR) / 1 (FPSR). Checked after Hint/CLREX/
+        // Barrier, which share the prefix. Rt=31 is XZR both ways.
+        if word & 0xFFC0_0000 == 0xD500_0000
+            && (word >> 19) & 0x3 == 0b11
+            && (word >> 16) & 0x7 == 0b011
+            && (word >> 12) & 0xF == 0b0100
+            && (word >> 8) & 0xF == 0b0100
+            && (word >> 5) & 0x7 <= 1
+        {
+            let rt = word & 0x1F;
+            let is_fpsr = (word >> 5) & 0x7 == 1;
+            if word >> 21 & 1 == 1 {
+                // MRS
+                let v = if is_fpsr { self.fpsr } else { self.fpcr };
+                self.set_reg_zr(rt, u64::from(v));
+            } else {
+                // MSR: store masked (RES0/RAZ-WI bits read as zero).
+                let v = self.reg_zr(rt) as u32;
+                if is_fpsr {
+                    self.fpsr = v & crate::isa::FPSR_WRITABLE_MASK;
+                } else {
+                    self.fpcr = v & crate::isa::FPCR_WRITABLE_MASK;
+                }
+            }
             return Ok(());
         }
 
@@ -5680,6 +5795,151 @@ mod tests {
             f32::from_bits(interp2.vec_regs[4] as u32),
             2.75,
             "fnmsub = s0*s1 - s2"
+        );
+    }
+
+    #[test]
+    fn fpcr_fpsr_moves_and_flag_events_cycle20() {
+        use crate::arm64::synth;
+        use crate::macho::MachO;
+        fn run_words(w: Vec<u32>, preset: &dyn Fn(&mut Interpreter)) -> Interpreter {
+            let macho =
+                MachO::parse(crate::translator::bench::synth_macho(&w), "synth").expect("synth");
+            let entry = macho.entry_point();
+            let image = crate::loader::load_images(&macho, "synth", &[]).expect("load synth");
+            let mut interp = Interpreter::new(image, entry, None);
+            preset(&mut interp);
+            let _ = interp.run_trace(10000);
+            interp
+        }
+        // MSR write masking: all-ones in X0 reads back the writable masks.
+        let i = run_words(
+            vec![
+                synth::msr_fpcr(0),
+                synth::mrs_fpcr(1),
+                synth::msr_fpsr(0),
+                synth::mrs_fpsr(2),
+                synth::ret(),
+            ],
+            &|it: &mut Interpreter| it.x[0] = u64::MAX,
+        );
+        assert_eq!(i.x[1], u64::from(crate::isa::FPCR_WRITABLE_MASK));
+        assert_eq!(i.x[2], u64::from(crate::isa::FPSR_WRITABLE_MASK));
+        // MSR from XZR (Rt=31) writes zero.
+        let i = run_words(
+            vec![
+                synth::msr_fpcr(0),
+                synth::msr_fpcr(31),
+                synth::mrs_fpcr(1),
+                synth::ret(),
+            ],
+            &|it: &mut Interpreter| it.x[0] = u64::MAX,
+        );
+        assert_eq!(i.x[1], 0);
+        // FDIV d2,d0,d1 with d1=0 -> DZC.
+        let i = run_words(
+            vec![
+                synth::fp_dp2(1, 1, 1, 0, 2),
+                synth::mrs_fpsr(3),
+                synth::ret(),
+            ],
+            &|it: &mut Interpreter| {
+                it.vec_regs[0] = u128::from(1.0f64.to_bits());
+            },
+        );
+        assert_ne!(i.x[3] & u64::from(crate::isa::FPSR_DZC), 0, "DZC set");
+        // FSQRT d2,d0 with d0=-1 -> IOC.
+        let i = run_words(
+            vec![
+                synth::fp_dp1(1, 0b000_011, 0, 2),
+                synth::mrs_fpsr(3),
+                synth::ret(),
+            ],
+            &|it: &mut Interpreter| {
+                it.vec_regs[0] = u128::from((-1.0f64).to_bits());
+            },
+        );
+        assert_ne!(i.x[3] & u64::from(crate::isa::FPSR_IOC), 0, "IOC set");
+        // FRINTX signals inexact; FRINTN does not.
+        let i = run_words(
+            vec![
+                synth::fp_dp1(1, 0b001_111, 0, 2),
+                synth::mrs_fpsr(3),
+                synth::ret(),
+            ],
+            &|it: &mut Interpreter| {
+                it.vec_regs[0] = u128::from(1.5f64.to_bits());
+            },
+        );
+        assert_ne!(i.x[3] & u64::from(crate::isa::FPSR_IXC), 0, "FRINTX IXC");
+        assert_eq!(f64::from_bits(i.vec_regs[2] as u64), 2.0);
+        let i = run_words(
+            vec![
+                synth::fp_dp1(1, 0b001_000, 0, 2),
+                synth::mrs_fpsr(3),
+                synth::ret(),
+            ],
+            &|it: &mut Interpreter| {
+                it.vec_regs[0] = u128::from(1.5f64.to_bits());
+            },
+        );
+        assert_eq!(i.x[3] & u64::from(crate::isa::FPSR_IXC), 0, "FRINTN no IXC");
+        // FCMP with NaN: unordered NZCV (0,0,1,1) + IOC.
+        let i = run_words(
+            vec![synth::fcmp_reg(1, 1, 0), synth::mrs_fpsr(3), synth::ret()],
+            &|it: &mut Interpreter| {
+                it.vec_regs[0] = u128::from(f64::NAN.to_bits());
+                it.vec_regs[1] = u128::from(1.0f64.to_bits());
+            },
+        );
+        assert!(!i.n && !i.z && i.c && i.v, "unordered flags");
+        assert_ne!(i.x[3] & u64::from(crate::isa::FPSR_IOC), 0, "FCMP IOC");
+        // FMUL overflow 1e308*1e308 -> OFC|IXC; 0*inf -> IOC.
+        let i = run_words(
+            vec![
+                synth::fp_dp2(1, 0, 1, 0, 2),
+                synth::mrs_fpsr(3),
+                synth::ret(),
+            ],
+            &|it: &mut Interpreter| {
+                it.vec_regs[0] = u128::from(1e308f64.to_bits());
+                it.vec_regs[1] = u128::from(1e308f64.to_bits());
+            },
+        );
+        assert_eq!(
+            i.x[3] & u64::from(crate::isa::FPSR_OFC | crate::isa::FPSR_IXC),
+            u64::from(crate::isa::FPSR_OFC | crate::isa::FPSR_IXC),
+            "overflow flags"
+        );
+        let i = run_words(
+            vec![
+                synth::fp_dp2(1, 0, 1, 0, 2),
+                synth::mrs_fpsr(3),
+                synth::ret(),
+            ],
+            &|it: &mut Interpreter| {
+                it.vec_regs[0] = 0;
+                it.vec_regs[1] = u128::from(f64::INFINITY.to_bits());
+            },
+        );
+        assert_ne!(i.x[3] & u64::from(crate::isa::FPSR_IOC), 0, "0*inf IOC");
+        // Trap-enable suppression: IOE set in FPCR suppresses IOC.
+        let i = run_words(
+            vec![
+                synth::msr_fpcr(0),
+                synth::fp_dp1(1, 0b000_011, 0, 2),
+                synth::mrs_fpsr(3),
+                synth::ret(),
+            ],
+            &|it: &mut Interpreter| {
+                it.x[0] = 1 << 8; // IOE
+                it.vec_regs[0] = u128::from((-1.0f64).to_bits());
+            },
+        );
+        assert_eq!(
+            i.x[3] & u64::from(crate::isa::FPSR_IOC),
+            0,
+            "IOE suppresses IOC"
         );
     }
 }

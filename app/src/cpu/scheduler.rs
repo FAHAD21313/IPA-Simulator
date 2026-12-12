@@ -32,6 +32,9 @@ impl Interpreter {
             // Switch clears exclusive reservations (Cycle-18
             // monitor policy; mirrors engine save_ctx).
             excl_reservation: None,
+            // FP state is per-thread (Cycle 20): snapshot it.
+            fpcr: self.fpcr,
+            fpsr: self.fpsr,
         };
         self.thread_ctxs.insert(self.current_handle, ctx);
     }
@@ -52,6 +55,8 @@ impl Interpreter {
             self.v = ctx.v;
             self.host_frames = ctx.host_frames;
             self.excl_reservation = ctx.excl_reservation;
+            self.fpcr = ctx.fpcr;
+            self.fpsr = ctx.fpsr;
         } else {
             let info = self.image.thread_info(handle);
             self.x = [0; 31];
@@ -60,6 +65,8 @@ impl Interpreter {
             self.z = false;
             self.c = false;
             self.v = false;
+            self.fpcr = 0;
+            self.fpsr = 0;
             self.sp = info.as_ref().map(|t| t.stack_top).unwrap_or(0);
             self.pc = info.as_ref().map(|t| t.start_routine).unwrap_or(0);
             self.x[0] = info.map(|t| t.arg).unwrap_or(0);

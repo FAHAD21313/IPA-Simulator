@@ -2235,3 +2235,28 @@ fn vector_fmla_fused_lane0() {
     assert_eq!(st.v[3] as u32, 0x3380_0000, "fmla lane0 fused");
     assert_eq!((st.v[3] >> 32) as u32, 0x3F80_0000, "fmla lane1");
 }
+
+#[test]
+fn fpcr_fpsr_engine_entry_and_epilogue_capture() {
+    // Engine path: MSR FPCR (RP) + MRS readback, FDIV by zero, MRS
+    // FPSR same block (DZC via merge), epilogue merge into state.
+    let words = [
+        synth::msr_fpcr(0),
+        synth::mrs_fpcr(1),
+        synth::fp_dp2(1, 1, 1, 2, 3), // fdiv d3, d2, d1
+        synth::mrs_fpsr(4),
+        synth::ret(),
+    ];
+    let (image, entry) = image_from_words(&words);
+    let mut engine = DynEngine::new(image).expect("engine");
+    let mut st = GuestState::default();
+    st.x[0] = 0x0040_0000; // RMode=01 (RP)
+    st.v[2] = u128::from(1.0f64.to_bits());
+    st.v[1] = 0;
+    let outcome = engine.run(entry, &mut st);
+    assert!(matches!(outcome, EngineOutcome::MainReturned), "{outcome}");
+    assert_eq!(st.x[1], 0x0040_0000, "FPCR readback");
+    assert_eq!(st.fpcr, 0x0040_0000, "fpcr in state");
+    assert_ne!(st.x[4] & u64::from(crate::isa::FPSR_DZC), 0, "MRS FPSR DZC");
+    assert_ne!(st.fpsr & crate::isa::FPSR_DZC, 0, "epilogue merge DZC");
+}

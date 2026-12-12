@@ -277,6 +277,39 @@ not simulated capabilities.
   runtime"): `Runtime::block_on` context check - the
   divergence under investigation next cycle.
 
+## Cycle 19/19.1 references
+
+- ARM A-profile A64 ISA (DDI0487) instruction pseudocode consulted
+  per family: ADD/SUB immediate/extended/shifted (SP operand1 rule),
+  ADC/SBC carry pseudocode, CCMP/CCMN o2 bit, EXTR concatenation,
+  REV/REV16/REV32, DecodeBitMasks (S == levels reserved),
+  MOV-wide hw validation, SDIV/UDIV remainder rules.
+
+## Cycle 20 references
+
+- ARM DDI0487M.d (local corpus): C1 floating-point data-processing
+  pseudocode (DP3 o1/o2 sign formulation for FMADD/FMSUB/FNMADD/
+  FNMSUB; FMLA/FMLS accumulated forms), C5.2.8 FPCR field layout
+  (AHP26 DN25 FZ24 RMode23:22 Stride21:20 FZ16(19) Len18:16
+  IDE15 EBF13 IXE12 UFE11 OFE10 DZE9 IOE8 NEP2 AH1 FIZ0; RMode
+  00 RN / 01 RP / 10 RM / 11 RZ; AH=1 alternate model: RN ignoring
+  RMode + flush-in/out), C5.2.10 FPSR layout (QC27 IDC7 IXC4 UFC3
+  OFC2 DZC1 IOC0; bits31:28 RES0 in AArch64), C5.2.8/C5.2.10
+  "Accessing" encodings (FPCR S3_3_C4_C4_0, FPSR S3_3_C4_C4_1),
+  D23.3 MRS/MSR template (bits31:22=1101010100, L=bit21,
+  op0=bits20:19, op1=bits18:16, CRn=bits15:12, CRm=bits11:8,
+  op2=bits7:5), floating-point exceptions chapter (cumulative-bit
+  trap-suppression rules per FPCR.*E enables).
+- Intel 64/IA-32 SDM vol.2 (local corpus, doc 325383-093):
+  VFMADD213SS/SD encodings (VEX.LIG.66.0F38.W A9; W selects
+  SS/SD), MXCSR layout (RC bits14:13: 00 RN/01 RD/10 RU/11 RZ;
+  FTZ15, DAZ6, masks 11:7, flags 5:0) and LDMXCSR/STMXCSR
+  (0F AE /2,/3) for the FPCR->MXCSR synchronisation mapping.
+- AAPCS64 (abi-aa aapcs64.rst §SIMD and Floating-Point registers):
+  FPSR/FPCR field summary (exception-control bits 8-12, rounding
+  22-23, flush-to-zero 24, AH/FIZ 0-1; QC as Advanced-SIMD-only
+  cumulative saturation bit).
+
 ## Earlier cycles (still load-bearing)
 
 - Swift 6.0.3 `Metadata.h`/`ProtocolConformance.cpp` (witness

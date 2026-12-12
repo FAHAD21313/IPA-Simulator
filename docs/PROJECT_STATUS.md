@@ -264,8 +264,31 @@ tests. Endpoint: native outcome/callouts/weighted/pc unchanged
 (blocks_compiled +1); interpreter identical stop (1176353
 instructions, full trace re-verified). FP/SIMD not begun.
 
+### Cycle 20 (floating-point correctness — completed)
+
+SABD/UABD/SABA/UABA element-width semantics fixed in both backends.
+Scalar and vector fused multiply-add made genuinely fused in the
+translator (VFMADD213 when the host reports FMA via std detection,
+else a software single-rounding sequence: exact f64 pipeline for S,
+Dekker double-double for D — SD-23) with DDI0487 DP3 sign forms
+corrected in both backends (FMSUB/FNMADD/FNMSUB were wrong).
+Per-thread FPCR/FPSR architectural state added (GuestState +
+interpreter fields, MRS/MSR for FPCR/FPSR only, write masking to
+writable fields); translator synchronises host MXCSR from FPCR at
+block entry/label-0 and merges MXCSR flags back into FPSR at
+entries, exits, MSR/MRS points with the host MXCSR saved/restored
+around every block; interpreter accumulates an FPSR subset with
+trap-enable suppression. SIMD lane-aliasing audit found and fixed
+real Rd==Rn/Rm corruption in ZIP/UZP/TRN permutes, REV forms,
+upper-half narrowing and FCVTN-Q (sources now staged before
+stores). Limitations recorded as SD-19..SD-23. 165/165 tests.
+Endpoint: native outcome/callouts/pc/blocks unchanged, weighted
+748056 -> 748130 (FMA sign corrections); interpreter same
+stop/calls, executed 1176353 -> 1165345 (same FP value corrections
+on the init path).
+
 Current verification state at HEAD: `cargo fmt --check` clean;
-`cargo clippy --all-targets -- -D warnings` clean; `cargo test` 149/149;
+`cargo clippy --all-targets -- -D warnings` clean; `cargo test` 165/165;
 73 `unsafe` blocks/fns all with `// SAFETY:`; zero `todo!`/
 `unimplemented!`; zero TEMP traps; `fallback_count 0`.
 
@@ -293,19 +316,19 @@ cache_misses: 5340
 dispatcher_entries: 174477
 block_entries: 117650
 callouts: 56827
-instructions_weighted: 748056
+instructions_weighted: 748130
 fallback_count: 0
 ```
 
-(Weighted count was 748052 through Cycle 18; +4 since Cycle 19,
-deterministic across repeated runs — modelled wall-clock timers
-make the final instructions load-sensitive. Outcome, callouts
-and pc are unchanged.)
+(Weighted count was 748052 through Cycle 18, 748056 through
+Cycle 19.1; +74 from the Cycle-20 FMA sign corrections. Outcome,
+callouts and pc are unchanged.)
 
 **Interpreter endpoint** (`run --trace --gui --window-smoke`):
 `stop_reason: memory-fault`, `calls: 56831`,
-`instructions_executed: 1176353` (was 1176285 through Cycle 18;
-+68 from the Cycle-18 quantum-gate fix changing interleaving),
+`instructions_executed: 1165345` (was 1176353 at Cycle 19.1; the
+delta comes from Cycle-20 SABD/FMA value corrections on the init
+path — same guest-visible stopping point),
 memory fault at pc `0x100b74c68`
 accessing `0x0`; stderr ends with
 `fatal runtime error: failed to initiate panic, error 0, aborting`.

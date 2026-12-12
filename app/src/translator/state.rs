@@ -27,6 +27,16 @@ pub struct GuestState {
     /// (implementation-defined monitor policy, see
     /// `docs/architecture/semantic-defects.md`).
     pub excl_reservation: u64,
+    /// Floating-point control register (Cycle 20; DDI0487 C5.2.8).
+    /// Stored masked to `isa::FPCR_WRITABLE_MASK` (RES0/RAZ-WI bits
+    /// read as zero). Reset value modelled as 0 (the manual leaves
+    /// most fields UNKNOWN on warm reset; 0 is the conventional
+    /// EL0 reset). Per-guest-thread state.
+    pub fpcr: u32,
+    /// Floating-point status register (Cycle 20; DDI0487 C5.2.10).
+    /// Cumulative flags IOC/DZC/OFC/UFC/IXC/IDC/QC, stored masked
+    /// to `isa::FPSR_WRITABLE_MASK`. Per-guest-thread state.
+    pub fpsr: u32,
 }
 
 pub(super) const SP_DISP: i32 = std::mem::offset_of!(GuestState, sp) as i32;
@@ -34,6 +44,8 @@ pub(super) const NZCV_DISP: i32 = std::mem::offset_of!(GuestState, nzcv) as i32;
 pub(super) const PC_DISP: i32 = std::mem::offset_of!(GuestState, pc) as i32;
 pub(super) const BUDGET_DISP: i32 = std::mem::offset_of!(GuestState, budget_remaining) as i32;
 pub(super) const EXCL_DISP: i32 = std::mem::offset_of!(GuestState, excl_reservation) as i32;
+pub(super) const FPCR_DISP: i32 = std::mem::offset_of!(GuestState, fpcr) as i32;
+pub(super) const FPSR_DISP: i32 = std::mem::offset_of!(GuestState, fpsr) as i32;
 
 pub(super) fn x_disp(reg: u8) -> i32 {
     (u32::from(reg) * 8) as i32
@@ -90,8 +102,17 @@ pub(super) const STATE: Reg = Reg::Rbx;
 pub(super) const MEM_BASE: Reg = Reg::R12;
 pub(super) const MEM_VA: Reg = Reg::R13;
 
-/// Bytes of stack reserved in a block prologue for xmm6..xmm15 saves.
-pub(super) const XMM_SAVE_BYTES: i64 = 160;
+/// Bytes of stack reserved in a block prologue: xmm6..xmm15 saves
+/// (160 bytes) plus the host MXCSR save slot and one scratch slot
+/// (Cycle 20 FP-state work), rounded up to a 16-byte multiple.
+pub(super) const XMM_SAVE_BYTES: i64 = 176;
+
+/// Offset (from RSP at a guest-instruction boundary, i.e. with the
+/// save area at `[rsp..rsp+176)`) of the saved host MXCSR.
+pub(super) const HOST_MXCSR_OFF: i32 = 160;
+/// Offset of the MXCSR scratch slot used by the FPSR merge and by
+/// the FPCR->MXCSR synchronisation sequence.
+pub(super) const TMP_MXCSR_OFF: i32 = 164;
 
 /// XMM register by encoding index (the `Reg` enum doubles as the index).
 pub(super) fn xmm_reg(idx: u32) -> Reg {
@@ -127,15 +148,142 @@ pub(super) fn emit_xmm_saves(buf: &mut CodeBuffer) {
         let slot = Operand::Mem(Mem::new(Reg::Rsp, (i * 16) as i32));
         buf.movups_store(slot, xmm_reg(6 + i));
     }
+    // Cycle 20: save the host MXCSR, then program MXCSR from the
+    // guest FPCR so the block (and the label-0 capture/sync that
+    // follows the prologue) starts from guest rounding/flush state
+    // with cleared exception flags, never the host's leftovers.
+    // STATE (rbx) is already pinned by the caller at this point.
+    buf.stmxcsr(Operand::Mem(Mem::new(Reg::Rsp, HOST_MXCSR_OFF)));
+    emit_mxcsr_set_from_fpcr(buf);
 }
 
-/// Restore XMM6..XMM15 saved by `emit_xmm_saves` and release the area.
+/// Restore XMM6..XMM15 and the host MXCSR saved by
+/// `emit_xmm_saves`, release the area, and merge the guest MXCSR
+/// cumulative flags into `state.fpsr` first (Cycle 20). Runs in
+/// both epilogues (legacy return and the engine's shared stub);
+/// `STATE` (rbx) still points at the guest state here. Clobbers
+/// rcx/rdx/r8 only (rax carries the exit code / x0 result).
 pub(super) fn emit_xmm_restores(buf: &mut CodeBuffer) {
+    emit_fpsr_merge_from_mxcsr(buf);
+    buf.ldmxcsr(Operand::Mem(Mem::new(Reg::Rsp, HOST_MXCSR_OFF)));
     for i in 0..10u32 {
         let slot = Operand::Mem(Mem::new(Reg::Rsp, (i * 16) as i32));
         buf.movups_load(xmm_reg(6 + i), slot);
     }
     buf.alu_imm(AluOp::Add, Reg::Rsp, XMM_SAVE_BYTES, OpSize::Q);
+}
+
+/// Merge MXCSR cumulative exception flags into `state.fpsr`
+/// (OR-accumulate; guest MSR writes replace the register, hardware
+/// events since then accumulate on top). MXCSR bit map:
+/// IE(0)->IOC, DE(1)->IDC, ZE(2)->DZC, OE(3)->OFC, UE(4)->UFC,
+/// PE(5)->IXC. Clobbers rcx/rdx/r8. Requires the save area at
+/// `[rsp..rsp+176)` (guest-boundary stack depth).
+pub(super) fn emit_fpsr_merge_from_mxcsr(buf: &mut CodeBuffer) {
+    buf.stmxcsr(Operand::Mem(Mem::new(Reg::Rsp, TMP_MXCSR_OFF)));
+    buf.mov_from(
+        Reg::Rcx,
+        Operand::Mem(Mem::new(Reg::Rsp, TMP_MXCSR_OFF)),
+        OpSize::D,
+    );
+    buf.alu_reg(AluOp::Xor, Operand::Reg(Reg::Rdx), Reg::Rdx, OpSize::D);
+    // (mxcsr_shift, fpsr_shift) per flag, in MXCSR-bit order.
+    for (src_bit, dst_bit) in [(0u8, 0u8), (2, 1), (3, 2), (4, 3), (5, 4), (1, 7)] {
+        buf.mov_reg(Reg::R8, Operand::Reg(Reg::Rcx), OpSize::D);
+        if src_bit > 0 {
+            buf.shift_imm(ShiftOp::Shr, Reg::R8, src_bit, OpSize::D);
+        }
+        buf.alu_imm(AluOp::And, Reg::R8, 1, OpSize::D);
+        if dst_bit > 0 {
+            buf.shift_imm(ShiftOp::Shl, Reg::R8, dst_bit, OpSize::D);
+        }
+        buf.alu_reg(AluOp::Or, Operand::Reg(Reg::Rdx), Reg::R8, OpSize::D);
+    }
+    buf.alu_reg(
+        AluOp::Or,
+        Operand::Mem(Mem::new(STATE, FPSR_DISP)),
+        Reg::Rdx,
+        OpSize::D,
+    );
+}
+
+/// Program the host MXCSR from `state.fpcr` (no flag merge):
+/// rounding RC from RMode with the ARM->x86 bit permutation
+/// (RN00->00, RP01->10 RU, RM10->01 RD, RZ11->11), FTZ when
+/// FZ|AH, DAZ when FZ|FIZ|AH; AH additionally forces RN (DDI0487
+/// alternate-handling model). Exception masks are all set
+/// (0x1F80 base) so cumulative flags capture regardless of the
+/// ARM trap enables (FP traps themselves are not modelled; see
+/// semantic-defects SD-20). Clobbers rax/rcx/rdx/r9/r10/r11.
+/// DN/AHP/EBF/NEP/trap-enable fields affect no MXCSR bit and are
+/// carried in `state.fpcr` only.
+pub(super) fn emit_mxcsr_set_from_fpcr(buf: &mut CodeBuffer) {
+    buf.mov_from(
+        Reg::R10,
+        Operand::Mem(Mem::new(STATE, FPCR_DISP)),
+        OpSize::D,
+    );
+    // rcx = RMode (bits23:22); rdx = swap(rcx) with AH kill below.
+    buf.mov_reg(Reg::Rcx, Operand::Reg(Reg::R10), OpSize::D);
+    buf.shift_imm(ShiftOp::Shr, Reg::Rcx, 22, OpSize::D);
+    buf.alu_imm(AluOp::And, Reg::Rcx, 3, OpSize::D);
+    buf.mov_reg(Reg::Rdx, Operand::Reg(Reg::Rcx), OpSize::D);
+    buf.shift_imm(ShiftOp::Shr, Reg::Rdx, 1, OpSize::D);
+    buf.alu_imm(AluOp::And, Reg::Rcx, 1, OpSize::D);
+    buf.shift_imm(ShiftOp::Shl, Reg::Rcx, 1, OpSize::D);
+    buf.alu_reg(AluOp::Or, Operand::Reg(Reg::Rdx), Reg::Rcx, OpSize::D);
+    // r9 = AH; rdx &= ~(ah*3) forces RN under AH=1.
+    buf.mov_reg(Reg::R9, Operand::Reg(Reg::R10), OpSize::D);
+    buf.shift_imm(ShiftOp::Shr, Reg::R9, 1, OpSize::D);
+    buf.alu_imm(AluOp::And, Reg::R9, 1, OpSize::D);
+    buf.mov_reg(Reg::Rcx, Operand::Reg(Reg::R9), OpSize::D);
+    buf.shift_imm(ShiftOp::Shl, Reg::Rcx, 1, OpSize::D);
+    buf.alu_reg(AluOp::Or, Operand::Reg(Reg::Rcx), Reg::R9, OpSize::D);
+    buf.alu_imm(AluOp::Xor, Reg::Rcx, -1, OpSize::D);
+    buf.alu_reg(AluOp::And, Operand::Reg(Reg::Rdx), Reg::Rcx, OpSize::D);
+    // rax = 0x1F80 | rc<<13 | DAZ/FTZ masks (arithmetic 0/1 -> mask
+    // via -(needed) & bit; no NOT/NEG opcode in the encoder).
+    buf.mov_imm(Reg::Rax, 0x1F80, OpSize::D);
+    buf.shift_imm(ShiftOp::Shl, Reg::Rdx, 13, OpSize::D);
+    buf.alu_reg(AluOp::Or, Operand::Reg(Reg::Rax), Reg::Rdx, OpSize::D);
+    // rcx = FZ, rdx = FIZ, r9 = AH (keep ah in r9).
+    buf.mov_reg(Reg::Rcx, Operand::Reg(Reg::R10), OpSize::D);
+    buf.shift_imm(ShiftOp::Shr, Reg::Rcx, 24, OpSize::D);
+    buf.alu_imm(AluOp::And, Reg::Rcx, 1, OpSize::D);
+    buf.mov_reg(Reg::Rdx, Operand::Reg(Reg::R10), OpSize::D);
+    buf.alu_imm(AluOp::And, Reg::Rdx, 1, OpSize::D);
+    // r11 = FZ|AH (FTZ needed); rcx = FZ|FIZ|AH (DAZ needed).
+    buf.mov_reg(Reg::R11, Operand::Reg(Reg::Rcx), OpSize::D);
+    buf.alu_reg(AluOp::Or, Operand::Reg(Reg::R11), Reg::R9, OpSize::D);
+    buf.alu_reg(AluOp::Or, Operand::Reg(Reg::Rcx), Reg::Rdx, OpSize::D);
+    buf.alu_reg(AluOp::Or, Operand::Reg(Reg::Rcx), Reg::R9, OpSize::D);
+    // DAZ (bit6): rax |= -rcx & 0x40
+    buf.mov_reg(Reg::Rdx, Operand::Reg(Reg::Rcx), OpSize::D);
+    buf.alu_imm(AluOp::Xor, Reg::Rdx, -1, OpSize::D);
+    buf.alu_imm(AluOp::Add, Reg::Rdx, 1, OpSize::D);
+    buf.alu_imm(AluOp::And, Reg::Rdx, 0x40, OpSize::D);
+    buf.alu_reg(AluOp::Or, Operand::Reg(Reg::Rax), Reg::Rdx, OpSize::D);
+    // FTZ (bit15): rax |= -r11 & 0x8000
+    buf.mov_reg(Reg::Rdx, Operand::Reg(Reg::R11), OpSize::D);
+    buf.alu_imm(AluOp::Xor, Reg::Rdx, -1, OpSize::D);
+    buf.alu_imm(AluOp::Add, Reg::Rdx, 1, OpSize::D);
+    buf.alu_imm(AluOp::And, Reg::Rdx, 0x8000, OpSize::D);
+    buf.alu_reg(AluOp::Or, Operand::Reg(Reg::Rax), Reg::Rdx, OpSize::D);
+    buf.mov_to(
+        Operand::Mem(Mem::new(Reg::Rsp, TMP_MXCSR_OFF)),
+        Reg::Rax,
+        OpSize::D,
+    );
+    buf.ldmxcsr(Operand::Mem(Mem::new(Reg::Rsp, TMP_MXCSR_OFF)));
+}
+
+/// Merge accumulated MXCSR flags into `state.fpsr`, then reprogram
+/// MXCSR from the current FPCR (used at block entry, at internal
+/// backward edges to label 0 via the entry sync, on MSR to FPCR,
+/// and before MRS of FPSR). Clobbers rax/rcx/rdx/r8/r9/r10/r11.
+pub(super) fn emit_mxcsr_capture_and_sync(buf: &mut CodeBuffer) {
+    emit_fpsr_merge_from_mxcsr(buf);
+    emit_mxcsr_set_from_fpcr(buf);
 }
 pub(super) fn size(sf: bool) -> OpSize {
     if sf { OpSize::Q } else { OpSize::D }

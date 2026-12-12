@@ -1658,3 +1658,113 @@ independence preserved):
 - Gates: fmt/clippy (`-D warnings`) clean, 149/149 tests, zero
   fallback, no TEMP traps.
 
+## Cycle 20 - floating-point correctness: fused multiply-add, FPCR/FPSR state, SIMD lane aliasing
+
+Specification-driven FP audit against DDI0487 (incl. C5.2.8 FPCR,
+C5.2.10 FPSR, D23.3 system-move template) and the Intel SDM (VFMADD
+encodings), in incremental per-family commits:
+
+- **SABD/UABD/SABA/UABA (`19a122d`):** translator SABD saturated
+  the difference (wrong: `|-128 - 127|` in i8 is 0xFF, not 127),
+  UABD never subtracted, and the saturating-accumulate forms were
+  missing. All four corrected in both backends (signed ordering via
+  cmov + element-width subtract; saturating accumulate with
+  max/min clamps), with saturation-boundary tests.
+- **Genuinely fused FMA (`1841371`, `591e57f`):** the translator
+  previously emitted separate mul + add/sub (double rounding) AND
+  had the wrong sign forms for FMSUB/FNMADD/FNMSUB against the
+  DDI0487 DP3 formulation (operand1 negated iff o1 != o0, addend
+  negated iff o1). The interpreter's fused path used a
+  result-negation formulation with the same sign errors. Now:
+  hardware `VFMADD213SS/SD` (new VEX encoder in `x86_64/mod.rs`,
+  opcode verified against the Intel SDM) when
+  `std::is_x86_feature_detected!("fma")` — capability is detected,
+  never silently assumed; otherwise a software single-rounding
+  sequence (f32 via exact f64 pipeline; f64 via Dekker
+  two-product/two-sum, see SD-23 for the documented fallback
+  boundary). Vector FMLA/FMLS use the same per-lane fused helper
+  (FMLS negates operand1). Distinguishing tests: `(1+2^-12)^2 -
+  (1+2^-11)` fused = 2^-24 vs unfused 0 (scalar S, vector lane,
+  interpreter), Dekker D case `(1+2^-28)^2 - (1+2^-27)` = 2^-56
+  under the forced software path, FNMSUB sign case. One older
+  translator test that encoded the wrong FNMSUB semantics was
+  corrected to the specification value. Native
+  `instructions_weighted` moved 748,056 -> 748,130 with the sign
+  corrections (same outcome/callouts/pc/blocks/fallback).
+- **FP architectural state (`fpcr`/`fpsr`):** `GuestState` gains
+  `fpcr`/`fpsr` appended after `excl_reservation` (offsets stable;
+  reset value modelled 0 — the manual leaves most fields UNKNOWN on
+  warm reset). New `Decoded::FpSysReg` decodes MRS/MSR to FPCR/FPSR
+  only (S3_3_C4_C4_0/1 in the D23.3 template, checked after
+  Hint/CLREX/Barrier which share the prefix); every other
+  system-register move remains a loud decode error. Writes mask to
+  `isa::FPCR_WRITABLE_MASK` (0x07C8BF07) / `FPSR_WRITABLE_MASK`
+  (0x0800009F): RES0 bits and the AArch64 RAZ/WI Stride/Len fields
+  read as zero. The interpreter mirrors this with a raw-word arm
+  (Rt=31 is XZR both directions) and per-thread snapshot fields in
+  `InterpCtx`; the engine preserves the pair automatically via
+  whole-`GuestState` `ThreadCtx` clones.
+- **Translator MXCSR synchronisation:** the block prologue saves
+  the host MXCSR (new slot in the XMM save area, grown 160 -> 176
+  bytes; slots at +160 host save, +164 scratch) and programs MXCSR
+  from the guest FPCR; label 0 (the entry_disp/chaining point)
+  captures MXCSR flags into `state.fpsr` then re-syncs, so chained
+  blocks and internal backward edges keep correct rounding and
+  cumulative flags; both epilogues (legacy return and the engine's
+  shared stub, via the folded `emit_xmm_restores`) merge flags and
+  restore the host MXCSR — no guest rounding/flush state leaks
+  into host Rust code between blocks. Mapping: RMode ->
+  MXCSR.RC with the ARM->x86 bit permutation (RN00->00, RP01->10,
+  RM10->01, RZ11->11), FZ -> FTZ, FZ|FIZ|AH -> DAZ, AH forces RN
+  (alternate-handling model, C5.2.8). MSR to FPCR re-syncs
+  immediately (capture first); MRS of FPSR merges first so
+  same-block reads observe the block's own FP events. Interpreter
+  FPSR accumulation covers IOC/DZC/OFC/IXC (incl. FRINTX) with
+  trap-enable suppression of cumulative bits. Limitations are
+  recorded as SD-19 (interpreter rounding/flush, DN in both
+  backends), SD-20 (no FP traps; translator capture ignores
+  trap-enable suppression), SD-21 (interpreter subset), SD-22
+  (QC never set).
+- **SIMD lane-aliasing audit (real defects found and fixed):**
+  `lower_simd_permute` loaded/stored lane-by-lane directly in
+  guest memory, so ZIP/UZP/TRN with Rd==Rn or Rd==Rm read
+  already-overwritten source lanes (reproduced: ZIP1 Rd==Rn gave
+  `[0,10,10,11,10,12,11,13]` instead of `[0,10,1,11,2,12,3,13]`).
+  REV64/REV32/REV16 (misc) had the same flaw, as did the
+  upper-half narrowing forms (SQXTN2 family) and FCVTN-Q, which
+  write destination lanes ahead of unread source lanes. Fixes
+  stage sources before any store: permute stages Rn/Rm into GPR
+  pairs (R8/R9, R10/R11) with staged-lane extraction; REV stages
+  Rn; narrowing stages Rn into R10/R11 (the clamp sub-arms use
+  R8/Rcx); FCVTN stages D lanes in xmm8/xmm9 via `movsd_load`
+  (the same SSE-load pattern as scalar FCVT). Audited-safe
+  without change: EXT (already GPR-staged), DUP/INS element ops
+  (host-register staged), per-lane three-same including
+  MLA/MLS/SABA/UABA (own lane read before written), pairwise
+  three-same and SADDLP/UADDLP (output lane i written only after
+  source lanes 2i/2i+1 are consumed), horizontal reductions (all
+  lanes read before the single store), FCVTL widening
+  (consumption order). Long three-same (SADDL etc.) remains
+  unimplemented in the translator and fails loudly rather than
+  computing incorrectly. Regression tests cover Rd==Rn, Rd==Rm
+  and Rd==Rn==Rm for permute, REV64/16 Rd==Rn, SQXTN2 Rd==Rn and
+  FCVTN Rd==Rn.
+- **FRINT/compare spot audits:** FRINTN ties-to-even verified in
+  both backends (2.5 -> 2, 3.5 -> 4); interpreter FRINTX signals
+  IXC where FRINTN does not. FCMP/FCCMP NaN yields unordered NZCV
+  (0,0,1,1) + IOC; FMAXNM/FMINNM numeric-operand selection was
+  already covered and re-verified.
+- **Endpoint (honest):** native unchanged — outcome unsupported
+  import `__Unwind_RaiseException` at pc `0x100b9399c`, callouts
+  56,827, blocks_compiled 5,341, weighted 748,130, fallback 0.
+  Interpreter (full GUI trace re-run): same stop (memory-fault
+  `0x100b74c68`), same calls 56,831, instructions_executed
+  1,165,345 (was 1,176,353 at Cycle 19.1; the delta comes from
+  the Cycle-20 SABD/FMA value corrections altering FP results on
+  the init path — the guest-visible stopping point is identical).
+- Gates: fmt/clippy (`-D warnings`) clean, 165/165 tests
+  (11 added: decoder sysreg encodings, interpreter masking/flag
+  events incl. trap suppression, translator directed rounding
+  RP-vs-RN + FPSR capture + FRINTN, engine entry/epilogue capture,
+  MXCSR encoder bytes, 4 aliasing families), zero fallback.
+

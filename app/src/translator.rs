@@ -349,6 +349,14 @@ pub(super) fn lower_block_inner(
     // must re-run the gate; marking label 0 after the gate let
     // such loops bypass it and spin in host code forever.
     buf.mark_label(0);
+    // Cycle 20 FP-state entry sync: capture any MXCSR flags left by
+    // a chained predecessor block into state.fpsr, then program
+    // MXCSR from this thread's FPCR. Label 0 binds here (at
+    // entry_disp), so dispatcher entries, chained slot edges and
+    // internal jumps to the first instruction all pass through;
+    // the prologue's set-only sync already cleared the host flags
+    // on first entry, so that first capture merges zeros.
+    emit_mxcsr_capture_and_sync(&mut buf);
     if mode == LowerMode::Engine {
         // Budget gate at the post-prologue entry: chained edges and
         // dispatcher entries both land here, so looping through
@@ -555,6 +563,7 @@ fn translate_instr(
             | Decoded::FpDp3 { .. }
             | Decoded::FpCompare { .. }
             | Decoded::FpMovImm { .. }
+            | Decoded::FpSysReg { .. }
     ) {
         ctx.cache.invalidate();
     }
@@ -601,6 +610,47 @@ fn translate_instr(
             // execution would require real barrier semantics
             // (ARM DDI0487); do not reuse this lowering there.
             buf.nop();
+            Ok(())
+        }
+        Decoded::FpSysReg { write, fpsr, rt } => {
+            // MRS/MSR FPCR/FPSR (Cycle 20). Writes are masked to
+            // the writable fields (RES0/RAZ-WI read as zero); MSR
+            // reads Rt through the ZR view (Rt=31 writes zero).
+            // MSR to FPCR re-syncs MXCSR immediately (flags merge
+            // first); MRS of FPSR merges MXCSR flags first so a
+            // same-block read observes this block's FP events.
+            let disp = if fpsr { FPSR_DISP } else { FPCR_DISP };
+            if write {
+                let mask = if fpsr {
+                    crate::isa::FPSR_WRITABLE_MASK
+                } else {
+                    crate::isa::FPCR_WRITABLE_MASK
+                };
+                load_guest_c(buf, &mut ctx.cache, Reg::Rax, rt, false);
+                buf.alu_imm(AluOp::And, Reg::Rax, mask as i64, OpSize::D);
+                buf.mov_to(Operand::Mem(Mem::new(STATE, disp)), Reg::Rax, OpSize::D);
+                ctx.cache.invalidate_host(Reg::Rax);
+                if !fpsr {
+                    emit_mxcsr_capture_and_sync(buf);
+                    for h in [Reg::Rcx, Reg::Rdx, Reg::R8, Reg::R9, Reg::R10, Reg::R11] {
+                        ctx.cache.invalidate_host(h);
+                    }
+                }
+            } else {
+                if fpsr {
+                    emit_fpsr_merge_from_mxcsr(buf);
+                    for h in [Reg::Rcx, Reg::Rdx, Reg::R8] {
+                        ctx.cache.invalidate_host(h);
+                    }
+                }
+                buf.mov_from(Reg::Rax, Operand::Mem(Mem::new(STATE, disp)), OpSize::D);
+                store_guest(buf, Reg::Rax, rt, false);
+                if rt != 31 {
+                    ctx.cache.note_store(rt, false, Reg::Rax);
+                } else {
+                    ctx.cache.invalidate_host(Reg::Rax);
+                }
+            }
             Ok(())
         }
         Decoded::MovWide {

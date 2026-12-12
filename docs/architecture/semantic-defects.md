@@ -304,3 +304,89 @@ implementation-defined choice within DDI0487's allowances:
   pass: load Rn SP-aware unconditionally in both backends; add
   CMP-SP regression tests (flags + result) per backend.
 
+## SD-19: FPCR rounding/flush/NaN controls only partially enforced (Cycle 20)
+
+- **Where:** interpreter scalar/vector FP ops (cpu.rs, Rust f64 ops
+  are round-to-nearest only); translator DN handling (both backends).
+- **Defect:** FPCR is stored per-thread (Cycle 20) and the translator
+  programs MXCSR from it (RMode -> RC with ARM->x86 bit permutation,
+  FZ -> FTZ, FZ|FIZ|AH -> DAZ, AH forces RN + flush per the DDI0487
+  alternate-handling model), so directed rounding and flush-to-zero
+  DO take effect under the translator. The interpreter ignores
+  RMode (always RN), FZ/FIZ (denormals preserved) and DN (NaN
+  payloads propagate). DN (default-NaN substitution) is unimplemented
+  in BOTH backends: NaN results keep payloads/signs from host
+  arithmetic instead of the default NaN `0x7FC00000`/`0x7FF8000000000000`.
+- **Fix direction:** interpreter: wrap scalar add/sub/mul/div/sqrt/
+  fma with software directed-rounding helpers when RMode != RN
+  (conversions already have explicit rmode forms); DN: post-op
+  NaN-result check per backend when FPCR.DN=1 (careful: FABS/FNEG
+  and FMAX/FMIN under AH are exempt per DDI0487 C5.2.8).
+
+## SD-20: FP exception traps unimplemented; translator ignores trap-enable suppression
+
+- **Where:** translator MXCSR sync (`emit_mxcsr_set_from_fpcr`,
+  translator/state.rs); interpreter `fp_raise` (cpu.rs).
+- **Defect:** FPCR trap-enable bits (IDE/IXE/UFE/OFE/DZE/IOE) are
+  stored but never trap in either backend. The translator syncs
+  MXCSR with all exception masks set (0x1F80 base), so hardware
+  cumulative flags capture into FPSR even when the matching ARM
+  trap enable is 1 (spec: trapped events do not update the
+  cumulative bit). The interpreter suppresses the cumulative-bit
+  update when the enable is set (correct flag rule) but still
+  raises no trap. A guest enabling FP traps observes neither a
+  trap nor (translator) suppression.
+- **Fix direction:** add a synchronous FP-trap exit kind to engine
+  and interpreter when an event coincides with its enable bit;
+  translator: clear MXCSR flag bits for trapped classes at merge
+  time (mask per FPCR enables) once traps exist.
+
+## SD-21: interpreter FPSR accumulation is a subset (Cycle 20)
+
+- **Where:** interpreter FP blocks (cpu.rs `fp_flags_binary`,
+  DP1/DP2/DP3/FCMP/FCCMP arms).
+- **Defect:** the interpreter sets only IOC (invalid from non-NaN
+  inputs, FSQRT<0, NaN compares), DZC (finite/0 division), OFC|IXC
+  (overflow to infinity from finite inputs) and IXC for FRINTX.
+  It does not set IDC/UFC (input-denormal/underflow detection),
+  conversion-op flags (FCVT saturation/inexact), or any vector-op
+  flags. The translator captures the full MXCSR exception set
+  (including UFC/IDC) at block entry, block exit, MSR-FPCR and
+  MRS-FPSR merge points, but likewise has no QC source (SD-22).
+- **Fix direction:** interpreter: denormal input checks (cheap:
+  exponent-zero tests in `get_f` consumers) and conversion flag
+  rules in the FpConv block; vector ops: per-lane event ORs.
+
+## SD-22: FPSR.QC never set by saturating Advanced SIMD ops
+
+- **Where:** interpreter three-same saturating arms and translator
+  saturating arms (SQADD/UQADD/SQSUB/UQSUB/SQXTN/UQXTN/SQXTUN/
+  SABA/UABA/SQABS/SQNEG and scalar forms) in cpu.rs / simd.rs.
+- **Defect:** DDI0487 requires QC=1 in FPSR once any Advanced SIMD
+  saturating operation saturates since QC was last written 0. Bit 27
+  is guest-writable via MSR FPSR (mask includes it) but no op sets
+  it: MXCSR has no QC equivalent for the translator to capture, and
+  the interpreter's saturating arms don't OR it in. Guest-visible
+  only through MRS FPSR after saturating ops.
+- **Fix direction:** interpreter: OR FPSR.QC in each saturating arm
+  when the clamp engages. Translator: per-arm saturation detection
+  (compare-based, as in the SABA/UABA arms) OR-ing QC into
+  state.fpsr directly.
+
+## SD-23: translator software-fallback FMA can double-round huge finite operands
+
+- **Where:** `emit_fused_d64_software` (translator/fp.rs), used only
+  when the host lacks FMA (`std::is_x86_feature_detected!("fma")`
+  false); the hardware VFMADD213 path is exact.
+- **Defect:** the Dekker double-double path falls back to unfused
+  mul+add for non-finite operands or |operand| > 1e300 (splitter
+  overflow guard), which can double-round where a true fused op
+  would not. The f32 software path (exact f64 pipeline) is
+  single-rounding-equivalent under round-to-nearest only; under
+  directed rounding modes the intermediate f64 rounding can leak
+  into the f32 result. Hosts with FMA (all currently tested hosts,
+  including CI-equivalent x86-64 with FMA3) never take these paths.
+- **Fix direction:** extend the Dekker guard boundary with scaling
+  for huge finite operands, or route the fallback through a
+  correctly-rounded software fma (big-integer) implementation.
+

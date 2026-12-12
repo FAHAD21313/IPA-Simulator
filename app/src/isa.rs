@@ -26,6 +26,26 @@ pub fn width_mask(sf: bool) -> u64 {
     if sf { u64::MAX } else { 0xFFFF_FFFF }
 }
 
+/// Writable FPCR bits (DDI0487 C5.2.8): AHP(26), DN(25), FZ(24),
+/// RMode(23:22), FZ16(19), IDE(15), EBF(13), IXE/UFE/OFE/DZE/IOE
+/// (12:8), NEP(2), AH(1), FIZ(0). All other bits are RES0 (read as
+/// zero, writes ignored) or RAZ/WI in AArch64 state (Stride(21:20),
+/// Len(18:16)); modelling RAZ/WI keeps read-back values zero.
+pub const FPCR_WRITABLE_MASK: u32 = 0x07C8_BF07;
+
+/// Writable FPSR bits (DDI0487 C5.2.10): QC(27), IDC(7), IXC(4),
+/// UFC(3), OFC(2), DZC(1), IOC(0). Bits 31:28 are RES0 in AArch64
+/// (they carry NZCV only in the AArch32 view); the rest are RES0.
+pub const FPSR_WRITABLE_MASK: u32 = 0x0800_009F;
+
+/// FPSR cumulative flag bits: IOC/DZC/OFC/UFC/IXC/IDC/QC.
+pub const FPSR_IOC: u32 = 1 << 0;
+pub const FPSR_DZC: u32 = 1 << 1;
+pub const FPSR_OFC: u32 = 1 << 2;
+pub const FPSR_UFC: u32 = 1 << 3;
+pub const FPSR_IXC: u32 = 1 << 4;
+pub const FPSR_IDC: u32 = 1 << 7;
+
 /// Architectural `DecodeBitMasks(N, imms, immr, datasize)`:
 /// the logical-immediate bitmask for a 32- or 64-bit datasize, or
 /// `None` for reserved encodings.

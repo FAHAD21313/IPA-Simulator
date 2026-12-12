@@ -1159,3 +1159,198 @@ fn fmadd_fused_distinguishes_from_unfused() {
     crate::translator::fp::set_fma_override(None);
     assert_eq!(st3.v[3] as u64, 0x3C70_0000_0000_0000u64, "fma d (dekker)");
 }
+
+#[test]
+fn fpcr_msr_mrs_masking_and_directed_rounding() {
+    // Masking: all-ones write reads back FPCR_WRITABLE_MASK.
+    let mut st = GuestState::default();
+    st.x[0] = u64::MAX;
+    set_v_f64(&mut st, 3, 1.0);
+    set_v_f64(&mut st, 4, f64::from_bits(0x3CA0_0000_0000_0000)); // 2^-53
+    let words = [
+        synth::msr_fpcr(0),
+        synth::mrs_fpcr(1),
+        synth::fp_dp2(1, 2, 4, 3, 2), // fadd d2, d3, d4
+        synth::ret(),
+    ];
+    let mut mem = fresh_mem();
+    run(&words, &mut st, &mut mem);
+    assert_eq!(st.x[1], u64::from(crate::isa::FPCR_WRITABLE_MASK));
+    // RP mode (RMode=01): 1.0 + 2^-53 (half ulp) rounds up to 1+2^-52.
+    let mut st = GuestState::default();
+    st.x[0] = 0x0040_0000; // RMode=01 (RP)
+    set_v_f64(&mut st, 3, 1.0);
+    set_v_f64(&mut st, 4, f64::from_bits(0x3CA0_0000_0000_0000));
+    run(&words, &mut st, &mut mem);
+    assert_eq!(st.x[1], 0x0040_0000);
+    assert_eq!(st.v[2] as u64, 0x3FF0_0000_0000_0001, "RP rounds up");
+    // RN control (RMode=00): ties-to-even keeps 1.0.
+    let mut st = GuestState::default();
+    st.x[0] = 0;
+    set_v_f64(&mut st, 3, 1.0);
+    set_v_f64(&mut st, 4, f64::from_bits(0x3CA0_0000_0000_0000));
+    run(&words, &mut st, &mut mem);
+    assert_eq!(st.v[2] as u64, 0x3FF0_0000_0000_0000, "RN ties to even");
+}
+
+#[test]
+fn fpsr_capture_after_fdiv_by_zero_translator() {
+    // MXCSR flags merge into FPSR at MRS (same block) and at exit.
+    let mut st = GuestState::default();
+    set_v_f64(&mut st, 0, 1.0);
+    set_v_f64(&mut st, 1, 0.0);
+    let words = [
+        synth::fp_dp2(1, 1, 1, 0, 2), // fdiv d2, d0, d1
+        synth::mrs_fpsr(5),
+        synth::ret(),
+    ];
+    let mut mem = fresh_mem();
+    run(&words, &mut st, &mut mem);
+    assert_ne!(
+        st.x[5] & u64::from(crate::isa::FPSR_DZC),
+        0,
+        "MRS FPSR sees DZC"
+    );
+    assert_ne!(
+        st.fpsr & crate::isa::FPSR_DZC,
+        0,
+        "state.fpsr captured at exit"
+    );
+}
+
+#[test]
+fn frintn_ties_to_even_translator() {
+    // FRINTN (grp 001000): 2.5 -> 2, 3.5 -> 4 (ties to even).
+    let mut st = GuestState::default();
+    set_v_f64(&mut st, 0, 2.5);
+    set_v_f64(&mut st, 2, 3.5);
+    let words = [
+        synth::fp_dp1(1, 0b001_000, 0, 1),
+        synth::fp_dp1(1, 0b001_000, 2, 3),
+        synth::ret(),
+    ];
+    let mut mem = fresh_mem();
+    run(&words, &mut st, &mut mem);
+    assert_eq!(get_f64(&st, 1), 2.0);
+    assert_eq!(get_f64(&st, 3), 4.0);
+}
+
+#[test]
+fn simd_permute_lane_aliasing_cycle20() {
+    // Rd==Rn, Rd==Rm and Rd==Rn==Rm must read both operands fully
+    // before writing any destination lane (.8B forms).
+    let perm = |op: u32, rm: u32, rn: u32, rd: u32| -> u32 {
+        (0b01110 << 24) | (rm << 16) | (op << 11) | (rn << 5) | rd
+    };
+    let pack8 = |b: [u8; 8]| -> u128 {
+        let mut v = 0u128;
+        for (i, x) in b.iter().enumerate() {
+            v |= u128::from(*x) << (8 * i);
+        }
+        v
+    };
+    let seed = |st: &mut GuestState| {
+        st.v[0] = pack8([0, 1, 2, 3, 4, 5, 6, 7]);
+        st.v[1] = pack8([10, 11, 12, 13, 14, 15, 16, 17]);
+    };
+    let mut mem = fresh_mem();
+    // ZIP1 Rd==Rn (V0 <- zip(V0,V1))
+    let mut st = GuestState::default();
+    seed(&mut st);
+    run(&[perm(0b00111, 1, 0, 0), synth::ret()], &mut st, &mut mem);
+    assert_eq!(st.v[0], pack8([0, 10, 1, 11, 2, 12, 3, 13]), "zip1 Rd==Rn");
+    // ZIP1 Rd==Rm (V1 <- zip(V0,V1))
+    let mut st = GuestState::default();
+    seed(&mut st);
+    run(&[perm(0b00111, 1, 0, 1), synth::ret()], &mut st, &mut mem);
+    assert_eq!(st.v[1], pack8([0, 10, 1, 11, 2, 12, 3, 13]), "zip1 Rd==Rm");
+    // ZIP1 Rd==Rn==Rm (V0 <- zip(V0,V0))
+    let mut st = GuestState::default();
+    seed(&mut st);
+    run(&[perm(0b00111, 0, 0, 0), synth::ret()], &mut st, &mut mem);
+    assert_eq!(st.v[0], pack8([0, 0, 1, 1, 2, 2, 3, 3]), "zip1 Rd==Rn==Rm");
+    // TRN1 Rd==Rn (V0 <- trn(V0,V1))
+    let mut st = GuestState::default();
+    seed(&mut st);
+    run(&[perm(0b00101, 1, 0, 0), synth::ret()], &mut st, &mut mem);
+    assert_eq!(st.v[0], pack8([0, 10, 2, 12, 4, 14, 6, 16]), "trn1 Rd==Rn");
+    // UZP1 Rd==Rm (V1 <- uzp(V0,V1))
+    let mut st = GuestState::default();
+    seed(&mut st);
+    run(&[perm(0b00011, 1, 0, 1), synth::ret()], &mut st, &mut mem);
+    assert_eq!(st.v[1], pack8([0, 2, 4, 6, 10, 12, 14, 16]), "uzp1 Rd==Rm");
+}
+
+#[test]
+fn simd_rev_aliasing_rd_eq_rn_cycle20() {
+    // REV64/REV16 .8B with Rd==Rn: byte reversal must stage the
+    // source (Cycle-20 aliasing audit; lane-by-lane guest-memory
+    // lowering read overwritten bytes).
+    let misc = |op6: u32, rn: u32, rd: u32| -> u32 {
+        (0b01110 << 24) | (1 << 21) | (op6 << 12) | (0b10 << 10) | (rn << 5) | rd
+    };
+    let pack8 = |b: [u8; 8]| -> u128 {
+        let mut v = 0u128;
+        for (i, x) in b.iter().enumerate() {
+            v |= u128::from(*x) << (8 * i);
+        }
+        v
+    };
+    let mut mem = fresh_mem();
+    // REV64 (op6=0, U=0): full byte reverse.
+    let mut st = GuestState::default();
+    st.v[0] = pack8([0, 1, 2, 3, 4, 5, 6, 7]);
+    run(&[misc(0, 0, 0), synth::ret()], &mut st, &mut mem);
+    assert_eq!(st.v[0], pack8([7, 6, 5, 4, 3, 2, 1, 0]), "rev64 Rd==Rn");
+    // REV16 (op6=1): swap adjacent bytes.
+    let mut st = GuestState::default();
+    st.v[0] = pack8([0, 1, 2, 3, 4, 5, 6, 7]);
+    run(&[misc(1, 0, 0), synth::ret()], &mut st, &mut mem);
+    assert_eq!(st.v[0], pack8([1, 0, 3, 2, 5, 4, 7, 6]), "rev16 Rd==Rn");
+}
+
+#[test]
+fn simd_narrowing_upper_half_aliasing_cycle20() {
+    // SQXTN2 (misc op6=010100, U=0, Q=1, size=0: .16B from .8H)
+    // writes narrowed lanes into the upper half while source
+    // H lanes there are still unread when Rd==Rn.
+    let sqxtn2 = (1u32 << 30) | (0b01110 << 24) | (1 << 21) | (0b010100 << 12) | (0b10 << 10);
+    let h = [256i16, -256, 100, -100, 100, -100, 5, -5];
+    let mut v = 0u128;
+    for (i, x) in h.iter().enumerate() {
+        v |= u128::from(*x as u16) << (16 * i);
+    }
+    let mut st = GuestState::default();
+    st.v[0] = v;
+    let mut mem = fresh_mem();
+    run(&[sqxtn2, synth::ret()], &mut st, &mut mem);
+    // Low 8 bytes unchanged (source H lanes 0..3); upper 8 bytes
+    // hold clamped i8 lanes 0..7: [127,-128,100,-100,100,-100,5,-5].
+    let expect_hi: [u8; 8] = [127, 0x80, 100, 0x9C, 100, 0x9C, 5, 0xFB];
+    let mut expect = v;
+    for (i, b) in expect_hi.iter().enumerate() {
+        let shift = 64 + 8 * i;
+        expect = (expect & !(0xFFu128 << shift)) | (u128::from(*b) << shift);
+    }
+    assert_eq!(st.v[0], expect, "sqxtn2 Rd==Rn");
+}
+
+#[test]
+fn simd_fcvt_n_upper_half_aliasing_cycle20() {
+    // FCVTN.4S/Q from .2D (misc op6=010110, size=1): results land
+    // in S lanes 2..3 (bytes 8..16); with Rd==Rn the first store
+    // would corrupt D lane 1 before it is read.
+    let fcvt =
+        (1u32 << 30) | (0b01110 << 24) | (1 << 22) | (1 << 21) | (0b010110 << 12) | (0b10 << 10);
+    let mut st = GuestState::default();
+    st.v[0] =
+        u128::from(3.0f64.to_bits()) | (u128::from((1.0 + f64::powi(2.0, -24)).to_bits()) << 64);
+    let mut mem = fresh_mem();
+    run(&[fcvt, synth::ret()], &mut st, &mut mem);
+    // Lane0 (bytes0..8) unchanged D0; lane2 = f32(3.0); lane3 =
+    // f32(1+2^-24) = 1.0 exactly (ties-to-even).
+    let expect = u128::from(3.0f64.to_bits())
+        | (u128::from(3.0f32.to_bits()) << 64)
+        | (u128::from(1.0f32.to_bits()) << 96);
+    assert_eq!(st.v[0], expect, "fcvtn Rd==Rn");
+}
