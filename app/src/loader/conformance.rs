@@ -156,13 +156,7 @@ fn conformance_shim_cases() {
     let known = &reg["shim_expected_failures"];
     let mut mismatches = Vec::new();
     for (id, observed, passes) in run_shim_cases() {
-        // QA-07: the audit baseline was recorded in a debug build,
-        // where f64_to_half(smallest subnormal) panics on subtract
-        // overflow; release arithmetic wraps to the correct 0x0001.
-        // The registry entry is therefore debug-only until ISA-07
-        // fixes the conversion for both profiles.
-        let known_fail = known.get(&id).is_some()
-            && !(id == "f64_to_half_5.960464477539063e-8" && !cfg!(debug_assertions));
+        let known_fail = known.get(&id).is_some();
         if passes == known_fail {
             mismatches.push(format!(
                 "shim/{id}: pass={passes} known_fail={known_fail} observed={observed} — update expected_failures.json"

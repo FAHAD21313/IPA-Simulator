@@ -353,7 +353,10 @@ pub fn half_to_f64(h: u16) -> f64 {
                 f <<= 1;
                 e -= 1;
             }
-            let exp64 = (1023 + e - 15) as u64;
+            // Subnormal exponent is -14 (value = frac * 2^-24);
+            // normalization shifts above already moved the leading
+            // bit into place, so the biased exponent is 1023+e-14.
+            let exp64 = (1023 + e - 14) as u64;
             (sign << 63) | (exp64 << 52) | ((f & 0x3FF) << 42)
         }
     } else if exp == 0x1F {
@@ -382,7 +385,10 @@ pub fn f64_to_half(v: f64) -> u16 {
             return sign;
         }
         let m = frac | 0x10_0000_0000_0000;
-        let shift = 43 - e as u32;
+        // Compute in i32 first: `43 - e as u32` wraps for e < 0
+        // (debug subtract-overflow panic; release accidentally
+        // correct via wraparound - QA-07-class divergence).
+        let shift = (43 - e) as u32;
         let half_m = m >> shift;
         let rem = m & ((1u64 << shift) - 1);
         let halfway = 1u64 << (shift - 1);
