@@ -3342,7 +3342,7 @@ impl CpuBackend for Interpreter {
             let word = self
                 .image
                 .memory
-                .read_u32(cur)
+                .read_u32_exec(cur)
                 .map_err(|f| self.fault(cur, f.addr))?;
             if word & 0xFFE0_001F == 0xD400_0001 {
                 let (regs, sp, lr) = self.snapshot();
@@ -4059,60 +4059,107 @@ impl CpuBackend for Interpreter {
                                     },
                                 ),
                                 "_munmap" => {
-                                    Some(if self.image.memory.munmap_range(regs[0], regs[1]) {
-                                        0
-                                    } else {
-                                        self.image.set_errno(22);
-                                        u64::MAX
+                                    Some(match self.image.memory.munmap_range(regs[0], regs[1]) {
+                                        Ok(()) => 0,
+                                        Err(code) => {
+                                            self.image.set_errno(u64::from(code));
+                                            u64::MAX
+                                        }
                                     })
                                 }
                                 "_mprotect" => Some(
-                                    if self.image.memory.mprotect_range(
+                                    match self.image.memory.mprotect_range(
                                         regs[0],
                                         regs[1],
                                         regs[2] as u8,
                                     ) {
-                                        0
-                                    } else {
-                                        self.image.set_errno(22);
-                                        u64::MAX
+                                        Ok(()) => 0,
+                                        Err(code) => {
+                                            self.image.set_errno(u64::from(code));
+                                            u64::MAX
+                                        }
                                     },
                                 ),
-                                "_vm_allocate" => Some(match self.image.memory.read_u64(regs[2]) {
-                                    Ok(size) => {
+                                "_vm_allocate" => {
+                                    // (task, addr*, size, flags) - size is a VALUE.
+                                    Some(
+                                        if regs[0] != 0
+                                            && regs[0]
+                                                != crate::loader::guest_memory::SIM_TASK_TOKEN
+                                        {
+                                            16 // KERN_INVALID_TASK
+                                        } else {
+                                            match self.image.memory.read_u64(regs[1]) {
+                                                Err(_) => 1,
+                                                Ok(hint) => {
+                                                    match self
+                                                        .image
+                                                        .memory
+                                                        .guest_vm_allocate(hint, regs[2], regs[3])
+                                                    {
+                                                        Ok((va, _rounded)) => {
+                                                            if self
+                                                                .image
+                                                                .memory
+                                                                .write_u64(regs[1], va)
+                                                                .is_err()
+                                                            {
+                                                                1
+                                                            } else {
+                                                                0
+                                                            }
+                                                        }
+                                                        Err(k) => {
+                                                            if regs[2] == 0 {
+                                                                let _ = self
+                                                                    .image
+                                                                    .memory
+                                                                    .write_u64(regs[1], 0);
+                                                            }
+                                                            u64::from(k)
+                                                        }
+                                                    }
+                                                }
+                                            }
+                                        },
+                                    )
+                                }
+                                "_vm_deallocate" => Some(
+                                    if regs[0] != 0
+                                        && regs[0] != crate::loader::guest_memory::SIM_TASK_TOKEN
+                                    {
+                                        16
+                                    } else {
                                         match self
                                             .image
                                             .memory
-                                            .guest_vm_allocate(size, regs[3] as u8)
+                                            .vm_deallocate_range(regs[1], regs[2])
                                         {
-                                            Ok((va, rounded)) => {
-                                                self.image.memory.write_u64(regs[1], va).ok();
-                                                self.image.memory.write_u64(regs[2], rounded).ok();
-                                                0
-                                            }
+                                            Ok(()) => 0,
                                             Err(k) => u64::from(k),
                                         }
-                                    }
-                                    Err(_) => 2,
-                                }),
-                                "_vm_deallocate" => {
-                                    Some(if self.image.memory.munmap_range(regs[1], regs[2]) {
-                                        0
-                                    } else {
-                                        3
-                                    })
-                                }
-                                "_vm_protect" => Some(
-                                    if self.image.memory.mprotect_range(
-                                        regs[1],
-                                        regs[2],
-                                        regs[4] as u8,
-                                    ) {
-                                        0
-                                    } else {
-                                        2
                                     },
                                 ),
+                                "_vm_protect" => Some(
+                                    if regs[0] != 0
+                                        && regs[0] != crate::loader::guest_memory::SIM_TASK_TOKEN
+                                    {
+                                        16
+                                    } else {
+                                        match self.image.memory.vm_protect_range(
+                                            regs[1],
+                                            regs[2],
+                                            regs[3] != 0,
+                                            regs[4] as u8,
+                                        ) {
+                                            Ok(()) => 0,
+                                            Err(k) => u64::from(k),
+                                        }
+                                    },
+                                ),
+                                "_mach_task_self" => {
+                                    Some(crate::loader::guest_memory::SIM_TASK_TOKEN)
+                                }
                                 "_malloc_size" => Some(self.image.malloc_size(regs[0])),
                                 "_getenv" => Some(self.image.guest_getenv(regs[0])),
                                 "_os_log_create" => Some(self.image.os_log_create()),
@@ -4967,7 +5014,30 @@ impl CpuBackend for Interpreter {
                                     );
                                     Some(0)
                                 }
-                                "_getpagesize" => Some(4096),
+                                "_getpagesize" => Some(self.image.profile.page_size),
+                                "_sysconf" => {
+                                    Some(if regs[0] == 30 {
+                                        // _SC_PAGESIZE
+                                        self.image.profile.page_size
+                                    } else {
+                                        self.image.set_errno(22);
+                                        u64::MAX
+                                    })
+                                }
+                                "_host_page_size" => {
+                                    Some(
+                                        if self
+                                            .image
+                                            .memory
+                                            .write_u64(regs[1], self.image.profile.page_size)
+                                            .is_ok()
+                                        {
+                                            0
+                                        } else {
+                                            1 // KERN_INVALID_ADDRESS
+                                        },
+                                    )
+                                }
                                 "_pthread_getspecific" => Some(0),
                                 "__ZNSt3__119__shared_weak_count16__release_sharedEv"
                                 | "__ZNSt3__119__shared_weak_count14__release_weakEv"
@@ -5228,17 +5298,10 @@ impl CpuBackend for Interpreter {
                 continue;
             }
             let cur = self.pc;
-            // Cycle 21: instruction fetch requires PROT_X (NX),
-            // matching the engine's exec_ranges dispatch check.
-            if let Err(f) =
-                self.image
-                    .memory
-                    .check_range(cur, 4, crate::loader::guest_memory::PROT_X)
-            {
-                let err = self.fault(cur, f.addr);
-                return outcome(events, TraceStop::MemoryFault, self.executed, Some(err));
-            }
-            let word = match self.image.memory.read_u32(cur) {
+            // Cycle 21.1: instruction fetch requires the CURRENT
+            // bitmap PROT_X (NX), unified with the engine's fetch
+            // gate; R is not required for fetch (read_u32_exec).
+            let word = match self.image.memory.read_u32_exec(cur) {
                 Ok(w) => w,
                 Err(f) => {
                     let err = self.fault(cur, f.addr);
@@ -6564,6 +6627,101 @@ mod tests {
                 .expect("pair slot"),
             0xAAAA,
             "stxp stored first element"
+        );
+    }
+
+    #[test]
+    fn interpreter_vm_allocate_abi_cycle21_1() {
+        // Guest-level ABI through a real trampoline dispatch:
+        // _vm_allocate(task, addr*, size VALUE, flags).
+        use crate::arm64::synth;
+        use crate::loader::guest_memory::{PROT_R, PROT_W, PROT_X, SIM_TASK_TOKEN};
+        use crate::macho::MachO;
+        let w = vec![synth::ret()];
+        let macho =
+            MachO::parse(crate::translator::bench::synth_macho(&w), "synth").expect("synth macho");
+        let entry = macho.entry_point();
+        let mut image = crate::loader::load_images(&macho, "synth", &[]).expect("load synth");
+        let cell = image.host_malloc(16);
+        image.memory.write_u64(cell, 0).expect("hint cell");
+        let tramp = image.test_install_trampoline("_vm_allocate");
+        let mut interp = Interpreter::new(image, entry, None);
+        let run_once = |interp: &mut Interpreter, task: u64, size: u64, flags: u64| {
+            interp.pc = tramp;
+            interp.x[30] = 0;
+            interp.x[0] = task;
+            interp.x[1] = cell;
+            interp.x[2] = size;
+            interp.x[3] = flags;
+            let _ = interp.run_trace(100);
+            interp.x[0]
+        };
+        let rc = run_once(&mut interp, SIM_TASK_TOKEN, 0x1800, 1);
+        assert_eq!(rc, 0, "KERN_SUCCESS");
+        let va = interp.image.memory.read_u64(cell).expect("addr out");
+        assert_ne!(va, 0);
+        assert_eq!(
+            interp.image.memory.prot_at(va) & (PROT_R | PROT_W | PROT_X),
+            PROT_R | PROT_W | PROT_X,
+            "vm_allocate default protection RWX"
+        );
+        assert_eq!(
+            run_once(&mut interp, 77, 0x1000, 1),
+            16,
+            "KERN_INVALID_TASK"
+        );
+        assert_eq!(
+            run_once(&mut interp, SIM_TASK_TOKEN, 0, 1),
+            4,
+            "KERN_INVALID_ARGUMENT"
+        );
+    }
+
+    #[test]
+    fn interpreter_dynamic_exec_perm_cycle21_1() {
+        // Fetch follows the current bitmap X state: mprotect to RX
+        // makes the mmap'd page executable; removing X faults.
+        use crate::arm64::synth;
+        use crate::loader::guest_memory::{PROT_R, PROT_W, PROT_X};
+        use crate::macho::MachO;
+        let w = vec![synth::ret()];
+        let macho =
+            MachO::parse(crate::translator::bench::synth_macho(&w), "synth").expect("synth macho");
+        let mut image = crate::loader::load_images(&macho, "synth", &[]).expect("load synth");
+        let va = image
+            .memory
+            .guest_mmap(0, 0x1000, PROT_R | PROT_W, 0x1000, -1)
+            .expect("mmap RW");
+        let prog: Vec<u8> = [
+            synth::movz(true, 7, 0, 0),
+            synth::add_sub_imm(true, false, false, 1, false, 0, 0),
+            synth::ret(),
+        ]
+        .iter()
+        .flat_map(|x| x.to_le_bytes())
+        .collect();
+        image.memory.write_bytes(va, &prog).expect("write prog");
+        assert_eq!(
+            image.memory.mprotect_range(va, 0x1000, PROT_R | PROT_X),
+            Ok(())
+        );
+        let mut interp = Interpreter::new(image, va, None);
+        let _ = interp.run_trace(1000);
+        assert_eq!(interp.x[0], 8, "dynamic RX page executed");
+        assert_eq!(
+            interp
+                .image
+                .memory
+                .mprotect_range(va, 0x1000, PROT_R | PROT_W),
+            Ok(())
+        );
+        interp.pc = va;
+        interp.x[0] = 0;
+        let out = interp.run_trace(1000);
+        assert_eq!(
+            out.stop_reason,
+            TraceStop::MemoryFault,
+            "fetch from non-X page faults"
         );
     }
 }

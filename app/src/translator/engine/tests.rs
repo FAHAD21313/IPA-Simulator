@@ -2524,3 +2524,188 @@ fn atomic_alignment_and_clear_on_attempt_engine_cycle21() {
         other => panic!("expected MemoryFault, got {other}"),
     }
 }
+
+#[test]
+fn engine_vm_allocate_abi_cycle21_1() {
+    // Guest-level ABI through the real import dispatcher:
+    // _vm_allocate(task, addr*, size VALUE, flags). Size must NOT
+    // be treated as a pointer (the Cycle-21 defect).
+    use crate::loader::guest_memory::{PROT_R, PROT_W, PROT_X, SIM_TASK_TOKEN};
+    let (_image, _entry) = image_from_words(&[synth::ret()]);
+    let mut engine = DynEngine::new(_image).expect("engine");
+    let cell = engine.ctx_mut().image.host_malloc(16);
+    engine
+        .ctx_mut()
+        .image
+        .memory
+        .write_u64(cell, 0)
+        .expect("hint cell");
+    let mut st = GuestState::default();
+    st.x[0] = SIM_TASK_TOKEN;
+    st.x[1] = cell;
+    st.x[2] = 0x1800; // size VALUE (rounded to 0x2000 internally)
+    st.x[3] = 1; // VM_FLAGS_ANYWHERE
+    let action = engine.handle_import("_vm_allocate", &mut st);
+    assert!(matches!(action, ImportAction::Continue));
+    assert_eq!(st.x[0], 0, "KERN_SUCCESS");
+    let va = engine.ctx().image.memory.read_u64(cell).expect("addr out");
+    assert_ne!(va, 0);
+    assert_eq!(
+        engine.ctx().image.memory.prot_at(va) & (PROT_R | PROT_W | PROT_X),
+        PROT_R | PROT_W | PROT_X,
+        "vm_allocate default protection RWX"
+    );
+    assert!(
+        engine
+            .ctx_mut()
+            .image
+            .memory
+            .write_bytes(va, &[1, 2, 3])
+            .is_ok()
+    );
+    // Bad task port -> KERN_INVALID_TASK (16).
+    let mut st = GuestState::default();
+    st.x[0] = 77;
+    st.x[1] = cell;
+    st.x[2] = 0x1000;
+    st.x[3] = 1;
+    engine.handle_import("_vm_allocate", &mut st);
+    assert_eq!(st.x[0], 16, "KERN_INVALID_TASK");
+    // Size zero -> KERN_INVALID_ARGUMENT (4), *address zeroed.
+    let mut st = GuestState::default();
+    st.x[0] = SIM_TASK_TOKEN;
+    st.x[1] = cell;
+    st.x[2] = 0;
+    st.x[3] = 1;
+    engine.handle_import("_vm_allocate", &mut st);
+    assert_eq!(st.x[0], 4, "KERN_INVALID_ARGUMENT");
+    assert_eq!(engine.ctx().image.memory.read_u64(cell).unwrap(), 0);
+    // Bad out-pointer -> KERN_INVALID_ADDRESS (1).
+    let mut st = GuestState::default();
+    st.x[0] = SIM_TASK_TOKEN;
+    st.x[1] = 0xDEAD_0000;
+    st.x[2] = 0x1000;
+    st.x[3] = 1;
+    engine.handle_import("_vm_allocate", &mut st);
+    assert_eq!(st.x[0], 1, "KERN_INVALID_ADDRESS");
+    // _vm_protect / _vm_deallocate through the same dispatcher.
+    let mut st = GuestState::default();
+    st.x[0] = SIM_TASK_TOKEN;
+    st.x[1] = va;
+    st.x[2] = 0x2000;
+    st.x[3] = 0; // set_maximum=false
+    st.x[4] = (PROT_R | PROT_X) as u64;
+    engine.handle_import("_vm_protect", &mut st);
+    assert_eq!(st.x[0], 0, "vm_protect RX within RWX max");
+    let mut st = GuestState::default();
+    st.x[0] = SIM_TASK_TOKEN;
+    st.x[1] = va;
+    st.x[2] = 0x2000;
+    engine.handle_import("_vm_deallocate", &mut st);
+    assert_eq!(st.x[0], 0, "vm_deallocate");
+    let mut st = GuestState::default();
+    st.x[0] = SIM_TASK_TOKEN;
+    st.x[1] = va;
+    st.x[2] = 0x2000;
+    engine.handle_import("_vm_deallocate", &mut st);
+    assert_eq!(st.x[0], 1, "double vm_deallocate -> KERN_INVALID_ADDRESS");
+    // _mach_task_self returns the modelled token; page-size APIs
+    // report the profile guest page (16 KiB).
+    let mut st = GuestState::default();
+    engine.handle_import("_mach_task_self", &mut st);
+    assert_eq!(st.x[0], SIM_TASK_TOKEN);
+    let mut st = GuestState::default();
+    engine.handle_import("_getpagesize", &mut st);
+    assert_eq!(st.x[0], 16384);
+    let mut st = GuestState::default();
+    st.x[0] = 30; // _SC_PAGESIZE
+    engine.handle_import("_sysconf", &mut st);
+    assert_eq!(st.x[0], 16384);
+}
+
+fn prog_bytes(words: &[u32]) -> Vec<u8> {
+    words.iter().flat_map(|w| w.to_le_bytes()).collect()
+}
+
+#[test]
+fn engine_dynamic_exec_perm_cycle21_1() {
+    // mmap RW -> write code -> mprotect RX: fetch follows the
+    // CURRENT bitmap X state, not load-time exec ranges.
+    use crate::loader::guest_memory::{PROT_R, PROT_W, PROT_X};
+    let (mut image, _entry) = image_from_words(&[synth::ret()]);
+    let va = image
+        .memory
+        .guest_mmap(0, 0x1000, PROT_R | PROT_W, 0x1000, -1)
+        .expect("mmap RW");
+    let prog = [synth::movz(true, 41, 0, 0), synth::ret()];
+    image
+        .memory
+        .write_bytes(va, &prog_bytes(&prog))
+        .expect("write RW");
+    assert_eq!(
+        image.memory.mprotect_range(va, 0x1000, PROT_R | PROT_X),
+        Ok(())
+    );
+    let mut engine = DynEngine::new(image).expect("engine");
+    let mut st = GuestState::default();
+    let outcome = engine.run(va, &mut st);
+    assert!(matches!(outcome, EngineOutcome::MainReturned), "{outcome}");
+    assert_eq!(st.x[0], 41);
+    // Removing X (mprotect to R) must stop fetch of the cached
+    // block: host dirty flushing + bitmap fetch gate.
+    assert_eq!(
+        engine
+            .ctx_mut()
+            .image
+            .memory
+            .mprotect_range(va, 0x1000, PROT_R),
+        Ok(())
+    );
+    let mut st = GuestState::default();
+    let outcome = engine.run(va, &mut st);
+    assert!(
+        matches!(outcome, EngineOutcome::Unsupported { .. }),
+        "fetch from non-X page must not execute stale block: {outcome}"
+    );
+}
+
+#[test]
+fn engine_host_write_to_exec_page_invalidates_cycle21_1() {
+    // Host-path write (write_bytes, as import handlers do) into an
+    // RWX page must invalidate compiled blocks via code_dirty.
+    use crate::loader::guest_memory::{PROT_R, PROT_W, PROT_X};
+    let (mut image, _entry) = image_from_words(&[synth::ret()]);
+    let va = image
+        .memory
+        .guest_mmap(0, 0x1000, PROT_R | PROT_W | PROT_X, 0x1000, -1)
+        .expect("mmap RWX");
+    let prog_a = [synth::movz(true, 1, 0, 0), synth::ret()];
+    image
+        .memory
+        .write_bytes(va, &prog_bytes(&prog_a))
+        .expect("write A");
+    let mut engine = DynEngine::new(image).expect("engine");
+    let mut st = GuestState::default();
+    assert!(matches!(
+        engine.run(va, &mut st),
+        EngineOutcome::MainReturned
+    ));
+    assert_eq!(st.x[0], 1);
+    // Patch the first instruction from the host side.
+    let prog_b = [synth::movz(true, 2, 0, 0), synth::ret()];
+    engine
+        .ctx_mut()
+        .image
+        .memory
+        .write_bytes(va, &prog_bytes(&prog_b))
+        .expect("host patch");
+    let mut st = GuestState::default();
+    assert!(matches!(
+        engine.run(va, &mut st),
+        EngineOutcome::MainReturned
+    ));
+    assert_eq!(
+        st.x[0], 2,
+        "patched code must recompile, not run stale block"
+    );
+}

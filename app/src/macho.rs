@@ -30,6 +30,7 @@ pub struct Segment {
     pub fileoff: u64,
     pub filesize: u64,
     pub initprot: u32,
+    pub maxprot: u32,
     pub sections: Vec<Section>,
 }
 
@@ -227,6 +228,7 @@ impl MachO {
                     let vmsize = u64le(&data, off + 32, exe)?;
                     let fileoff = u64le(&data, off + 40, exe)?;
                     let filesize = u64le(&data, off + 48, exe)?;
+                    let maxprot = u32le(&data, off + 56, exe)?;
                     let initprot = u32le(&data, off + 60, exe)?;
                     let nsects = u32le(&data, off + 64, exe)? as usize;
                     let mut sections = Vec::new();
@@ -249,6 +251,7 @@ impl MachO {
                         fileoff,
                         filesize,
                         initprot,
+                        maxprot,
                         sections,
                     });
                 }

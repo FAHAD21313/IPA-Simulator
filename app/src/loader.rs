@@ -863,6 +863,10 @@ pub fn load_images(
         data[guest_start..guest_start + copy_len].copy_from_slice(bytes);
     }
 
+    // Cycle 21.1: the guest-visible page size comes from the
+    // device profile (single source of truth, `profile.rs`); the
+    // bitmap keeps its finer 4 KiB granularity internally.
+    let profile = crate::profile::DeviceProfile::iphone_18_pro_max();
     let mut image = LoadedImage {
         memory: GuestMemory {
             base,
@@ -873,6 +877,9 @@ pub fn load_images(
             protected: Vec::new(),
             protection_frozen: false,
             perm: Vec::new(),
+            perm_max: Vec::new(),
+            guest_page: profile.page_size,
+            code_dirty: false,
         },
         binds: BTreeMap::new(),
         defined_symbols: BTreeMap::new(),
@@ -897,7 +904,7 @@ pub fn load_images(
         // the main stack's 64 MiB region (Cycle 21 guard page
         // cleared in the bitmap below).
         threading: threads::ThreadState::new(stack_top - (64 << 20) - guest_memory::GUEST_PAGE),
-        profile: crate::profile::DeviceProfile::iphone_18_pro_max(),
+        profile,
         ui: uikit::UiState::default(),
         foundation: foundation::FoundationState::default(),
         malloc_sizes: BTreeMap::new(),
@@ -1155,16 +1162,29 @@ pub fn load_images(
     {
         use guest_memory::{PROT_R, PROT_W, PROT_X};
         image.memory.build_perm();
-        let mark_segment = |image: &mut LoadedImage, vmaddr: u64, vmsize: u64, initprot: u32| {
+        let mark_segment = |image: &mut LoadedImage,
+                            vmaddr: u64,
+                            vmsize: u64,
+                            initprot: u32,
+                            maxprot: u32| {
             if vmsize > 0 {
                 image
                     .memory
                     .set_range_prot(vmaddr, vmaddr + vmsize, (initprot & 7) as u8, true);
+                image
+                    .memory
+                    .set_range_max(vmaddr, vmaddr + vmsize, (maxprot & 7) as u8);
             }
         };
         for seg in &macho.segments {
             if seg.name != "__PAGEZERO" {
-                mark_segment(&mut image, seg.vmaddr, seg.vmsize, seg.initprot);
+                mark_segment(
+                    &mut image,
+                    seg.vmaddr,
+                    seg.vmsize,
+                    seg.initprot,
+                    seg.maxprot,
+                );
             }
         }
         for (_, slide, name) in image.dyld_images.clone().into_iter().skip(1) {
@@ -1176,6 +1196,7 @@ pub fn load_images(
                             seg.vmaddr.wrapping_add(slide),
                             seg.vmsize,
                             seg.initprot,
+                            seg.maxprot,
                         );
                     }
                 }
@@ -1185,11 +1206,17 @@ pub fn load_images(
         image
             .memory
             .set_range_prot(heap_start, image_top + HEAP_CAPACITY, PROT_R | PROT_W, true);
+        image.memory.set_range_max(
+            heap_start,
+            image_top + HEAP_CAPACITY,
+            PROT_R | PROT_W | PROT_X,
+        );
         let (isl_lo, isl_hi) = image.island_range;
         if isl_hi > isl_lo {
             image
                 .memory
                 .set_range_prot(isl_lo, isl_hi, PROT_R | PROT_X, true);
+            image.memory.set_range_max(isl_lo, isl_hi, PROT_R | PROT_X);
         }
         // Stacks live above the mmap window (window pages stay
         // unmapped until guest_mmap/vm_allocate grants them).
@@ -1199,6 +1226,11 @@ pub fn load_images(
             PROT_R | PROT_W,
             true,
         );
+        image.memory.set_range_max(
+            stack_floor + guest_memory::MMAP_WINDOW_BYTES,
+            stack_top + STACK_HEADROOM_BYTES,
+            PROT_R | PROT_W | PROT_X,
+        );
         // Main-stack bottom guard page (Cycle 21): the 4 KiB page
         // directly below the main thread's 64 MiB stack region is
         // unmapped so main-stack overflow faults instead of
@@ -1207,9 +1239,12 @@ pub fn load_images(
         image.memory.set_range_prot(
             main_bottom - guest_memory::GUEST_PAGE,
             main_bottom,
-            PROT_R | PROT_W | PROT_X,
+            PROT_R | PROT_W | PROT_X | guest_memory::PROT_MAPPED,
             false,
         );
+        image
+            .memory
+            .clear_range_max(main_bottom - guest_memory::GUEST_PAGE, main_bottom);
         // dyld post-relocation DATA_CONST is read-only.
         for seg in &macho.segments {
             if seg.name == "__DATA_CONST" && seg.vmsize > 0 {
@@ -2830,6 +2865,26 @@ impl LoadedImage {
             }
             Some(va)
         }
+    }
+
+    /// Test-only: install a synthetic import trampoline inside the
+    /// island range so backend tests can drive the real import
+    /// dispatch (`trampoline_info` -> import match) at guest level.
+    #[cfg(test)]
+    pub(crate) fn test_install_trampoline(&mut self, symbol: &str) -> u64 {
+        let (lo, hi) = self.island_range;
+        let pc = if hi > lo { lo } else { lo.max(1) };
+        if self.island_range.1 <= pc {
+            self.island_range.1 = pc + 0x1000;
+        }
+        self.trampoline_symbols.insert(
+            pc,
+            BindInfo {
+                symbol: symbol.to_string(),
+                library: "libsystem_kernel.dylib".to_string(),
+            },
+        );
+        pc
     }
 
     pub fn trampoline_info(&self, pc: u64) -> Option<(String, String)> {

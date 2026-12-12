@@ -29,6 +29,22 @@ pub const GUEST_PAGE: u64 = 4096;
 pub const PROT_R: u8 = 0x1;
 pub const PROT_W: u8 = 0x2;
 pub const PROT_X: u8 = 0x4;
+/// Modelled mach_task_self() port token (Cycle 21.1): the single
+/// guest task's port name returned by `_mach_task_self` and
+/// validated by the vm_* shims (0 also accepted as self).
+pub const SIM_TASK_TOKEN: u64 = 1024;
+
+/// Mapping-state bit (Cycle 21.1): set iff the page is mapped.
+/// A mapped PROT_NONE page (all prot bits clear) is reserved and
+/// cannot be reallocated by mmap, unlike an unmapped page.
+pub const PROT_MAPPED: u8 = 0x8;
+
+/// Core unmap failure classification (mapped errno/kern by caller).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum UnmapErr {
+    InvalidArgument,
+    InvalidAddress,
+}
 
 /// Flat guest memory from the lowest segment address to the stack top.
 /// Segments are mapped at their preferred addresses; gaps inside the
@@ -57,7 +73,20 @@ pub struct GuestMemory {
     /// Per-guest-page permission bytes over `[base, base+span)`,
     /// built once at load completion (`build_perm`); empty while
     /// loading (checks skipped). Index = (va - base) / GUEST_PAGE.
+    /// Bits: PROT_R/W/X + PROT_MAPPED (Cycle 21.1 mapping state,
+    /// distinct from permissions: PROT_NONE mappings stay reserved).
     pub(crate) perm: Vec<u8>,
+    /// Per-page MAXIMUM protection (Mach vm_protect set_maximum
+    /// semantics), parallel to `perm`.
+    pub(crate) perm_max: Vec<u8>,
+    /// Guest-visible page size from the device profile (mmap/vm
+    /// rounding and alignment validation granularity; the bitmap
+    /// itself keeps finer 4 KiB granularity).
+    pub(crate) guest_page: u64,
+    /// Cycle 21.1: set when host-path writes or protection changes
+    /// touch executable pages; the engine dispatcher flushes the
+    /// block cache when it observes this (see take_code_dirty).
+    pub(crate) code_dirty: bool,
 }
 
 impl GuestMemory {
@@ -70,30 +99,77 @@ impl GuestMemory {
         self.stack_limit
     }
 
-    /// First-fit allocation of `len` bytes (page-rounded) from the
-    /// mmap window `[stack_floor, stack_limit)`: finds a run of
-    /// unmapped pages, sets `prot` bits, zero-fills, returns the
-    /// VA. None when no run fits (ENOMEM at the shim level).
+    /// Checked guest-page rounding (overflow-safe).
+    fn page_round_up(len: u64, page: u64) -> Option<u64> {
+        len.checked_add(page - 1).map(|v| v / page * page)
+    }
+
+    fn guest_pages_for(&self, len: u64) -> Option<u64> {
+        Self::page_round_up(len, self.guest_page).map(|v| v / self.guest_page)
+    }
+
+    /// Validate [addr, addr+rounded_len) is inside the span and
+    /// return the rounded end. `len` is guest-page rounded here.
+    fn checked_range_end(&self, addr: u64, len: u64) -> Option<u64> {
+        let rounded = Self::page_round_up(len, self.guest_page)?;
+        let end = addr.checked_add(rounded)?;
+        let span_end = self.base.checked_add(self.data.len() as u64)?;
+        if addr < self.base || end > span_end {
+            return None;
+        }
+        Some(end)
+    }
+
+    /// True iff every bitmap page in [addr, end) is mapped.
+    fn all_mapped(&self, addr: u64, end: u64) -> bool {
+        let mut va = addr;
+        while va < end {
+            if self.prot_at(va) & PROT_MAPPED == 0 {
+                return false;
+            }
+            va += GUEST_PAGE;
+        }
+        true
+    }
+
+    /// First-fit allocation of `len` bytes from the mmap window
+    /// `[stack_floor, stack_limit)`: finds a run of UNMAPPED pages
+    /// (mapped PROT_NONE pages are reserved and never reused),
+    /// sets mapped+prot, max=RWX, zero-fills. None = ENOMEM/no-fit.
     pub fn mmap_alloc(&mut self, len: u64, prot: u8) -> Option<u64> {
         if len == 0 || !self.perm_built() {
             return None;
         }
-        let pages = len.div_ceil(GUEST_PAGE);
+        let gpages = self.guest_pages_for(len)?;
+        let per_guest = self.guest_page / GUEST_PAGE;
+        let need = gpages.checked_mul(per_guest)?;
         let win_lo = (self.stack_floor - self.base) / GUEST_PAGE;
         let win_hi = (self.stack_limit - self.base) / GUEST_PAGE;
         let mut run_start: Option<u64> = None;
         let mut page = win_lo;
         while page < win_hi {
-            if self.perm.get(page as usize).copied().unwrap_or(0) == 0 {
-                let start = *run_start.get_or_insert(page);
-                if page + 1 - start >= pages {
+            let mapped = self.perm.get(page as usize).copied().unwrap_or(0) & PROT_MAPPED != 0;
+            if mapped {
+                run_start = None;
+            } else {
+                let aligned = (page - win_lo).is_multiple_of(per_guest);
+                if aligned && run_start.is_none() {
+                    // Start of a candidate run (Cycle 21.1 fix:
+                    // must not reset on later aligned pages, or
+                    // runs longer than one guest page never fit).
+                    run_start = Some(page);
+                }
+                if let Some(start) = run_start
+                    && page + 1 - start >= need
+                {
                     let va = self.base + start * GUEST_PAGE;
-                    self.set_range_prot(va, va + pages * GUEST_PAGE, prot & 7, true);
-                    self.zero_range(va, pages * GUEST_PAGE);
+                    let end = va + need * GUEST_PAGE;
+                    self.set_range_prot(va, end, PROT_R | PROT_W | PROT_X, false);
+                    self.set_range_prot(va, end, prot & 7, true);
+                    self.set_range_max(va, end, PROT_R | PROT_W | PROT_X);
+                    self.zero_range(va, need * GUEST_PAGE);
                     return Some(va);
                 }
-            } else {
-                run_start = None;
             }
             page += 1;
         }
@@ -112,50 +188,144 @@ impl GuestMemory {
         }
     }
 
-    /// `munmap`/`vm_deallocate` core: page-align `addr` down and
-    /// `len` up, clear all permission bits over the range.
-    /// Returns false for misaligned addr, zero len, or ranges not
-    /// fully inside the span.
-    pub fn munmap_range(&mut self, addr: u64, len: u64) -> bool {
-        if len == 0 || !addr.is_multiple_of(GUEST_PAGE) {
-            return false;
+    fn unmap_core(&mut self, addr: u64, len: u64) -> Result<(), UnmapErr> {
+        if !addr.is_multiple_of(self.guest_page) {
+            return Err(UnmapErr::InvalidArgument);
         }
-        let end = match addr.checked_add(len.div_ceil(GUEST_PAGE) * GUEST_PAGE) {
-            Some(e) if e >= addr => e,
-            _ => return false,
-        };
-        if addr < self.base || end > self.base + self.data.len() as u64 {
-            return false;
+        let end = self
+            .checked_range_end(addr, len)
+            .ok_or(UnmapErr::InvalidAddress)?;
+        if !self.all_mapped(addr, end) {
+            return Err(UnmapErr::InvalidAddress);
         }
-        self.set_range_prot(addr, end, PROT_R | PROT_W | PROT_X, false);
-        true
+        self.set_range_prot(addr, end, PROT_R | PROT_W | PROT_X | PROT_MAPPED, false);
+        self.clear_range_max(addr, end);
+        Ok(())
     }
 
-    /// `mprotect`/`vm_protect` core: replace permission bits over
-    /// the page-rounded range. False for misaligned addr, zero
-    /// len, or ranges leaving the span.
-    pub fn mprotect_range(&mut self, addr: u64, len: u64, prot: u8) -> bool {
-        if len == 0 || !addr.is_multiple_of(GUEST_PAGE) {
-            return false;
+    pub(crate) fn clear_range_max(&mut self, start: u64, end: u64) {
+        if !self.perm_built() || end <= start {
+            return;
         }
-        let end = match addr.checked_add(len.div_ceil(GUEST_PAGE) * GUEST_PAGE) {
-            Some(e) if e >= addr => e,
-            _ => return false,
+        let page_start = start / GUEST_PAGE * GUEST_PAGE;
+        let page_end = end.div_ceil(GUEST_PAGE) * GUEST_PAGE;
+        let Some(first_off) = page_start.checked_sub(self.base) else {
+            return;
         };
-        if addr < self.base || end > self.base + self.data.len() as u64 {
-            return false;
+        let mut va = self.base + (first_off / GUEST_PAGE) * GUEST_PAGE;
+        while va < page_end {
+            let idx = ((va - self.base) / GUEST_PAGE) as usize;
+            if idx >= self.perm_max.len() {
+                break;
+            }
+            self.perm_max[idx] = 0;
+            match va.checked_add(GUEST_PAGE) {
+                Some(next) => va = next,
+                None => break,
+            }
+        }
+    }
+
+    /// POSIX `munmap` core → errno on failure (EINVAL=22 for
+    /// misaligned/zero-length, ENOMEM=12 for unmapped ranges).
+    pub fn munmap_range(&mut self, addr: u64, len: u64) -> Result<(), u32> {
+        if len == 0 {
+            return Err(22);
+        }
+        self.unmap_core(addr, len).map_err(|e| match e {
+            UnmapErr::InvalidArgument => 22,
+            UnmapErr::InvalidAddress => 12,
+        })
+    }
+
+    /// Mach `vm_deallocate` core → kern_return_t (0 ok,
+    /// 1 = KERN_INVALID_ADDRESS, 4 = KERN_INVALID_ARGUMENT).
+    /// Zero size succeeds (XNU vm_sanitize SIZE_ZERO_SUCCEEDS).
+    pub fn vm_deallocate_range(&mut self, addr: u64, len: u64) -> Result<(), u32> {
+        if len == 0 {
+            return Ok(());
+        }
+        self.unmap_core(addr, len).map_err(|e| match e {
+            UnmapErr::InvalidArgument => 4,
+            UnmapErr::InvalidAddress => 1,
+        })
+    }
+
+    /// POSIX `mprotect` core → errno (EINVAL=22 misaligned/zero/
+    /// bad prot, ENOMEM=12 unmapped range). Validates the whole
+    /// range before mutating. Maximum protections are not
+    /// consulted (POSIX has no max concept); mapped state is
+    /// required - mprotect cannot create mappings.
+    pub fn mprotect_range(&mut self, addr: u64, len: u64, prot: u8) -> Result<(), u32> {
+        if len == 0
+            || !addr.is_multiple_of(self.guest_page)
+            || prot & !(PROT_R | PROT_W | PROT_X) != 0
+        {
+            return Err(22);
+        }
+        let end = self.checked_range_end(addr, len).ok_or(12u32)?;
+        if !self.all_mapped(addr, end) {
+            return Err(12);
         }
         self.set_range_prot(addr, end, PROT_R | PROT_W | PROT_X, false);
         self.set_range_prot(addr, end, prot & 7, true);
-        true
+        Ok(())
+    }
+
+    /// Mach `vm_protect` core → kern_return_t (0 ok,
+    /// 1 = KERN_INVALID_ADDRESS, 2 = KERN_PROTECTION_FAILURE,
+    /// 4 = KERN_INVALID_ARGUMENT). Zero size succeeds.
+    /// `set_maximum` sets the max protection vector (clamping
+    /// current protections to it); otherwise the new protection
+    /// must be a subset of every page's maximum.
+    pub fn vm_protect_range(
+        &mut self,
+        addr: u64,
+        len: u64,
+        set_maximum: bool,
+        prot: u8,
+    ) -> Result<(), u32> {
+        if len == 0 {
+            return Ok(());
+        }
+        if !addr.is_multiple_of(self.guest_page) || prot & !(PROT_R | PROT_W | PROT_X) != 0 {
+            return Err(4);
+        }
+        let end = self.checked_range_end(addr, len).ok_or(1u32)?;
+        if !self.all_mapped(addr, end) {
+            return Err(1);
+        }
+        if !set_maximum {
+            let mut va = addr;
+            while va < end {
+                if prot & !self.max_prot_at(va) != 0 {
+                    return Err(2);
+                }
+                va += GUEST_PAGE;
+            }
+            self.set_range_prot(addr, end, PROT_R | PROT_W | PROT_X, false);
+            self.set_range_prot(addr, end, prot, true);
+        } else {
+            self.set_range_max(addr, end, prot);
+            let mut va = addr;
+            while va < end {
+                let cur = self.prot_at(va) & (PROT_R | PROT_W | PROT_X);
+                let clamped = cur & prot;
+                if clamped != cur {
+                    self.set_range_prot(va, va + GUEST_PAGE, PROT_R | PROT_W | PROT_X, false);
+                    self.set_range_prot(va, va + GUEST_PAGE, clamped, true);
+                }
+                va += GUEST_PAGE;
+            }
+        }
+        Ok(())
     }
 
     /// Guest `mmap(addr, len, prot, flags, fd, offset)` shim core.
     /// Returns the mapped VA or an errno (EINVAL=22, ENOMEM=12,
-    /// ENODEV=19 for file-backed requests). MAP_FAILED = u64::MAX
-    /// is applied by the caller. MAP_FIXED replaces an existing
-    /// mapping at `addr`; hint addresses are honoured when the
-    /// whole range is free inside the window.
+    /// ENODEV=19 for file-backed requests). Length and hint are
+    /// rounded to the guest page size; the window is
+    /// `[stack_floor, stack_limit)` only.
     pub fn guest_mmap(
         &mut self,
         addr: u64,
@@ -164,48 +334,120 @@ impl GuestMemory {
         flags: u64,
         fd: i64,
     ) -> Result<u64, u32> {
-        const MAP_FIXED: u64 = 0x10;
+        const MAP_SHARED: u64 = 0x0001;
+        const MAP_PRIVATE: u64 = 0x0002;
+        const MAP_FIXED: u64 = 0x0010;
+        const MAP_HASSEMAPHORE: u64 = 0x0200;
+        const MAP_SYNC: u64 = 0x0800;
         const MAP_ANON: u64 = 0x1000;
-        if len == 0 {
+        const MAP_NORESERVE: u64 = 0x4000;
+        const KNOWN: u64 = MAP_SHARED
+            | MAP_PRIVATE
+            | MAP_FIXED
+            | MAP_HASSEMAPHORE
+            | MAP_SYNC
+            | MAP_ANON
+            | MAP_NORESERVE;
+        if len == 0 || prot & !(PROT_R | PROT_W | PROT_X) != 0 {
+            return Err(22);
+        }
+        if flags & !KNOWN != 0 || (flags & MAP_SHARED != 0 && flags & MAP_PRIVATE != 0) {
             return Err(22);
         }
         if fd != -1 && flags & MAP_ANON == 0 {
             return Err(19); // file-backed mappings unsupported
         }
-        let pages = len.div_ceil(GUEST_PAGE);
-        let span = pages * GUEST_PAGE;
+        let span = Self::page_round_up(len, self.guest_page).ok_or(12u32)?;
         if addr != 0 {
-            if !addr.is_multiple_of(GUEST_PAGE) {
-                return Err(22);
-            }
-            if addr < self.stack_floor || addr + span > self.stack_limit {
+            let hint = addr - addr % self.guest_page;
+            let end = hint.checked_add(span).ok_or(12u32)?;
+            if hint < self.stack_floor || end > self.stack_limit {
                 return Err(12);
             }
             let fixed = flags & MAP_FIXED != 0;
-            let free = (addr..addr + span)
-                .step_by(GUEST_PAGE as usize)
-                .all(|va| self.prot_at(va) == 0);
+            let free = self.range_unmapped(hint, end);
             if !free && !fixed {
-                return Err(12);
+                // Hint occupied: fall back to first-fit anywhere.
+                return self.mmap_alloc(len, prot).ok_or(12);
             }
-            self.set_range_prot(addr, addr + span, PROT_R | PROT_W | PROT_X, false);
-            self.set_range_prot(addr, addr + span, prot & 7, true);
-            self.zero_range(addr, span);
-            return Ok(addr);
+            if fixed {
+                // Replace: clear mapping state + prot + max first.
+                self.set_range_prot(hint, end, PROT_R | PROT_W | PROT_X | PROT_MAPPED, false);
+                self.clear_range_max(hint, end);
+            }
+            self.set_range_prot(hint, end, prot, true);
+            self.set_range_max(hint, end, PROT_R | PROT_W | PROT_X);
+            self.zero_range(hint, span);
+            return Ok(hint);
         }
-        self.mmap_alloc(len, prot & 7).ok_or(12)
+        self.mmap_alloc(len, prot).ok_or(12)
     }
 
-    /// Guest `vm_allocate` core over `mmap_alloc`. Returns
-    /// (address, page-rounded size) or a Mach kern_return_t
-    /// (4 = KERN_NO_SPACE, 2 = KERN_INVALID_ARGUMENT).
-    pub fn guest_vm_allocate(&mut self, size: u64, prot: u8) -> Result<(u64, u64), u32> {
-        if size == 0 {
-            return Err(2);
+    fn range_unmapped(&self, start: u64, end: u64) -> bool {
+        let mut va = start;
+        while va < end {
+            if self.prot_at(va) & PROT_MAPPED != 0 {
+                return false;
+            }
+            va += GUEST_PAGE;
         }
-        match self.mmap_alloc(size, prot & 7) {
-            Some(va) => Ok((va, size.div_ceil(GUEST_PAGE) * GUEST_PAGE)),
-            None => Err(4),
+        true
+    }
+
+    /// Guest `vm_allocate(task, addr*, size, flags)` core.
+    /// `hint` is the *address input value. Without
+    /// VM_FLAGS_ANYWHERE the allocation is fixed at the hint
+    /// (page-rounded down); with it, first-fit anywhere in the
+    /// window. Default protection RWX, max RWX (XNU default for
+    /// vm_allocate entries). Returns (address, rounded_size) or a
+    /// kern_return_t (1/3/4).
+    pub fn guest_vm_allocate(
+        &mut self,
+        hint: u64,
+        size: u64,
+        flags: u64,
+    ) -> Result<(u64, u64), u32> {
+        const VMF_ANYWHERE: u64 = 0x0001;
+        const VMF_OVERWRITE: u64 = 0x4000;
+        // VM_FLAGS_USER_ALLOCATE mask (mach/vm_statistics.h).
+        const USER_ALLOCATE: u64 = 0x0001
+            | 0x0002
+            | 0x0004
+            | 0x0008
+            | 0x0010
+            | 0x0080
+            | 0x1000
+            | 0x4000
+            | 0x0007_0000
+            | 0xFF00_0000;
+        if size == 0 {
+            return Err(4);
+        }
+        if flags & !USER_ALLOCATE != 0 {
+            return Err(4);
+        }
+        let span = Self::page_round_up(size, self.guest_page).ok_or(4u32)?;
+        if flags & VMF_ANYWHERE == 0 && hint != 0 {
+            let at = hint - hint % self.guest_page;
+            let end = at.checked_add(span).ok_or(1u32)?;
+            if at < self.stack_floor || end > self.stack_limit {
+                return Err(1);
+            }
+            if !self.range_unmapped(at, end) {
+                if flags & VMF_OVERWRITE == 0 {
+                    return Err(3);
+                }
+                self.set_range_prot(at, end, PROT_R | PROT_W | PROT_X | PROT_MAPPED, false);
+                self.clear_range_max(at, end);
+            }
+            self.set_range_prot(at, end, PROT_R | PROT_W | PROT_X, true);
+            self.set_range_max(at, end, PROT_R | PROT_W | PROT_X);
+            self.zero_range(at, span);
+            return Ok((at, span));
+        }
+        match self.mmap_alloc(size, PROT_R | PROT_W | PROT_X) {
+            Some(va) => Ok((va, span)),
+            None => Err(3),
         }
     }
 
@@ -261,6 +503,9 @@ impl GuestMemory {
     }
 
     pub fn read_u32(&self, va: u64) -> Result<u32, MemoryFault> {
+        // Cycle 21.1: complete-footprint read check (cross-page
+        // reads fault if any touched page lacks R).
+        self.check_range(va, 4, PROT_R)?;
         let off = self.offset(va)?;
         let b = self
             .data
@@ -269,7 +514,23 @@ impl GuestMemory {
         Ok(u32::from_le_bytes([b[0], b[1], b[2], b[3]]))
     }
 
+    /// Instruction-fetch read (Cycle 21.1): requires PROT_X on the
+    /// touched page(s), NOT PROT_R. Fetching executable-only pages
+    /// works; data reads of the same bytes still require R via
+    /// `read_u32`. Used by both backends' fetch paths so the fetch
+    /// gate is the current bitmap X state, never a load-time list.
+    pub fn read_u32_exec(&self, va: u64) -> Result<u32, MemoryFault> {
+        self.check_range(va, 4, PROT_X)?;
+        let off = va.checked_sub(self.base).ok_or(MemoryFault { addr: va })? as usize;
+        let b = self
+            .data
+            .get(off..off + 4)
+            .ok_or(MemoryFault { addr: va })?;
+        Ok(u32::from_le_bytes([b[0], b[1], b[2], b[3]]))
+    }
+
     pub fn read_u64(&self, va: u64) -> Result<u64, MemoryFault> {
+        self.check_range(va, 8, PROT_R)?;
         let off = self.offset(va)?;
         let b = self
             .data
@@ -281,6 +542,7 @@ impl GuestMemory {
     }
 
     pub fn read_bytes(&self, va: u64, len: usize) -> Result<Vec<u8>, MemoryFault> {
+        self.check_range(va, len as u64, PROT_R)?;
         let off = self.offset(va)?;
         let end = off.checked_add(len).ok_or(MemoryFault { addr: va })?;
         self.data
@@ -290,11 +552,33 @@ impl GuestMemory {
     }
 
     pub fn read_cstring(&self, va: u64) -> Option<String> {
-        let off = self.offset(va).ok()?;
-        let rest = self.data.get(off..)?;
-        let slice = &rest[..rest.len().min(4096)];
-        let end = slice.iter().position(|&b| b == 0)?;
-        String::from_utf8(slice[..end].to_vec()).ok()
+        // Page-aware scan (Cycle 21.1): stops (None) at the first
+        // inaccessible page instead of reading across it; the
+        // 4096-byte cap from the original helper is preserved.
+        let limit = va.checked_add(4096)?;
+        let mut out: Vec<u8> = Vec::new();
+        let mut cur = va;
+        while cur < limit {
+            if self.perm_built() && self.prot_at(cur) & PROT_R == 0 {
+                return None;
+            }
+            let page_end = cur
+                .checked_add(GUEST_PAGE - cur % GUEST_PAGE)
+                .unwrap_or(limit);
+            let scan_end = page_end.min(limit);
+            let off = self.offset(cur).ok()?;
+            let n = (scan_end - cur) as usize;
+            let slice = self.data.get(off..off + n)?;
+            match slice.iter().position(|&b| b == 0) {
+                Some(end) => {
+                    out.extend_from_slice(&slice[..end]);
+                    return String::from_utf8(out).ok();
+                }
+                None => out.extend_from_slice(slice),
+            }
+            cur = scan_end;
+        }
+        None
     }
 
     /// Mark a VA range read-only (segment protection at load).
@@ -316,6 +600,49 @@ impl GuestMemory {
     pub fn build_perm(&mut self) {
         let pages = (self.data.len() as u64).div_ceil(GUEST_PAGE) as usize;
         self.perm = vec![0u8; pages];
+        self.perm_max = vec![0u8; pages];
+    }
+
+    /// Take (clear) the host-code-dirty flag for the dispatcher.
+    pub fn take_code_dirty(&mut self) -> bool {
+        let d = self.code_dirty;
+        self.code_dirty = false;
+        d
+    }
+
+    /// Set per-page MAXIMUM protection bits over the page-rounded
+    /// range (Mach-O maxprot / vm_protect set_maximum storage).
+    pub fn set_range_max(&mut self, start: u64, end: u64, bits: u8) {
+        if !self.perm_built() || end <= start {
+            return;
+        }
+        let page_start = start / GUEST_PAGE * GUEST_PAGE;
+        let page_end = end.div_ceil(GUEST_PAGE) * GUEST_PAGE;
+        let Some(first_off) = page_start.checked_sub(self.base) else {
+            return;
+        };
+        let mut va = self.base + (first_off / GUEST_PAGE) * GUEST_PAGE;
+        while va < page_end {
+            let idx = ((va - self.base) / GUEST_PAGE) as usize;
+            if idx >= self.perm_max.len() {
+                break;
+            }
+            self.perm_max[idx] = bits & (PROT_R | PROT_W | PROT_X);
+            match va.checked_add(GUEST_PAGE) {
+                Some(next) => va = next,
+                None => break,
+            }
+        }
+    }
+
+    pub fn max_prot_at(&self, va: u64) -> u8 {
+        let Some(off) = va.checked_sub(self.base) else {
+            return 0;
+        };
+        self.perm_max
+            .get((off / GUEST_PAGE) as usize)
+            .copied()
+            .unwrap_or(0)
     }
 
     pub fn perm_built(&self) -> bool {
@@ -350,8 +677,12 @@ impl GuestMemory {
                 break;
             }
             if set_bits {
-                self.perm[idx] |= bits;
+                // Any page gaining permission bits becomes mapped.
+                self.perm[idx] |= bits | PROT_MAPPED;
             } else {
+                if bits & PROT_X != 0 && self.perm[idx] & PROT_X != 0 {
+                    self.code_dirty = true;
+                }
                 self.perm[idx] &= !bits;
             }
             match va.checked_add(GUEST_PAGE) {
@@ -431,6 +762,7 @@ impl GuestMemory {
             .get_mut(off..end)
             .ok_or(MemoryFault { addr: va })?;
         dst.copy_from_slice(bytes);
+        self.note_host_code_write(va, bytes.len());
         Ok(())
     }
 
@@ -442,7 +774,29 @@ impl GuestMemory {
             .get_mut(off..off + 8)
             .ok_or(MemoryFault { addr: va })?;
         b.copy_from_slice(&v.to_le_bytes());
+        self.note_host_code_write(va, 8);
         Ok(())
+    }
+
+    /// Host-path writes (import handlers) into executable pages
+    /// invalidate compiled blocks exactly like translated stores
+    /// (Cycle 21.1): flag for the dispatcher to flush.
+    fn note_host_code_write(&mut self, va: u64, len: usize) {
+        if !self.protection_frozen || !self.perm_built() || len == 0 {
+            return;
+        }
+        let end = va.saturating_add(len as u64);
+        let mut cur = va;
+        while cur < end {
+            if self.prot_at(cur) & PROT_X != 0 {
+                self.code_dirty = true;
+                return;
+            }
+            cur = match cur.checked_add(GUEST_PAGE) {
+                Some(n) => n,
+                None => break,
+            };
+        }
     }
 }
 
@@ -486,6 +840,9 @@ mod tests {
             stack_top: 0x4_0000,
             stack_floor: 0x3_0000,
             stack_limit: 0x3_8000,
+            perm_max: Vec::new(),
+            guest_page: 4096,
+            code_dirty: false,
             protected: Vec::new(),
             protection_frozen: false,
             perm: Vec::new(),
@@ -570,20 +927,24 @@ mod tests {
     #[test]
     fn mmap_window_alloc_munmap_mprotect() {
         let mut m = mem();
-        // Window is [0x30000, 0x38000) in this fixture.
+        // Window is [0x30000, 0x38000) in this fixture; guest_page
+        // is 4096 here (the loader overrides it with the profile
+        // value, but the unit fixture keeps the bitmap page).
         let p1 = m
             .guest_mmap(0, 0x2000, PROT_R | PROT_W, 0x1000, -1)
             .expect("mmap1");
-        assert!((0x3_0000..0x3_8000).contains(&p1) && p1.is_multiple_of(0x1000));
-        assert_eq!(m.prot_at(p1), PROT_R | PROT_W);
+        assert_eq!(p1, 0x3_0000);
+        assert_eq!(m.prot_at(p1), PROT_R | PROT_W | PROT_MAPPED);
+        assert_eq!(m.max_prot_at(p1), PROT_R | PROT_W | PROT_X);
         assert!(m.write_bytes(p1, &[0xAB; 16]).is_ok());
         let p2 = m
             .guest_mmap(0, 0x2000, PROT_R | PROT_W, 0x1000, -1)
             .expect("mmap2");
-        assert_ne!(p1, p2);
-        // munmap frees; first-fit reuses the hole, zero-filled.
-        assert!(m.munmap_range(p1, 0x2000));
-        assert_eq!(m.prot_at(p1), 0);
+        assert_eq!(p2, 0x3_2000);
+        // munmap frees (mapped state cleared); first-fit reuses
+        // the hole, zero-filled.
+        assert_eq!(m.munmap_range(p1, 0x2000), Ok(()));
+        assert_eq!(m.prot_at(p1), 0, "munmap clears mapped state too");
         let p3 = m
             .guest_mmap(0, 0x1000, PROT_R | PROT_W, 0x1000, -1)
             .expect("mmap3");
@@ -593,15 +954,32 @@ mod tests {
             vec![0u8; 16],
             "fresh pages zeroed"
         );
+        // A PROT_NONE mapping stays RESERVED (mapped bit set,
+        // prot bits clear): the next allocation must skip it.
+        let pn = m
+            .guest_mmap(0, 0x1000, 0, 0x1000, -1)
+            .expect("mmap prot-none");
+        assert_eq!(pn, 0x3_1000);
+        assert_eq!(m.prot_at(pn), PROT_MAPPED, "PROT_NONE mapping is mapped");
+        assert!(m.read_bytes(pn, 1).is_err(), "PROT_NONE reads fault");
+        let p4 = m
+            .guest_mmap(0, 0x1000, PROT_R | PROT_W, 0x1000, -1)
+            .expect("mmap4");
+        assert_eq!(p4, 0x3_4000, "PROT_NONE reservation skipped, not reused");
+        assert_eq!(m.munmap_range(pn, 0x1000), Ok(()));
         // mprotect RW -> RX: writes fault, reads work; back to RW.
-        assert!(m.mprotect_range(p3, 0x1000, PROT_R | PROT_X));
+        assert_eq!(m.mprotect_range(p3, 0x1000, PROT_R | PROT_X), Ok(()));
         assert!(m.write_bytes(p3, &[1]).is_err());
         assert!(m.read_bytes(p3, 1).is_ok());
-        assert!(m.mprotect_range(p3, 0x1000, PROT_R | PROT_W));
+        assert_eq!(m.mprotect_range(p3, 0x1000, PROT_R | PROT_W), Ok(()));
         assert!(m.write_bytes(p3, &[1]).is_ok());
-        // Misaligned / zero-length / out-of-window requests fail.
-        assert!(!m.munmap_range(p3 + 1, 0x1000));
-        assert!(!m.mprotect_range(p3, 0, PROT_R));
+        // mprotect cannot create mappings in unmapped holes.
+        assert_eq!(m.mprotect_range(0x3_7000, 0x1000, PROT_R), Err(12));
+        // Misaligned / zero-length / bad-prot requests fail POSIX-side.
+        assert_eq!(m.munmap_range(p3 + 1, 0x1000), Err(22));
+        assert_eq!(m.munmap_range(p3, 0), Err(22));
+        assert_eq!(m.mprotect_range(p3, 0, PROT_R), Err(22));
+        assert_eq!(m.mprotect_range(p3, 0x1000, 0x8), Err(22));
         assert_eq!(m.guest_mmap(0, 0, PROT_R, 0x1000, -1), Err(22));
         assert_eq!(
             m.guest_mmap(0, 0x1000, PROT_R, 0x2, 3),
@@ -613,22 +991,196 @@ mod tests {
             Err(12),
             "outside window"
         );
-        // Hint at occupied address without MAP_FIXED -> ENOMEM;
-        // with MAP_FIXED it replaces.
-        assert_eq!(m.guest_mmap(p2, 0x1000, PROT_R, 0x1000, -1), Err(12));
-        assert_eq!(m.guest_mmap(p2, 0x1000, PROT_R, 0x1000 | 0x10, -1), Ok(p2));
-        assert_eq!(m.prot_at(p2), PROT_R);
-        // vm_allocate core: rounded size reported.
-        let (va, rounded) = m
-            .guest_vm_allocate(0x1800, PROT_R | PROT_W)
-            .expect("vm_allocate");
-        assert_eq!(rounded, 0x2000);
-        assert_eq!(m.prot_at(va), PROT_R | PROT_W);
-        assert_eq!(m.guest_vm_allocate(0, PROT_R), Err(2));
         assert_eq!(
-            m.guest_vm_allocate(0x1000_0000, PROT_R),
+            m.guest_mmap(0, 0x1000, PROT_R, 0x8000, -1),
+            Err(22),
+            "unknown flag bit"
+        );
+        assert_eq!(
+            m.guest_mmap(0, 0x1000, PROT_R, 0x1000 | 0x1 | 0x2, -1),
+            Err(22),
+            "MAP_SHARED|MAP_PRIVATE both set"
+        );
+        // Overflow arguments are defined guest errors, never panics.
+        assert_eq!(m.guest_mmap(0, u64::MAX, PROT_R, 0x1000, -1), Err(12));
+        assert_eq!(m.munmap_range(p3, u64::MAX), Err(12));
+        assert_eq!(m.mprotect_range(p3, u64::MAX, PROT_R), Err(12));
+        // Hint at occupied address without MAP_FIXED falls back to
+        // first-fit; with MAP_FIXED it replaces.
+        let pf = m
+            .guest_mmap(p2, 0x1000, PROT_R, 0x1000, -1)
+            .expect("hint fallback");
+        assert_eq!(pf, 0x3_1000);
+        assert_eq!(
+            m.guest_mmap(p2, 0x1000, PROT_R, 0x1000 | 0x10, -1),
+            Ok(p2),
+            "MAP_FIXED replaces"
+        );
+        assert_eq!(m.prot_at(p2) & (PROT_R | PROT_W | PROT_X), PROT_R);
+        // vm_allocate core: size is a VALUE; rounded size reported.
+        let (va, rounded) = m
+            .guest_vm_allocate(0, 0x1800, 1)
+            .expect("vm_allocate anywhere");
+        assert_eq!(va, 0x3_5000);
+        assert_eq!(rounded, 0x2000);
+        assert_eq!(
+            m.prot_at(va) & (PROT_R | PROT_W | PROT_X),
+            PROT_R | PROT_W | PROT_X
+        );
+        assert_eq!(
+            m.guest_vm_allocate(0, 0, 1),
             Err(4),
+            "size 0 -> KERN_INVALID_ARGUMENT"
+        );
+        assert_eq!(
+            m.guest_vm_allocate(0, 0x1000_0000, 1),
+            Err(3),
             "window exhausted -> KERN_NO_SPACE"
         );
+        assert_eq!(
+            m.guest_vm_allocate(0, u64::MAX, 1),
+            Err(4),
+            "size overflow -> KERN_INVALID_ARGUMENT"
+        );
+        // Fixed vm_allocate at an occupied address -> NO_SPACE,
+        // with OVERWRITE it replaces.
+        assert_eq!(m.guest_vm_allocate(p2, 0x1000, 0), Err(3));
+        assert_eq!(
+            m.guest_vm_allocate(p2, 0x1000, 0x4000),
+            Ok((p2, 0x1000)),
+            "OVERWRITE replaces"
+        );
+        // vm_deallocate: Mach codes (1 = KERN_INVALID_ADDRESS);
+        // size 0 succeeds.
+        assert_eq!(m.vm_deallocate_range(va, 0x2000), Ok(()));
+        assert_eq!(
+            m.vm_deallocate_range(va, 0x2000),
+            Err(1),
+            "double deallocate"
+        );
+        assert_eq!(m.vm_deallocate_range(va, 0), Ok(()), "size 0 succeeds");
+        // vm_protect max semantics: lowering the ceiling below the
+        // desired protection fails with KERN_PROTECTION_FAILURE (2)
+        // and changes nothing; set_maximum raises the ceiling first.
+        assert_eq!(
+            m.vm_protect_range(p3, 0x1000, true, PROT_R | PROT_W),
+            Ok(())
+        );
+        assert_eq!(
+            m.vm_protect_range(p3, 0x1000, false, PROT_R | PROT_X),
+            Err(2)
+        );
+        assert_eq!(
+            m.prot_at(p3) & (PROT_R | PROT_W | PROT_X),
+            PROT_R | PROT_W,
+            "unchanged on failure"
+        );
+        assert_eq!(
+            m.vm_protect_range(p3, 0x1000, true, PROT_R | PROT_X),
+            Ok(())
+        );
+        assert_eq!(
+            m.prot_at(p3) & (PROT_R | PROT_W | PROT_X),
+            PROT_R,
+            "set_maximum clamps current"
+        );
+        assert_eq!(
+            m.vm_protect_range(p3, 0x1000, false, PROT_R | PROT_X),
+            Ok(())
+        );
+        assert_eq!(m.prot_at(p3) & PROT_X, PROT_X);
+        assert_eq!(
+            m.vm_protect_range(p3, 0, false, PROT_R),
+            Ok(()),
+            "size 0 succeeds"
+        );
+        assert_eq!(
+            m.vm_protect_range(0x3_7000, 0x1000, false, PROT_R),
+            Err(1),
+            "unmapped -> KERN_INVALID_ADDRESS"
+        );
+        assert_eq!(
+            m.vm_protect_range(p3, 0x1000, false, 0x8),
+            Err(4),
+            "bad prot -> KERN_INVALID_ARGUMENT"
+        );
+        assert_eq!(
+            m.vm_protect_range(p3 + 1, 0x1000, false, PROT_R),
+            Err(4),
+            "misaligned"
+        );
+    }
+
+    #[test]
+    fn mmap_alloc_guest_page_alignment() {
+        // 16 KiB guest-visible pages over the 4 KiB bitmap: mmap
+        // results are guest-page aligned, lengths round to guest
+        // pages, and munmap/mprotect alignment uses the guest page.
+        let mut m = mem();
+        m.guest_page = 16384;
+        let p1 = m
+            .guest_mmap(0, 0x1000, PROT_R | PROT_W, 0x1000, -1)
+            .expect("16k mmap1");
+        assert_eq!(p1, 0x3_0000);
+        assert_eq!(
+            m.prot_at(p1 + 0x3000) & PROT_MAPPED,
+            PROT_MAPPED,
+            "whole guest page mapped"
+        );
+        let p2 = m
+            .guest_mmap(0, 0x4000, PROT_R | PROT_W, 0x1000, -1)
+            .expect("16k mmap2");
+        assert_eq!(p2, 0x3_4000, "next guest page after the first");
+        assert_eq!(
+            m.guest_mmap(0, 0x4000, PROT_R, 0x1000, -1),
+            Err(12),
+            "window exhausted"
+        );
+        assert_eq!(
+            m.munmap_range(p1 + 0x1000, 0x1000),
+            Err(22),
+            "not guest-page aligned"
+        );
+        assert_eq!(m.munmap_range(p1, 0x4000), Ok(()));
+        // The freed guest page is reusable (p2 still holds the
+        // second guest page, so only 16 KiB fits).
+        let p3 = m
+            .guest_mmap(0, 0x4000, PROT_R, 0x1000, -1)
+            .expect("16k mmap3");
+        assert_eq!(p3, 0x3_0000);
+    }
+
+    #[test]
+    fn footprint_read_helpers_cross_pages() {
+        let mut m = mem();
+        // Pages: 0x10000 RX, 0x11000 RW, 0x12000 unmapped.
+        m.write_bytes(0x1_0FF8, &[0u8; 8]).unwrap_err(); // RX page: host write faults too
+        m.write_bytes(0x1_1FF0, &[0x11u8; 16]).unwrap();
+        // Cross-page read RX->RW (both R) succeeds.
+        assert!(m.read_u64(0x1_0FFC).is_ok());
+        assert!(m.read_u32(0x1_0FFE).is_ok());
+        // Cross-page read RW->unmapped faults on every helper.
+        assert!(m.read_u64(0x1_1FFC).is_err());
+        assert!(m.read_u32(0x1_1FFE).is_err());
+        assert!(m.read_bytes(0x1_1FF0, 32).is_err());
+        // Failed cross-page write leaves the RW side untouched.
+        let before = m.read_bytes(0x1_1FF0, 16).unwrap();
+        assert!(m.write_bytes(0x1_1FF0, &[0x22u8; 32]).is_err());
+        assert_eq!(m.read_bytes(0x1_1FF0, 16).unwrap(), before);
+    }
+
+    #[test]
+    fn cstring_helpers_stop_at_inaccessible_page() {
+        let mut m = mem();
+        m.write_bytes(0x1_1000, b"hello\0ignored").unwrap();
+        assert_eq!(m.read_cstring(0x1_1000).as_deref(), Some("hello"));
+        // Unterminated string running into the unmapped guard page
+        // returns None instead of reading across it.
+        m.write_bytes(0x1_1FF0, &[b'A'; 16]).unwrap();
+        assert_eq!(m.read_cstring(0x1_1FF0), None);
+        // Empty string on the RX page (first byte 0) is Some("").
+        assert_eq!(m.read_cstring(0x1_0000).as_deref(), Some(""));
+        // Unmapped start is None.
+        assert_eq!(m.read_cstring(0x1_2000), None);
     }
 }

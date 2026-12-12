@@ -126,11 +126,13 @@ pub(super) fn emit_perm_check(
         buf.jcc_label(Cc::E, ok_label);
         ctx.emit_exit_imm(buf, EXIT_MEMORY_FAULT, pc);
         buf.mark_label(ok_label);
-        if is_store && !last {
-            // Cycle 21 code-write tracking: a store into an
-            // executable page marks the dirty range so the
-            // dispatcher flushes stale compiled blocks before
-            // executing them again. Reload the raw perm byte
+        if is_store {
+            // Cycle 21 code-write tracking (Cycle 21.1: checked on
+            // BOTH the first and last touched pages, so a store
+            // crossing into an executable page also dirties): a
+            // store into an executable page marks the dirty range
+            // so the dispatcher flushes stale compiled blocks
+            // before executing them again. Reload the raw perm byte
             // (rdx currently holds bits&need; rcx still holds the
             // page index) and test PROT_X.
             let skip_dirty = ctx.fresh_label();

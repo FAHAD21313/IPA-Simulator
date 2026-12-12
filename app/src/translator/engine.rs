@@ -134,6 +134,14 @@ impl GuestProcessCtx {
     }
 
     pub fn in_exec_range(&self, pc: u64) -> bool {
+        // Cycle 21.1: the fetch gate is the CURRENT bitmap X state
+        // (mprotect/vm_protect/munmap take effect immediately;
+        // mmap/vm_allocate can make new pages executable). The
+        // load-time `exec_ranges` list remains only as the legacy
+        // fallback for images whose bitmap was never built.
+        if self.image.memory.perm_built() {
+            return self.image.memory.prot_at(pc) & crate::loader::guest_memory::PROT_X != 0;
+        }
         // No recorded ranges (should not happen via load_images): fall back
         // to "any readable guest address" rather than rejecting everything.
         self.image.exec_ranges.is_empty()
@@ -145,7 +153,8 @@ impl GuestProcessCtx {
     }
 
     pub fn word_at(&self, pc: u64) -> Option<u32> {
-        self.image.memory.read_u32(pc).ok()
+        // Fetch read: X-gated, R not required (Cycle 21.1).
+        self.image.memory.read_u32_exec(pc).ok()
     }
 }
 
@@ -1403,48 +1412,71 @@ impl DynEngine {
                     u64::MAX
                 }
             },
-            "_munmap" => {
-                if img.memory.munmap_range(a, b) {
-                    0
-                } else {
-                    img.set_errno(22);
+            "_munmap" => match img.memory.munmap_range(a, b) {
+                Ok(()) => 0,
+                Err(code) => {
+                    img.set_errno(u64::from(code));
                     u64::MAX
                 }
-            }
-            "_mprotect" => {
-                if img.memory.mprotect_range(a, b, c as u8) {
-                    0
-                } else {
-                    img.set_errno(22);
+            },
+            "_mprotect" => match img.memory.mprotect_range(a, b, c as u8) {
+                Ok(()) => 0,
+                Err(code) => {
+                    img.set_errno(u64::from(code));
                     u64::MAX
                 }
-            }
+            },
             "_vm_allocate" => {
-                // (task, addr*, size*, prot, flags)
-                match img.memory.read_u64(c) {
-                    Ok(size) => match img.memory.guest_vm_allocate(size, state.x[3] as u8) {
-                        Ok((va, rounded)) => {
-                            img.memory.write_u64(b, va).ok();
-                            img.memory.write_u64(c, rounded).ok();
-                            0
-                        }
-                        Err(k) => u64::from(k),
-                    },
-                    Err(_) => 2,
+                // (task, addr*, size, flags) - size is a VALUE.
+                if a != 0 && a != crate::loader::guest_memory::SIM_TASK_TOKEN {
+                    16 // KERN_INVALID_TASK
+                } else {
+                    match img.memory.read_u64(b) {
+                        Err(_) => 1, // KERN_INVALID_ADDRESS (bad out ptr)
+                        Ok(hint) => match img.memory.guest_vm_allocate(hint, c, state.x[3]) {
+                            Ok((va, _rounded)) => {
+                                if img.memory.write_u64(b, va).is_err() {
+                                    1
+                                } else {
+                                    0
+                                }
+                            }
+                            Err(k) => {
+                                if c == 0 {
+                                    let _ = img.memory.write_u64(b, 0);
+                                }
+                                u64::from(k)
+                            }
+                        },
+                    }
                 }
             }
             "_vm_deallocate" => {
                 // (task, addr, size)
-                if img.memory.munmap_range(b, c) { 0 } else { 3 }
-            }
-            "_vm_protect" => {
-                // (task, addr, size, set_max, prot)
-                if img.memory.mprotect_range(b, c, state.x[4] as u8) {
-                    0
+                if a != 0 && a != crate::loader::guest_memory::SIM_TASK_TOKEN {
+                    16
                 } else {
-                    2
+                    match img.memory.vm_deallocate_range(b, c) {
+                        Ok(()) => 0,
+                        Err(k) => u64::from(k),
+                    }
                 }
             }
+            "_vm_protect" => {
+                // (task, addr, size, set_maximum, prot)
+                if a != 0 && a != crate::loader::guest_memory::SIM_TASK_TOKEN {
+                    16
+                } else {
+                    match img
+                        .memory
+                        .vm_protect_range(b, c, state.x[3] != 0, state.x[4] as u8)
+                    {
+                        Ok(()) => 0,
+                        Err(k) => u64::from(k),
+                    }
+                }
+            }
+            "_mach_task_self" => crate::loader::guest_memory::SIM_TASK_TOKEN,
             "_calloc" => img.guest_calloc(a, b),
             "_realloc" => img.guest_realloc(a, b),
             "_free" => {
@@ -1595,7 +1627,23 @@ impl DynEngine {
                     None => 0,
                 }
             }
-            "_getpagesize" => 4096,
+            "_getpagesize" => img.profile.page_size,
+            "_sysconf" => {
+                if a == 30 {
+                    // _SC_PAGESIZE
+                    img.profile.page_size
+                } else {
+                    img.set_errno(22);
+                    u64::MAX
+                }
+            }
+            "_host_page_size" => {
+                if img.memory.write_u64(b, img.profile.page_size).is_ok() {
+                    0
+                } else {
+                    1 // KERN_INVALID_ADDRESS
+                }
+            }
             "___chkstk_darwin" | "__chkstk_darwin" => 0,
             "_getpid" => u64::from(std::process::id()),
             "___cxa_guard_acquire" | "__cxa_guard_acquire" => img.cxa_guard_acquire(a),
@@ -1839,6 +1887,16 @@ impl DynEngine {
                 if let Err(o) = self.flush_arena() {
                     return o;
                 }
+            }
+            // Cycle 21.1: host-path writes (import handlers) and
+            // protection changes removing X (mprotect/vm_protect/
+            // munmap/vm_deallocate/MAP_FIXED) set GuestMemory's
+            // code_dirty flag; flush here so no stale block runs
+            // and fetch re-validates against the current bitmap.
+            if self.ctx.image.memory.take_code_dirty()
+                && let Err(o) = self.flush_arena()
+            {
+                return o;
             }
             if pc == GUEST_CALLBACK_SENTINEL {
                 match self.callback_stack.pop() {

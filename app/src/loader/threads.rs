@@ -205,9 +205,11 @@ impl LoadedImage {
             base,
             crate::loader::guest_memory::PROT_R
                 | crate::loader::guest_memory::PROT_W
-                | crate::loader::guest_memory::PROT_X,
+                | crate::loader::guest_memory::PROT_X
+                | crate::loader::guest_memory::PROT_MAPPED,
             false,
         );
+        self.memory.clear_range_max(guard_lo, base);
         self.threading.next_thread_stack_top = guard_lo;
         Some(top)
     }

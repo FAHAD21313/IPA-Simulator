@@ -63,6 +63,11 @@ pub struct DeviceProfile {
     pub scale: f64,
     /// Maximum refresh rate in Hz (ProMotion), e.g. 120.
     pub max_refresh_hz: u64,
+    /// Guest-visible page size in bytes (16 KiB on A17-and-later
+    /// iPhones). The loader's internal permission bitmap keeps a
+    /// finer 4 KiB granularity; all guest-visible page rounding,
+    /// alignment validation and page-size reporting use this.
+    pub page_size: u64,
     /// Safe-area insets in points as (top, left, bottom, right)
     /// for portrait and landscape (see `safe_area_insets`).
     pub safe_insets_portrait: (f64, f64, f64, f64),
@@ -89,6 +94,7 @@ impl DeviceProfile {
             native_pixels: (1320, 2868),
             scale: 3.0,
             max_refresh_hz: 120,
+            page_size: 16384,
             // Dynamic Island devices: 59pt top (status bar +
             // island), 34pt bottom (home indicator) in portrait;
             // 59pt left/right and 21pt bottom in landscape.
