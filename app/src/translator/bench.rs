@@ -255,9 +255,18 @@ fn engine_measure(
             loader::load_images(&macho, "bench", &[]).map_err(|e| format!("synth load: {e}"))?;
         if let Some((off, bytes)) = &prefill {
             // Prefill via backing store (buffer is inside the RX segment).
+            // Cycle 21: grant W on that page for the harness so the
+            // sequential workload's store-back is legal (the buffer
+            // page is harness scratch, not guest code).
             let base_va = image.memory.host_base().1;
             let poff = (BASE + off - base_va) as usize;
             image.memory.data[poff..poff + bytes.len()].copy_from_slice(bytes);
+            image.memory.set_range_prot(
+                BASE + (off & !0xFFF),
+                BASE + (off & !0xFFF) + 0x1000,
+                crate::loader::guest_memory::PROT_W,
+                true,
+            );
         }
         let mut engine = DynEngine::new(image).map_err(|e| e.to_string())?;
         engine.config.chaining = chaining;

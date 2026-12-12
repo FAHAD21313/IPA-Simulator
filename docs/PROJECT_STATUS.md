@@ -306,8 +306,28 @@ cause undetermined, recorded honestly). 176/176 tests. Endpoint
 identical to Cycle 20 final in both backends (native weighted
 748130; interpreter 1165345 executed, same stops).
 
+### Cycle 21 (memory architecture/management/atomics — completed)
+
+Baseline audit recorded first (`docs/architecture/memory-baseline.md`).
+Guest permission bitmap (4 KiB pages; Mach-O initprot, DATA_CONST
+read-only post-relocation, heap/stack RW, island RX, gaps unmapped)
+enforced equivalently in both backends (interpreter fetch/load/store
++ engine inline checks; SD-16 closed). Backing stability structural
+(capacity-exact Vec + loud post-freeze growth panic) and guest
+code-write cache invalidation (dirty-range marking + flush).
+Reusable guest malloc arena replaces bump-only heap (SD-15 closed;
+free-list link bug found via endpoint regression and fixed).
+Thread-stack guard pages. Exclusives aligned to DDI0487 B2.12
+(clear-on-any-attempt, range-cover pass, alignment faults, SD-6
+rewritten for the cooperative single-observer model). Darwin
+mmap/vm_* shims over a 64 MiB VA window. 191/191 tests. Endpoints
+identical to Cycle 20 final in both backends. Perf (raw): interpreter
+synthetic 53.4M -> 41.4M instr/s (new checks), native Stremio wall
+1.12s -> 1.34s; engine warm medians ~noise except the sequential
+harness (store-back into its code page now correctly flushes).
+
 Current verification state at HEAD: `cargo fmt --check` clean;
-`cargo clippy --all-targets -- -D warnings` clean; `cargo test` 176/176;
+`cargo clippy --all-targets -- -D warnings` clean; `cargo test` 191/191;
 73 `unsafe` blocks/fns all with `// SAFETY:`; zero `todo!`/
 `unimplemented!`; zero TEMP traps; `fallback_count 0`.
 

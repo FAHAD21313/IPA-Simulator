@@ -1878,3 +1878,101 @@ unwind or unrelated compatibility work; architecture preserved):
   1,165,345 (identical to Cycle 20 final).
 - Gates: fmt/clippy (`-D warnings`) clean, 176/176 tests
   (11 added across the five defects), zero fallback.
+
+## Cycle 21 - memory architecture, memory management and atomic semantics
+
+Baseline audit first (`docs/architecture/memory-baseline.md`, recorded
+at `cde93fa` before any representation change: flat Vec span layout,
+ownership/pointer-lifetime invariants, allocation paths, per-backend
+access-enforcement matrix, bench/endpoint baselines). Subsystems
+landed incrementally, endpoints revalidated after each:
+
+- **Permission model (`f2db85b`):** per-4KiB-guest-page bitmap
+  (R=1/W=2/X=4, host-page-independent) built at load completion:
+  segment initprot bits, `__DATA_CONST` read-only after relocation
+  (dyld post-relocation mprotect, previously unmodelled), heap and
+  stack reserve RW, trampoline island RX, gaps unmapped. Interpreter
+  enforces fetch-X, load-R, store-W over full footprints
+  (cross-page and overflow safe, no partial writes on fault).
+- **Translator enforcement (`b06d0ab`, SD-16 closed):** inline
+  bitmap checks in every engine ld/st/pair/exclusive lowering
+  (CAS needs R|W), no host callouts on the fast path; legacy blocks
+  remain the documented unchecked test-harness contract. Caught a
+  pre-existing test whose guest stored back into its RX `__TEXT`
+  buffer (invalid under correct permissions) - moved to an RW heap
+  buffer.
+- **Backing/JIT lifetime (`a40ffd4`):** load-time `shrink_to_fit`
+  makes the span Vec capacity-exact and post-freeze `ensure_end`
+  panics loudly instead of reallocating stale host pointers -
+  stability is structural, not conventional. Guest writes to
+  executable pages mark a dirty range in translated stores; the
+  dispatcher (loop-top and label-0 entry, covering chained slot
+  edges) flushes the block cache before executing stale code.
+  Residual limitation: a store followed by a forward intra-block
+  branch to already-translated instructions in the same block
+  executes stale code until block exit (documented at the check).
+  Host JIT W^X (`exec_mem`) untouched.
+- **Guest heap (`d4d45cc`, SD-15 closed):** reusable first-fit
+  free-list allocator with splitting/coalescing over a dedicated
+  12 MiB arena; internal runtime allocations keep the separate
+  4 MiB bump region (structural separation - guest free of internal
+  pointers is ignored safely). calloc overflow-checked, realloc
+  shrink-in-place/grow-by-move with failure preservation,
+  16-byte alignment, header-tracked `malloc_size`, exhaustion ->
+  NULL (fixed-arena capacity policy; no span growth). Found and
+  fixed en route: free-list successor reads used word0 (size)
+  instead of word1 (next) for block links - truncated alloc walks
+  and left dead blocks linked after coalescing (Stremio endpoint
+  regressed to callout 49369, restored to bit-identical counters
+  after the uniform-layout fix). Deterministic 4000-op shadow-model
+  stress + targeted coalesce/unlink regression.
+- **Thread stacks (`e06609d`):** 4 KiB permission-cleared guard
+  page below every spawned thread stack and below the main stack;
+  overflow faults in both backends at the exact pc instead of
+  corrupting neighbours. 16-byte top alignment retained.
+- **Atomics/memory model (`6299524`):** against DDI0487 B2.12/C6.2 -
+  any store-exclusive attempt while reserved transitions the local
+  monitor to Open (Cycle-18 retain-on-failure was spec-wrong);
+  MonitorsPass is range-cover over the 128-byte granule (in the
+  DDI0487 4-2048B granule range); load-exclusive/CAS/LDAR/STLR
+  require natural alignment (fault otherwise), store-exclusive
+  faults only when the monitors pass (chosen latitude, status 1
+  otherwise); pair stores pre-validate full footprints (no partial
+  pair writes on fault). Context-switch clearing documented as
+  B2.12.4 exception-return semantics; forward-progress argument
+  (B2.12.5 + quantum rotation) recorded. SD-6 rewritten with the
+  precise cooperative-model statement (single active observer =>
+  nop barriers sound; prerequisites for any future parallel
+  execution listed). No parallel guest execution introduced.
+- **Darwin memory APIs (`205a47d`):** `_mmap`/`_munmap`/`_mprotect`/
+  `_vm_allocate`/`_vm_deallocate`/`_vm_protect` over a 64 MiB guest
+  VA window carved at the stack-reserve bottom (thread stacks now
+  carve above `stack_limit`): first-fit VA allocation over the
+  bitmap, zero-filled pages, MAP_FIXED/hint handling, ENOMEM/
+  EINVAL/ENODEV contract, Mach kern returns with page-rounded
+  size out-params. File-backed mappings remain loud ENODEV.
+  (None are reached on the Stremio path to the current endpoint.)
+- **Endpoint (honest):** identical to Cycle 20 final in both
+  backends - native outcome `__Unwind_RaiseException` at
+  `0x100b9399c`, callouts 56,827, blocks 5,341, weighted 748,130,
+  fallback 0; interpreter memory-fault `0x100b74c68`, calls 56,831,
+  executed 1,165,345.
+- **Performance (raw, same machine; baseline in memory-baseline.md):**
+  bench-native verification PASS; reference interpreter synthetic
+  53.4M -> 41.4M instr/s (-22%, the interpreter now pays fetch-X and
+  per-access bitmap checks); engine matrix warm medians comparable
+  (random-memory 0.5->0.6us, indirect-branch 0.7->0.8us,
+  call-return 4.4->4.8us) except sequential-memory (0.4us -> 176us):
+  that harness stores back into its own code page every iteration,
+  correctly triggering a full block-cache flush per store since
+  Cycle 21 - a harness artefact (real guest code does not store to
+  its text page), not a workload regression. Native Stremio wall
+  1.12s -> 1.34s (+20%: inline perm checks + label-0 dirty check
+  per block entry); weighted instruction count unchanged.
+  Peak RSS not separately instrumented this cycle (span is
+  preallocated zero pages; bitmap adds ~0.5 MiB host-side).
+- Gates: fmt/clippy (`-D warnings`) clean, 191/191 tests
+  (15 added: bitmap units, interpreter/engine perm faults, SMC
+  invalidation, backing stability, heap basic+stress+coalesce,
+  stack guards both backends, atomic alignment/clearing both
+  backends, mmap window semantics), zero fallback.
