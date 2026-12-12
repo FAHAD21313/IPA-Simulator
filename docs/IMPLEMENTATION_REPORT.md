@@ -1976,3 +1976,156 @@ landed incrementally, endpoints revalidated after each:
   invalidation, backing stability, heap basic+stress+coalesce,
   stack guards both backends, atomic alignment/clearing both
   backends, mmap window semantics), zero fallback.
+
+## Cycle 21.1 - corrective pass on the Cycle-21 Darwin memory APIs
+
+Independent review of the as-committed Cycle-21 shims found the
+Mach VM surface spec-wrong in several load-bearing ways. All
+corrections below are behaviour changes to guest-visible semantics;
+endpoints revalidated after each step (see below).
+
+- **Mach VM ABI (`743e754`):** `_vm_allocate` is
+  `(task, addr*, size, flags)` with size BY VALUE. As committed it
+  read the size through a pointer and wrote the rounded size back
+  through X2 - any real guest calling it corrupted state. Corrected
+  in both backend dispatchers with true in/out semantics:
+  `VM_FLAGS_ANYWHERE` (0x0001) first-fits anywhere in the window;
+  fixed (flags without it) allocates exactly at the hint
+  (guest-page rounded down; `VM_FLAGS_OVERWRITE` 0x4000 replaces,
+  otherwise KERN_NO_SPACE); the allocated VA is written through
+  `addr*` only (size 0 writes 0 there and returns
+  KERN_INVALID_ARGUMENT, matching XNU's `*address = 0`). Task
+  arguments are validated against a new modelled `_mach_task_self`
+  token (`SIM_TASK_TOKEN`; 0 also accepted as self), else
+  KERN_INVALID_TASK (16). Audited `_vm_deallocate` and `_vm_protect`
+  independently (previously both funnelled into the POSIX cores):
+  `vm_protect` honours `set_maximum` (sets the max vector and
+  clamps current protections to it) and otherwise requires the new
+  protection to be a subset of every page's maximum, failing with
+  KERN_PROTECTION_FAILURE and changing nothing; size 0 succeeds
+  for both (XNU sanitizer semantics). Default protection for fresh
+  `vm_allocate`/`mmap` entries is modelled RWX with max RWX.
+- **Mach error constants:** named XNU codes verified against
+  `references/05-darwin-xnu/xnu/osfmk/mach/kern_return.h` -
+  KERN_SUCCESS 0, KERN_INVALID_ADDRESS 1, KERN_PROTECTION_FAILURE
+  2, KERN_NO_SPACE 3, KERN_INVALID_ARGUMENT 4, KERN_INVALID_TASK
+  16. The Cycle-21 core returned 2 for invalid-argument and 4 for
+  no-space (both wrong, guest-visible). POSIX shims
+  (`mmap`/`munmap`/`mprotect`) keep errno (EINVAL 22, ENOMEM 12,
+  ENODEV 19); the two namespaces are now cleanly separated in the
+  cores (`munmap_range`->errno vs `vm_deallocate_range`->kern over
+  one `unmap_core`).
+- **Mapping state vs permissions:** the bitmap byte gained a
+  `PROT_MAPPED` bit distinct from R/W/X, plus a parallel
+  max-protection bitmap seeded from Mach-O `maxprot` (newly parsed
+  in `macho.rs`). As committed, a PROT_NONE mapping was
+  indistinguishable from an unmapped hole and could be silently
+  reallocated; `mmap_alloc` now scans for unmapped pages only.
+  `mprotect`/`vm_protect` validate every page is mapped BEFORE
+  mutating (they cannot create mappings in holes). Stack guard
+  pages now clear mapped+max as well as RWX (a test caught them
+  left mapped-only). Guard/reserved regions and the
+  window-exterior remain non-allocatable (window confinement kept).
+- **Complete-footprint helpers:** `read_u32`/`read_u64`/
+  `read_bytes` previously checked only the start page (via
+  `offset()`); all now check the full `[va, va+len)` footprint.
+  `read_cstring` is page-aware and stops (None) at the first
+  inaccessible page instead of scanning across it (4096-byte cap
+  preserved; unterminated-string-at-guard test). All
+  `mmap`/`munmap`/`mprotect`/`vm_*` arithmetic (`pages*PAGE`,
+  `addr+span`, range ends) uses checked operations - overflow
+  lengths/addresses produce defined guest errors (EINVAL/ENOMEM/
+  KERN_INVALID_ARGUMENT), never host panics or wraps; failed
+  cross-page writes leave memory untouched (tested).
+- **Bug found by the new tests:** `mmap_alloc` reset its candidate
+  run start on every guest-page-aligned page, so allocations
+  longer than one guest page could never fit. Fixed to only start
+  a run when none is active.
+- **Dynamic exec permissions / JIT coherence:** the engine fetch
+  gate no longer consults the static load-time `exec_ranges`:
+  `in_exec_range` checks the CURRENT bitmap X bit whenever the
+  bitmap is built (legacy list remains only as the no-bitmap
+  fallback and for `dladdr` reporting). Instruction fetch in both
+  backends goes through new `read_u32_exec` (requires X, not R -
+  executable-only pages fetch correctly, data reads still need
+  R). Removing X (`mprotect`/`vm_protect`/`munmap`/`vm_deallocate`/
+  MAP_FIXED) sets `GuestMemory::code_dirty` (in `set_range_prot`
+  X-clear) and host-path writes to executable pages set it too
+  (`note_host_code_write` in `write_bytes`/`write_u64`); the engine
+  dispatcher consumes it at loop-top and flushes the arena, so no
+  stale block executes after X removal or host patching. Adding X
+  makes pages executable immediately (blocks compile on demand).
+  Translated-store dirty marking now checks X on BOTH the first
+  and last touched pages (was first only). Host JIT W^X
+  (`x86_64/exec_mem.rs`) untouched. Residual limitation, unchanged
+  and documented at the label-0 check: a translated store followed
+  by a forward intra-block branch to already-translated code in
+  the same block executes stale until block exit (bounded by one
+  block). Host/import paths exit to the dispatcher, so they are
+  covered.
+- **mmap contract + guest page size:** flags are validated
+  (unknown bits -> EINVAL; MAP_SHARED|MAP_PRIVATE both set ->
+  EINVAL; only the known Darwin set accepted); file-backed
+  requests (fd != -1 without MAP_ANON) stay loud ENODEV; a
+  misaligned hint is now rounded DOWN (Darwin semantics) instead
+  of EINVAL. `DeviceProfile` gained `page_size` (16384, A17+
+  iPhones) as the single source of guest-visible page size: the
+  loader seeds `GuestMemory::guest_page` from the profile, all
+  API rounding/alignment (`mmap` len/hint, `munmap`/`mprotect`/
+  `vm_*` alignment, `vm_allocate` rounding) uses it over the finer
+  4 KiB bitmap, and `_getpagesize` (was hard-coded 4096), new
+  `_sysconf(_SC_PAGESIZE)` and `_host_page_size(task, *size)`
+  shims report it. Policy list 295 -> 298 symbols. (Verified by
+  grep: no other page-size reporting APIs were shimmed.)
+- **Capacities (documented, not redesigned):** fixed guest-visible
+  capacities are now stated in `semantic-defects.md` (SD-15
+  residual): 12 MiB guest malloc arena, 4 MiB internal bump, 16 MiB
+  heap window total, 64 MiB mmap/vm window, 256 MiB stack reserve.
+  SD-15 is resolved for reuse, NOT general growth. Exhaustion:
+  guest malloc -> NULL, mmap -> ENOMEM, vm_allocate ->
+  KERN_NO_SPACE, internal bump -> NULL/`None`. No
+  backing-allocator redesign this pass.
+- **Performance (`56b3613`):** the bench "sequential-memory"
+  workload stored back into its own executable page, so its
+  post-Cycle-21 176.1us warm median measured flush-per-store, not
+  memory throughput. Split into (a) `sequential-data` on a
+  separate RW stack buffer - warm median 0.4-0.8us over 3 trials
+  (vs 0.6us random-memory warm, comparable; the 0.4us pre-Cycle-21
+  figure is restored as a memory-path number, not a flush number)
+  - and (b) `smc-invalidate`, genuine self-modifying code
+  (32-bit patch store over the next target instruction each
+  iteration; 201 block compiles per 100-iteration run - the bench
+  stats line shows 402 cumulative over cold+warm - because every
+  iteration correctly flushes + recompiles; cold/warm ~17-22ms,
+  x0=500 asserted in bench and in the new
+  `engine_smc_patch_cycle21_1` test - a 64-bit patch store was
+  caught zeroing the following instruction word and corrected to
+  a 32-bit store). Allocator throughput added:
+  malloc64+touch+free median 6.1-7.3ms per 100k ops
+  (~14-16M ops/s), calloc zeroing/realloc preservation verified
+  in-bench. Cold medians (block-compile costs) are in the
+  bench-native report (multiblock ~300us, seq-data ~120-170us).
+  Stremio wall: native median 1.28s over 5 runs (1.22-1.38s;
+  Cycle 21: 1.34s, pre-C21: 1.12s - within run noise of Cycle 21),
+  interpreter 0.84s single run. Sampled peak working set (10ms
+  polling): native ~510MB, interpreter ~528MB. Interpreter
+  synthetic throughput 48.9-53.3M instr/s, speedup 77-90x over 3
+  trials (single-trial variance is high on this host; no
+  correctness checks were weakened for perf).
+- **Endpoints (verified live at this HEAD, both backends):**
+  unchanged from the Cycle-22 WIP checkpoint - native guest
+  `_exit(134)`, callouts 56,831, blocks_compiled 5,365, weighted
+  748,318, fallback 0 (Cycle-21.1 changes did not move the guest
+  path; the shims under repair are not reached before the
+  endpoint); interpreter `exit` 134, calls 56,831,
+  instructions_executed 1,165,344. The guest tokio panic still
+  terminates via the checkpointed host unwinder; whether the
+  panic itself is legitimate guest behaviour or an
+  emulator-defect symptom remains the open Cycle-22 question.
+- Gates: fmt/clippy (`-D warnings`) clean, 200/200 tests
+  (9 added: mmap/vm core semantics incl. PROT_NONE reservation,
+  overflow args and 16KiB alignment; footprint/cstring helpers;
+  `_vm_allocate` ABI through real dispatch in BOTH backends;
+  dynamic-exec X add/remove both backends; host-write-to-X
+  invalidation; SMC patch), zero `todo!`/`unimplemented!`, zero
+  TEMP traps, fallback_count 0.

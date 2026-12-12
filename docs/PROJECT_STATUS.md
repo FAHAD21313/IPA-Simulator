@@ -326,9 +326,45 @@ synthetic 53.4M -> 41.4M instr/s (new checks), native Stremio wall
 1.12s -> 1.34s; engine warm medians ~noise except the sequential
 harness (store-back into its code page now correctly flushes).
 
+### Cycle 21.1 (corrective pass on the Cycle-21 Darwin shims — completed)
+
+Independent review found the as-committed Mach VM surface
+spec-wrong: `_vm_allocate` treated size as a pointer (now
+`(task, addr*, size VALUE, flags)` with ANYWHERE/FIXED/OVERWRITE
+semantics and task validation vs the new `_mach_task_self` token),
+kern codes were wrong (named XNU constants now: SUCCESS 0,
+INVALID_ADDRESS 1, PROTECTION_FAILURE 2, NO_SPACE 3,
+INVALID_ARGUMENT 4, INVALID_TASK 16; POSIX errno kept separate),
+PROT_NONE mappings were indistinguishable from holes (new
+PROT_MAPPED bit + parallel max-protection vector from Mach-O
+maxprot; `vm_protect` set_maximum clamps), host read helpers
+checked only the first touched page (complete-footprint checks +
+page-aware `read_cstring` + checked arithmetic everywhere), and
+engine fetch consulted load-time `exec_ranges` (now the current
+bitmap X gate in both backends via `read_u32_exec`; X removal and
+host writes flush via `code_dirty`; store dirty-marking checks
+first AND last pages). Guest page size (16 KiB) now comes from
+`DeviceProfile` for all API rounding/alignment and
+`getpagesize`/`sysconf`/`host_page_size` reporting. Two bugs found
+by the new tests: `mmap_alloc` run-start reset (multi-guest-page
+allocations never fit) and guard pages left mapped-only. Fixed
+capacities documented (SD-15: resolved for reuse, not growth;
+12 MiB guest arena / 4 MiB internal bump / 64 MiB mmap window /
+256 MiB stack reserve; exhaustion NULL/ENOMEM/KERN_NO_SPACE).
+Bench split: sequential-data on RW stack buffer (warm
+0.4-0.8us; the old 176us was a flush-per-store harness artefact)
++ dedicated SMC bench (~201 compiles per 100 patch iterations)
++ allocator throughput (~14-16M ops/s); Stremio native wall
+median 1.28s (Cycle 21: 1.34s), sampled peak WS ~510MB native /
+~528MB interpreter. 200/200 tests (+9). Endpoints unchanged from
+the Cycle-22 WIP checkpoint in both backends (native
+`_exit(134)` 56831/5365/748318 fallback 0; interpreter exit 134,
+56831 calls, 1165344 executed) — see section 5.
+
 Current verification state at HEAD: `cargo fmt --check` clean;
-`cargo clippy --all-targets -- -D warnings` clean; `cargo test` 191/191;
-73 `unsafe` blocks/fns all with `// SAFETY:`; zero `todo!`/
+`cargo clippy --all-targets -- -D warnings` clean; `cargo test` 200/200;
+73 `unsafe` blocks/fns all with `// SAFETY:` (no new `unsafe` in
+Cycle 21.1); zero `todo!`/
 `unimplemented!`; zero TEMP traps; `fallback_count 0`.
 
 ## 5. Exact stopping point (where execution ends now)
@@ -345,34 +381,36 @@ at file offset `0xbebf0f`):
 > function (like `block_on`) attempted to block the current thread while
 > the thread is being used to drive asynchronous tasks."
 
-**Native backend endpoint** (`run --native --max-instructions 80000000`):
+**Native backend endpoint** (`run --native`, verified Cycle 21.1):
 
 ```
-outcome: unsupported import __Unwind_RaiseException at pc 0x100b9399c
-blocks_compiled: 5341
-cache_hits: 112310
-cache_misses: 5340
-dispatcher_entries: 174477
-block_entries: 117650
-callouts: 56827
-instructions_weighted: 748130
+outcome: guest _exit(134)
+blocks_compiled: 5365
+cache_hits: 112343
+cache_misses: 5365
+dispatcher_entries: 174539
+block_entries: 117708
+callouts: 56831
+instructions_weighted: 748318
 fallback_count: 0
 ```
 
-(Weighted count was 748052 through Cycle 18, 748056 through
-Cycle 19.1; +74 from the Cycle-20 FMA sign corrections. Outcome,
-callouts and pc are unchanged.)
+(Since the Cycle-22 WIP checkpoint the panic unwinds through the
+host two-phase unwinder to a genuine guest `_exit(134)` instead of
+stopping loudly at `__Unwind_RaiseException`; weighted count was
+748130 through Cycle 21, +188 from the checkpointed unwinder path.
+Unwinder completion — synthetic-eh_frame regression tests in both
+backends, guest-personality disposition, typed-C++-catch
+limitation — is the parked Cycle-22 work, not yet cycle-gated.)
 
-**Interpreter endpoint** (`run --trace --gui --window-smoke`):
-`stop_reason: memory-fault`, `calls: 56831`,
-`instructions_executed: 1165345` (was 1176353 at Cycle 19.1; the
-delta comes from Cycle-20 SABD/FMA value corrections on the init
-path — same guest-visible stopping point),
-memory fault at pc `0x100b74c68`
-accessing `0x0`; stderr ends with
-`fatal runtime error: failed to initiate panic, error 0, aborting`.
-(I.e. the interpreter attempts the same unwind the native backend refuses
-loudly, and faults; the guest-visible stopping point is identical.)
+**Interpreter endpoint** (`run --trace --gui --window-smoke`,
+verified Cycle 21.1):
+`stop_reason: exit`, `calls: 56831`,
+`instructions_executed: 1165344`; exit code 134 via guest
+`_abort`; stderr ends with
+`fatal runtime error: failed to initiate panic, error 5, aborting`.
+(Both backends now take the same checkpointed unwind to abort;
+the guest-visible stopping point is identical.)
 
 **Trace evidence chain** (interpreter trace, events 56782–56831):
 
@@ -398,9 +436,12 @@ the future. Alternative hypotheses to check with evidence: worker
 starvation under the quantum, or tokio CONTEXT TLS aliasing between
 threads in our `(descriptor, handle)` keying.
 
-**Still unimplemented (loud failure by design):**
-`__Unwind_RaiseException` (both backends; interpreter faults when
-attempting it). **Pending mechanisms:** TLS destructors registered via
+**Still limited (documented):** the checkpointed host unwinder
+(Cycle 22 WIP) passes guest-defined personalities through
+unsupported and unmatched typed C++ catches are a documented
+limitation — completion + legit-vs-defect determination for the
+tokio panic above is parked behind Cycle 21.1 review.
+**Pending mechanisms:** TLS destructors registered via
 `__tlv_atexit` are not yet invoked at thread exit. `DMB/DSB/ISB` lower
 to nop — sound under cooperative scheduling (guest threads never run
 simultaneously on the host thread), documented limitation if true
@@ -409,6 +450,13 @@ parallel execution is ever introduced. First genuine guest frame:
 profile-aspect splash.
 
 ## 6. Next steps (Cycle 15 plan — resume here)
+
+**Resume order after Cycle 21.1 acceptance:** first complete
+Cycle 22 (dedicated synthetic-eh_frame unwinder regression tests
+in both backends, guest-personality + typed-C++-catch disposition,
+docs/gates), then run the legit-vs-defect determination below
+with evidence before any fix. Then Darwin threading (TLS
+destructors, `__tlv_atexit` at thread exit).
 
 1. **Locate the nested `block_on` call site** in the guest binary:
    zword xrefs on the panic string (VA `0x100ca125e`) / decompile the

@@ -236,6 +236,21 @@ behaviour was changed for any of them in Cycle 18.
 - **Residual:** exact Darwin malloc size-class/address-reuse
   patterns are not reproduced (and not guaranteed by Darwin either);
   foreign/double frees are ignored rather than diagnosed.
+- **Capacity policy (Cycle 21.1, explicit):** SD-15 is resolved for
+  reuse, NOT for general growth. All guest-visible capacities are
+  fixed at load and documented here so exhaustion is never a
+  surprise: guest malloc arena 12 MiB (upper part of the 16 MiB
+  heap window), internal runtime bump 4 MiB (lower part; exhaustion
+  surfaces as NULL from `host_malloc` / `None` to internal callers),
+  guest mmap/vm VA window 64 MiB (`[stack_floor, stack_limit)`),
+  stack reserve 256 MiB (main stack 64 MiB region + thread stacks
+  carved above `stack_limit`). The backing span is one
+  capacity-exact Vec; there is no backing-allocator redesign in
+  Cycle 21.1 and post-freeze growth remains a loud panic by
+  construction (see `memory-baseline.md`). Exhaustion policy by
+  API: guest `malloc`/`calloc`/`realloc` -> NULL; `mmap` -> ENOMEM;
+  `vm_allocate` -> KERN_NO_SPACE; internal runtime allocations ->
+  NULL/`None`.
 
 ## SD-16: native memory-protection enforcement is unvalidated (RESOLVED in Cycle 21)
 
@@ -248,12 +263,24 @@ behaviour was changed for any of them in Cycle 18.
   enforced equivalently in both backends: interpreter fetch (X),
   loads (R), stores (W) over full footprints; engine inline
   bitmap checks in every ld/st/pair/exclusive lowering (CAS needs
-  R|W), fetch gated by `exec_ranges`. Fault-injection tests per
+  R|W), fetch gated by the CURRENT bitmap X state since Cycle 21.1
+  (previously the load-time `exec_ranges` list; that list remains
+  only as a no-bitmap fallback, plus `dladdr` reporting). Bitmap
+  bytes also carry a mapped-state bit (PROT_NONE mappings stay
+  reserved) and a parallel max-protection vector is consulted by
+  Mach `vm_protect` (Cycle 21.1). Fault-injection tests per
   backend cover RO store, unmapped-gap load, cross-page partial
   write suppression, and NX fetch with exact fault PCs.
 - **Residual:** legacy translator mode remains unchecked by
   design (documented test-harness contract, `mem_len` gate);
   literal loads are unimplemented (loud) in both backends.
+  Self-modifying code: translated stores dirty-check BOTH touched
+  pages and host-path writes/X-removal flush via `code_dirty`
+  (Cycle 21.1), but a store followed by a forward intra-block
+  branch to already-translated instructions in the SAME block
+  still executes the stale translation until block exit (bounded
+  by one block; documented at the label-0 check in
+  `translator.rs`).
 
 ## Exclusive-monitor policy (Cycle 18 implementation, audited in 18.1)
 

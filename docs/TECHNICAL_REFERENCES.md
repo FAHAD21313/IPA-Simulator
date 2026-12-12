@@ -310,6 +310,23 @@ not simulated capabilities.
   22-23, flush-to-zero 24, AH/FIZ 0-1; QC as Advanced-SIMD-only
   cumulative saturation bit).
 
+## XNU Mach VM (local corpus `references/05-darwin-xnu`, Cycle 21.1)
+
+- `xnu/osfmk/mach/kern_return.h` — kern_return_t constants
+  (KERN_SUCCESS 0, KERN_INVALID_ADDRESS 1, KERN_PROTECTION_FAILURE
+  2, KERN_NO_SPACE 3, KERN_INVALID_ARGUMENT 4, KERN_INVALID_TASK
+  16).
+- `xnu/osfmk/mach/vm_statistics.h` — VM_FLAGS_* values
+  (ANYWHERE 0x0001, OVERWRITE 0x4000) and the
+  VM_FLAGS_USER_ALLOCATE mask accepted from userspace.
+- `xnu/osfmk/vm/vm_map.c` — vm_map_enter/vm_map_protect semantics:
+  size/offset validation, fixed-vs-anywhere allocation,
+  set_maximum max-vector handling, KERN_PROTECTION_FAILURE when
+  current exceeds maximum.
+- `xnu/osfmk/vm/vm_user.c` — mach_vm_allocate_external /
+  vm_deallocate / vm_protect user entry points and flag filtering.
+  (Semantics consulted; no code copied into the simulator.)
+
 ## Earlier cycles (still load-bearing)
 
 - Swift 6.0.3 `Metadata.h`/`ProtocolConformance.cpp` (witness
