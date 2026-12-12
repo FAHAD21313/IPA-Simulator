@@ -145,6 +145,9 @@ pub struct Interpreter {
     /// FP status register cumulative flags (Cycle 20), masked to
     /// `isa::FPSR_WRITABLE_MASK`.
     fpsr: u32,
+    /// Cycle 22: set by the unwind dispatch when the unwind walks
+    /// to a fatal/abort outcome; consumed at the dispatch point.
+    unwind_abort: bool,
 }
 
 /// Saved execution context of a suspended guest thread
@@ -275,6 +278,7 @@ impl Interpreter {
             excl_reservation: None,
             fpcr: 0,
             fpsr: 0,
+            unwind_abort: false,
         }
     }
 
@@ -3569,7 +3573,11 @@ impl CpuBackend for Interpreter {
                         stop_reason: TraceStop::Exit,
                         instructions_executed: self.executed,
                         error: None,
-                        exit_code: Some((regs[0] & 0xFF) as i32),
+                        exit_code: Some(if action_symbol == "_abort" {
+                            134
+                        } else {
+                            (regs[0] & 0xFF) as i32
+                        }),
                     };
                 }
                 // Zero-progress watchdog: a stub event that arrives with the
@@ -4001,6 +4009,39 @@ impl CpuBackend for Interpreter {
                                     self.image.locale_preferred_languages()
                                 }
                                 "__tlv_bootstrap" => self.image.tlv_bootstrap(regs[0]),
+                                "__Unwind_RaiseException"
+                                | "__Unwind_Resume"
+                                | "__Unwind_Resume_or_Rethrow" => {
+                                    // Cycle 22: two-phase unwinding
+                                    // (see loader/unwind.rs). Initial
+                                    // PC = LR into the throwing frame.
+                                    let mut uregs = crate::loader::unwind::UnwindRegs {
+                                        gpr: self.x,
+                                        sp: self.sp,
+                                        pc: self.x[30],
+                                    };
+                                    let outcome = if action_symbol.contains("Resume") {
+                                        self.image.unwind_resume(&mut uregs, regs[0])
+                                    } else {
+                                        self.image.unwind_raise(&mut uregs, regs[0])
+                                    };
+                                    match outcome {
+                                        crate::loader::unwind::UnwindOutcome::Installed => {
+                                            self.x = uregs.gpr;
+                                            self.sp = uregs.sp;
+                                            self.pc = uregs.pc;
+                                            jumped = true;
+                                            Some(uregs.gpr[0])
+                                        }
+                                        crate::loader::unwind::UnwindOutcome::EndOfStack(code) => {
+                                            Some(u64::from(code))
+                                        }
+                                        crate::loader::unwind::UnwindOutcome::FatalAbort => {
+                                            self.unwind_abort = true;
+                                            Some(0)
+                                        }
+                                    }
+                                }
                                 "_malloc" => Some(self.image.guest_malloc(regs[0])),
                                 "_mmap" => Some(
                                     match self.image.memory.guest_mmap(
@@ -5159,6 +5200,16 @@ impl CpuBackend for Interpreter {
                             );
                         }
                     },
+                }
+                if self.unwind_abort {
+                    self.unwind_abort = false;
+                    return TraceOutcome {
+                        events,
+                        stop_reason: TraceStop::Exit,
+                        instructions_executed: self.executed,
+                        error: None,
+                        exit_code: Some(134),
+                    };
                 }
                 if !jumped {
                     self.pc = lr;

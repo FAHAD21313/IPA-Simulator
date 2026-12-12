@@ -67,7 +67,7 @@ pub const BRIDGE_FROM_OBJECTIVE_C: &str =
 
 pub const BRIDGE_TO_OBJECTIVE_C: &str = "_$sSS10FoundationE19_bridgeToObjectiveCSo8NSStringCyF";
 
-const IMPLEMENTED_SYMBOLS: [&str; 292] = [
+const IMPLEMENTED_SYMBOLS: [&str; 295] = [
     "_objc_opt_self",
     "_objc_allocWithZone",
     "_objc_alloc",
@@ -131,6 +131,9 @@ const IMPLEMENTED_SYMBOLS: [&str; 292] = [
     "_vm_allocate",
     "_vm_deallocate",
     "_vm_protect",
+    "__Unwind_RaiseException",
+    "__Unwind_Resume",
+    "__Unwind_Resume_or_Rethrow",
     "_CCRandomGenerateBytes",
     "_write",
     "_CFRunLoopGetMain",
@@ -368,7 +371,10 @@ pub fn return_policy_for(symbol: &str) -> ReturnPolicy {
         || crate::loader::is_iostream_ctor_dtor(symbol)
     {
         ReturnPolicy::Implemented
-    } else if symbol == "_exit" {
+    } else if symbol == "_exit" || symbol == "_abort" {
+        // Cycle 22: _abort never returns (SIGABRT, exit code 134 in
+        // both backends); previously Zero here let the guest fall
+        // through past abort() into a null dereference.
         ReturnPolicy::NeverReturn
     } else if IDENTITY_RETURN_SYMBOLS.contains(&symbol) {
         ReturnPolicy::Identity

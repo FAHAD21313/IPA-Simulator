@@ -1364,6 +1364,33 @@ impl DynEngine {
             "_setenv" => img.guest_setenv(a, b, c),
             "_unsetenv" => img.guest_unsetenv(a),
             "_malloc_size" => img.malloc_size(a),
+            "__Unwind_RaiseException" | "__Unwind_Resume" | "__Unwind_Resume_or_Rethrow" => {
+                // Cycle 22: two-phase unwinding in the loader.
+                // Initial context PC = LR (return into the throwing
+                // frame); exc object in x0.
+                let mut uregs = crate::loader::unwind::UnwindRegs {
+                    gpr: state.x,
+                    sp: state.sp,
+                    pc: state.x[30],
+                };
+                let outcome = if symbol.contains("Resume") {
+                    img.unwind_resume(&mut uregs, a)
+                } else {
+                    img.unwind_raise(&mut uregs, a)
+                };
+                match outcome {
+                    crate::loader::unwind::UnwindOutcome::Installed => {
+                        state.x = uregs.gpr;
+                        state.sp = uregs.sp;
+                        state.pc = uregs.pc;
+                        return ImportAction::Continue;
+                    }
+                    crate::loader::unwind::UnwindOutcome::EndOfStack(code) => u64::from(code),
+                    crate::loader::unwind::UnwindOutcome::FatalAbort => {
+                        return ImportAction::Exit(134);
+                    }
+                }
+            }
             "_malloc" => img.guest_malloc(a),
             // Cycle 21 Darwin memory APIs over the guest bitmap.
             "_mmap" => match img

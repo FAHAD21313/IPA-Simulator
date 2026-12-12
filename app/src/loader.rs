@@ -16,6 +16,7 @@ pub mod objc;
 pub mod swift_meta;
 pub mod threads;
 pub mod uikit;
+pub mod unwind;
 pub use guest_memory::{
     BindInfo, GuestMemory, HEAP_CAPACITY, ISLAND_CAPACITY, STACK_HEADROOM_BYTES,
     STACK_RESERVE_BYTES,
@@ -639,6 +640,8 @@ pub struct LoadedImage {
     ui: uikit::UiState,
     /// Owned DarwinState component (see `loader::darwin`).
     darwin: darwin::DarwinState,
+    /// Cycle 22: parsed DWARF .eh_frame index for unwinding.
+    eh: unwind::EhIndex,
     /// Graphics subsystem state (owned component; see
     /// `loader::graphics::GraphicsState`).
     graphics: graphics::GraphicsState,
@@ -900,6 +903,7 @@ pub fn load_images(
         malloc_sizes: BTreeMap::new(),
         random_state: 0x853C_49E6_748F_EA9B,
         darwin: darwin::DarwinState::new(),
+        eh: unwind::EhIndex::default(),
         graphics: graphics::GraphicsState::default(),
     };
 
@@ -1228,6 +1232,18 @@ pub fn load_images(
                 }
             }
         }
+    }
+    // Cycle 22: build the DWARF .eh_frame index for unwinding
+    // (main image + slid frameworks, runtime VAs).
+    {
+        let mut eh = unwind::EhIndex::default();
+        eh.add_image_from_macho(&image, macho, 0);
+        for (_, slide, name) in image.dyld_images.clone().into_iter().skip(1) {
+            if let Some((_, fw)) = ordered.iter().find(|(n, _)| n == &name) {
+                eh.add_image_from_macho(&image, fw, slide);
+            }
+        }
+        image.eh = eh;
     }
     // Cycle 21: pin the backing allocation at its final size so
     // the host base pointer taken by the engine can never be
