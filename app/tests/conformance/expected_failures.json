@@ -118,7 +118,6 @@
   "printf_g_small": "LIBC-01",
   "printf_n_consumes": "LIBC-01",
   "printf_p_null": "LIBC-01",
-  "sscanf_hd_width": "LIBC-03",
   "strerror_11": "LIBC-06",
   "strerror_35": "LIBC-06",
   "strerror_62": "LIBC-06",

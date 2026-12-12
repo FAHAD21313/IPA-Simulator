@@ -89,6 +89,12 @@ pub fn format_guest_printf(
     fps: &[f64],
     resolve_str: &dyn Fn(u64) -> Vec<u8>,
 ) -> Vec<u8> {
+    // Host-safety bound (Cycle 23 LIBC-02): guest-controlled
+    // width/precision (literal or via * arguments) is clamped so
+    // a hostile format string cannot force unbounded host
+    // allocation. Outputs beyond the cap are truncated padding -
+    // a documented deviation only reachable with absurd fields.
+    const MAX_PRINTF_FIELD: usize = 1 << 20;
     let s = String::from_utf8_lossy(fmt).into_owned();
     let chs: Vec<char> = s.chars().collect();
     let mut out: Vec<u8> = Vec::new();
@@ -155,6 +161,8 @@ pub fn format_guest_printf(
                 }
             }
         }
+        width = width.map(|w| w.min(MAX_PRINTF_FIELD));
+        prec = prec.map(|p| p.min(MAX_PRINTF_FIELD));
         let mut lenmod = String::new();
         while i < chs.len() && matches!(chs[i], 'h' | 'l' | 'q' | 'z' | 't' | 'j' | 'L') {
             lenmod.push(chs[i]);
@@ -305,7 +313,10 @@ pub fn format_guest_printf(
             'f' | 'F' | 'e' | 'E' | 'g' | 'G' => {
                 let v = fps.get(fi).copied().unwrap_or(0.0);
                 fi += 1;
-                let p = prec.unwrap_or(6);
+                // Float precision additionally clamped to 4096:
+                // core::fmt itself panics above its internal
+                // precision bound, which must never reach the host.
+                let p = prec.unwrap_or(6).min(4096);
                 let mut text = match conv {
                     'f' | 'F' => format!("{v:.p$}"),
                     'e' | 'E' => {
@@ -2349,7 +2360,9 @@ impl LoadedImage {
                 let mut cur = self.cpp_string_read(this);
                 let pos = (regs[1] as usize).min(cur.len());
                 let end = if suffix == "5eraseEmm" {
-                    (pos + regs[2] as usize).min(cur.len())
+                    // npos (usize::MAX) must erase to the end, not
+                    // wrap the range (Cycle 23 LIBC-04).
+                    pos.saturating_add(regs[2] as usize).min(cur.len())
                 } else {
                     cur.len()
                 };
@@ -2437,11 +2450,36 @@ impl LoadedImage {
                 fi += 1;
                 continue;
             }
-            let mut long_len = 0usize;
-            while fi < fchars.len() && (fchars[fi] == 'l' || fchars[fi] == 'h') {
-                long_len += 1;
-                fi += 1;
+            // Length modifiers (Cycle 23 LIBC-03): hh=1, h=2,
+            // (none)=4, l/ll=8 bytes on LP64. The previous code
+            // counted modifier characters and wrote 8 bytes for
+            // ANY modifier, so %hd corrupted 6 bytes past the
+            // destination short.
+            #[derive(Clone, Copy, PartialEq)]
+            enum ScanLen {
+                Char,
+                Short,
+                Int,
+                Long,
             }
+            let mut scan_len = ScanLen::Int;
+            while fi < fchars.len() && (fchars[fi] == 'l' || fchars[fi] == 'h') {
+                if fchars[fi] == 'l' {
+                    scan_len = ScanLen::Long;
+                    fi += 1;
+                    if fi < fchars.len() && fchars[fi] == 'l' {
+                        fi += 1;
+                    }
+                } else if fi + 1 < fchars.len() && fchars[fi + 1] == 'h' {
+                    scan_len = ScanLen::Char;
+                    fi += 2;
+                } else {
+                    scan_len = ScanLen::Short;
+                    fi += 1;
+                }
+            }
+            let long_len = if scan_len == ScanLen::Long { 1 } else { 0 };
+            let _ = long_len;
             if fi >= fchars.len() {
                 break;
             }
@@ -2465,20 +2503,20 @@ impl LoadedImage {
                         break;
                     }
                     let text: String = ichars[start..ii].iter().collect();
+                    let width = match scan_len {
+                        ScanLen::Char => 1,
+                        ScanLen::Short => 2,
+                        ScanLen::Int => 4,
+                        ScanLen::Long => 8,
+                    };
                     if conv == 'u' {
                         let v: u64 = text.parse().unwrap_or(0);
-                        if long_len > 0 {
-                            self.memory.write_u64(dst, v).ok();
-                        } else {
-                            self.memory.write_bytes(dst, &(v as u32).to_le_bytes()).ok();
-                        }
+                        self.memory.write_bytes(dst, &v.to_le_bytes()[..width]).ok();
                     } else {
                         let v: i64 = text.parse().unwrap_or(0);
-                        if long_len > 0 {
-                            self.memory.write_u64(dst, v as u64).ok();
-                        } else {
-                            self.memory.write_bytes(dst, &(v as i32).to_le_bytes()).ok();
-                        }
+                        self.memory
+                            .write_bytes(dst, &(v as u64).to_le_bytes()[..width])
+                            .ok();
                     }
                     assigned += 1;
                 }
@@ -3033,6 +3071,96 @@ mod tests {
         assert_eq!(
             String::from_utf8(out).unwrap(),
             "-1 00042 ab hi A 1.500000 % -1 hi    |"
+        );
+    }
+
+    /// LIBC-04: erase(pos, npos) must erase to the end without
+    /// overflowing the host (debug panic / release slice panic).
+    #[test]
+    fn cpp_string_erase_npos_cycle23() {
+        let macho = crate::macho::MachO::parse(
+            crate::translator::bench::synth_macho(&[0xD65F_03C0]),
+            "synth",
+        )
+        .expect("synth macho");
+        let mut img = super::load_images(&macho, "synth", &[]).expect("load synth");
+        let s = img.guest_malloc(64);
+        img.cpp_string_write(s, b"hello world");
+        let r = img.cpp_string_call(
+            "__ZNSt3__112basic_stringIcNS_11char_traitsIcEENS_9allocatorIcEEE5eraseEmm",
+            &[s, 5, u64::MAX, 0, 0, 0, 0, 0],
+            0,
+        );
+        assert_eq!(r, Some(s));
+        assert_eq!(
+            img.cpp_string_read(s),
+            b"hello",
+            "erase(5, npos) keeps prefix"
+        );
+    }
+
+    /// LIBC-03: %hd writes exactly 2 bytes; %hhd writes 1.
+    #[test]
+    fn sscanf_length_widths_cycle23() {
+        let macho = crate::macho::MachO::parse(
+            crate::translator::bench::synth_macho(&[0xD65F_03C0]),
+            "synth",
+        )
+        .expect("synth macho");
+        let mut img = super::load_images(&macho, "synth", &[]).expect("load synth");
+        let buf = img.guest_malloc(32);
+        img.memory.write_bytes(buf, &[0x11; 32]).unwrap();
+        let input = img.guest_malloc(16);
+        img.memory.write_bytes(input, b"7\0").unwrap();
+        let fmt = img.guest_malloc(16);
+        img.memory.write_bytes(fmt, b"%hd\0").unwrap();
+        assert_eq!(img.guest_sscanf(input, fmt, &[buf]), 1);
+        assert_eq!(
+            img.memory.read_bytes(buf, 10).unwrap(),
+            vec![0x07, 0x00, 0x11, 0x11, 0x11, 0x11, 0x11, 0x11, 0x11, 0x11],
+            "%hd must store 2 bytes only"
+        );
+        img.memory.write_bytes(fmt, b"%hhd\0").unwrap();
+        img.memory.write_bytes(buf, &[0x11; 32]).unwrap();
+        assert_eq!(img.guest_sscanf(input, fmt, &[buf]), 1);
+        assert_eq!(
+            img.memory.read_bytes(buf, 4).unwrap(),
+            vec![0x07, 0x11, 0x11, 0x11],
+            "%hhd must store 1 byte only"
+        );
+        img.memory.write_bytes(fmt, b"%d\0").unwrap();
+        img.memory.write_bytes(buf, &[0x11; 32]).unwrap();
+        assert_eq!(img.guest_sscanf(input, fmt, &[buf]), 1);
+        assert_eq!(
+            img.memory.read_bytes(buf, 8).unwrap(),
+            vec![0x07, 0x00, 0x00, 0x00, 0x11, 0x11, 0x11, 0x11],
+            "%d must store 4 bytes"
+        );
+    }
+
+    /// LIBC-02: absurd guest width/precision must not force
+    /// unbounded host allocation.
+    #[test]
+    fn printf_huge_width_is_bounded_cycle23() {
+        let no_str = |_p: u64| Vec::new();
+        let out = format_guest_printf(b"%*d", &[1u64 << 40, 1], &[], &no_str);
+        assert!(
+            out.len() <= (1 << 20) + 16,
+            "output bounded, got {}",
+            out.len()
+        );
+        assert_eq!(out[out.len() - 1], b'1');
+        let out2 = format_guest_printf(b"%999999999d", &[1], &[], &no_str);
+        assert!(
+            out2.len() <= (1 << 20) + 16,
+            "literal width bounded, got {}",
+            out2.len()
+        );
+        let out3 = format_guest_printf(b"%.999999999f", &[], &[1.5], &no_str);
+        assert!(
+            out3.len() <= (1 << 20) + 32,
+            "precision bounded, got {}",
+            out3.len()
         );
     }
 
