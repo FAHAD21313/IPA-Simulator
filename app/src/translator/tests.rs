@@ -95,6 +95,22 @@ fn dp1_source_ops_translate() {
 /// The block prologue still saves RSI/RDI as defence in depth for
 /// the FP-comparison scratch use.)
 #[cfg(target_arch = "x86_64")]
+/// ISA-06: INS (element) byte lane must actually insert.
+#[test]
+fn ins_element_byte_lane_cycle23() {
+    // mov v11.b[5], v7.b[6]
+    let words = [0x6e0b_34eb, synth::ret()];
+    let mut st = GuestState::default();
+    st.v[7] = 0x0011_2233_4455_6677_8899_aabb_ccdd_eeff;
+    st.v[11] = 0x0000_0002_0000_0003_0000_0004_0000_0005;
+    let mut mem = fresh_mem();
+    run(&words, &mut st, &mut mem);
+    assert_eq!(
+        st.v[11], 0x0000_0002_0000_0003_0000_9904_0000_0005,
+        "byte lane 5 of v11 must become v7 byte 6 (0x99)"
+    );
+}
+
 #[test]
 fn translated_block_preserves_callee_saved_r12_r13() {
     use std::arch::asm;

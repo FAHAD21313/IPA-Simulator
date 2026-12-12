@@ -40,9 +40,6 @@
     "0fb77b7c:0",
     "0fbf38c4:0",
     "0fbfbb08:0",
-    "2e44158b:0",
-    "2e451fbd:0",
-    "2e4c3fd1:0",
     "2e613bc2:0",
     "2f0d35d6:0",
     "2f0e855c:0",
@@ -78,15 +75,6 @@
     "4fd35123:0",
     "4fdd5bb3:0",
     "5ea5fd34:0",
-    "6e032dd5:0",
-    "6e0b34eb:0",
-    "6e0f7641:0",
-    "6e183dd8:0",
-    "6e1f5d83:0",
-    "6e4505f5:0",
-    "6e472d85:0",
-    "6e4b2778:0",
-    "6e5f1637:0",
     "6f0d27d1:0",
     "6f15260c:0",
     "6f168f1c:0",
@@ -112,14 +100,12 @@
   "divergences_interp_panic_words": [],
   "golden_expected_failures": {
     "engine": {
-      "G14": "ISA-06",
       "G18": "ISA-07"
     },
     "interpreter": {
       "G18": "ISA-07"
     },
     "translator": {
-      "G14": "ISA-06",
       "G18": "ISA-07"
     }
   },

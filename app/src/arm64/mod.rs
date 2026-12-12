@@ -1135,6 +1135,11 @@ pub fn decode(word: u32) -> Result<Decoded, DecodeError> {
                 });
             }
         };
+        // Cycle 23 ISA-06: INS (element) has no Rm field - its
+        // source vector is the Rn field (bits9:5) and imm5 encodes
+        // dest esize/index. (EXT/DUP instead read Rm from
+        // bits20:16, which is imm5's field here.)
+        let rm = if kind == CopyKind::InsElem { rn } else { rm };
         return Ok(Decoded::SimdCopy {
             kind,
             q: word >> 30 & 1 == 1,

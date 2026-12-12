@@ -1730,6 +1730,8 @@ fn translate_instr(
                             }
                         }
                         CopyKind::InsElem => {
+                            // Source vector is Rm here (decoder maps
+                            // the Rn field into rm for INS-element).
                             let src_index = imm4 >> tz;
                             load_lane(buf, Reg::Rcx, rm, src_index * lane_bytes, esize);
                             store_lane(buf, rd, index * lane_bytes, esize, Reg::Rcx);
