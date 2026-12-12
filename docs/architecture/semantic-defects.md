@@ -361,6 +361,26 @@ Unsupported (each behaving as stated, not silently approximated):
 - Unwind attempts whose initial PC has no covering FDE return
   END_OF_STACK; CFI/expression errors mid-walk abort (134).
 
+## SD-26: Cycle-23 residual limitations (conformance fixes with documented scope)
+
+- **Printf field caps (LIBC-02):** guest width/precision are
+  clamped (1 MiB field cap, 4096 float precision) so hostile
+  format strings cannot force unbounded host allocation. Outputs
+  beyond the caps are truncated padding - a deliberate,
+  documented deviation reachable only with absurd fields.
+- **By-element unsupported sub-forms:** FP16 by-element,
+  dot-product by-element, scalar long/D integer forms, and the
+  FCVT fixed-point shift-immediate group decode but stop
+  explicitly (translator Unsupported / interpreter unsupported
+  stop); they are never executed as another instruction.
+- **Half-precision scalar FCVT (G18):** translator/engine reject
+  `fcvt s,h` as explicitly unsupported (ISA-09 coverage); the
+  interpreter half conversions are correct after ISA-07.
+- **Legacy execute contract (JIT-01):** `TranslatedBlock::execute`
+  is `unsafe` (unchecked generated-code execution); deliberate
+  misuse in subprocess probes still crashes by contract. The
+  dynamic engine path is unaffected (bounds-checked lowering).
+
 ## Exclusive-monitor policy (Cycle 18 implementation, audited in 18.1)
 
 The implemented monitor (both backends) is a documented

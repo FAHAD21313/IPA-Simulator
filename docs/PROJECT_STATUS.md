@@ -1,7 +1,7 @@
 # Project Status — IPA-Simulator (handoff snapshot)
 
-Snapshot date: 2026-12-11 · Branch: `main` · HEAD: `8322971`
-("Cycle 14: cooperative guest threading runtime in both backends")
+Snapshot date: 2026-12-12 · Branch: `main` · HEAD: Cycle-23 tip
+(see `IMPLEMENTATION_REPORT.md` for the per-cycle commit history)
 Remote: `https://github.com/FAHAD21313/IPA-Simulator.git`
 
 This document records **all work completed**, the **exact point where
@@ -44,7 +44,7 @@ Workspace member `app`, pinned toolchain 1.98.1 (`rust-toolchain.toml`).
 
 | Area | Files | Role |
 |---|---|---|
-| CLI / entry | `app/src/main.rs`, `app/src/report.rs` | subcommands (`run`, `inspect`, CUDA/native bench), execution reports |
+| CLI / entry | `app/src/main.rs`, `app/src/report.rs` | subcommands (`run`, `inspect`, bench-native), execution reports |
 | Mach-O loading | `app/src/macho.rs`, `app/src/package.rs` | IPA (zip) unpacking, Mach-O parse, segments, chained fixups, LC_SYMTAB binds |
 | Loader + modelled imports | `app/src/loader.rs`, `app/src/loader/guest_memory.rs`, `app/src/loader/threads.rs`, `app/src/loader/objc.rs`, `app/src/loader/swift_meta.rs`, `app/src/loader/uikit.rs`, `app/src/loader/foundation.rs`, `app/src/loader/darwin.rs`, `app/src/loader/graphics.rs`, `app/src/loader/core_graphics.rs`, `app/src/loader/quartz_core.rs`, `app/src/loader/core_text.rs` | image loading (parent retains memory/binds/trampolines/dyld/heap only) + seven owned state components (`ThreadState`, `SwiftState`, `ObjcState`, `FoundationState`, `UiState`, `DarwinState`, `GraphicsState`) extracted Cycles 15–17 (ADR-0007); shared typed `SyncOutcome` sync dispatch |
 | Reference interpreter | `app/src/cpu.rs`, `app/src/cpu/policy.rs`, `app/src/cpu/ui_launch.rs`, `app/src/cpu/scheduler.rs` | A64 interpreter; trace mode; per-thread contexts; return policies for modelled imports; UIKit launch lifecycle + thread scheduler extracted Cycle 15 |
@@ -64,7 +64,7 @@ island trampolines ≈ `0x1022xxxxx`, modelled main stack ≈ `0x11bceeXXX`.
 ```
 cargo fmt --check
 cargo clippy --all-targets -- -D warnings
-cargo test            # 113 tests, all passing at HEAD
+cargo test            # 231 tests (+1 driver-tracked ignored INT-02 corpus)
 
 cargo build --release
 # Native backend (DynEngine):
@@ -387,8 +387,32 @@ undetermined. 217/217 tests. Next per review sequencing: Darwin
 threading/synchronization/TLS correctness, THEN the panic
 determination below. No suppression or fabrication.
 
+### Cycle 23 (conformance infrastructure + critical ISA/host-safety corrections — completed)
+
+Independent audit bundle integrated as permanent conformance
+infrastructure (`app/tests/conformance/`, manifest verified
+135/135, expected failures tracked by finding ID in
+`expected_failures.json` with both-direction failure detection;
+crash probes subprocess-isolated). Baseline reproduced exactly
+before fixes (golden 1/3/1 of 18 per backend). ISA-01..07 and
+INT-03 corrected: SIMD shift-immediate/by-element families
+implemented in all backends (never again executed as MOVI),
+AdvSIMDExpandImm spec table + ORR/BIC dest semantics, interpreter
+modimm op bit29, Q=0 upper zeroing, INS-element Rn source,
+half-precision subnormal/overflow fixes, shift-by-register
+low-byte amounts. Host safety: MEM-05 checked malloc sizes,
+LIBC-04 erase(npos), LIBC-03 sscanf widths, LIBC-02 printf caps,
+JIT-01 legacy execute now `unsafe`. After: golden G01-G17 pass
+applicable backends (G18 interp only), decoder unallocated
+accepted 2257->2050, interp executed 1256->879, divergences
+197->83 (0 added), loader crash classes graceful. Remaining
+tracked (out of scope): LIBC-01/06/08, MEM-04/08 shim failures;
+ISA-08/09 decoder coverage. 231 tests. Endpoints moved
+identically in both backends (+1 callout, same exit 134) from
+corrected semantics - reported honestly, not restored.
+
 Current verification state at HEAD: `cargo fmt --check` clean;
-`cargo clippy --all-targets -- -D warnings` clean; `cargo test` 217/217;
+`cargo clippy --all-targets -- -D warnings` clean; `cargo test` 231/231 (+1 ignored driver-tracked);
 73 `unsafe` blocks/fns all with `// SAFETY:` (no new `unsafe` in
 Cycle 21.1); zero `todo!`/
 `unimplemented!`; zero TEMP traps; `fallback_count 0`.
@@ -416,8 +440,8 @@ cache_hits: 112343
 cache_misses: 5365
 dispatcher_entries: 174539
 block_entries: 117708
-callouts: 56831
-instructions_weighted: 748318
+callouts: 56832
+instructions_weighted: 748347
 fallback_count: 0
 ```
 
@@ -434,8 +458,8 @@ still undetermined.)
 
 **Interpreter endpoint** (`run --trace --gui --window-smoke`,
 verified Cycle 21.1):
-`stop_reason: exit`, `calls: 56831`,
-`instructions_executed: 1165344`; exit code 134 via guest
+`stop_reason: exit`, `calls: 56832`,
+`instructions_executed: 1165406`; exit code 134 via guest
 `_abort`; stderr ends with
 `fatal runtime error: failed to initiate panic, error 5, aborting`.
 (Both backends now take the same checkpointed unwind to abort;

@@ -2210,3 +2210,113 @@ was drawn:
   distinct 16-byte slots for multi-trampoline fixtures), zero
   fallback. Supported/unsupported mechanism scope is recorded
   precisely in SD-25 and the `unwind.rs` module doc.
+
+## Cycle 23 - independent conformance infrastructure + critical ISA/host-safety corrections
+
+Inputs: the independent audit bundle (135-file manifest verified
+locally 135/135), `findings.csv` (122 entries reconciled to
+`c26e9cf`) and `RECONCILIATION.md`, integrated as permanent
+development-only fixtures under `app/tests/conformance/` with
+provenance (`PROVENANCE.md`: oracle sources, seeds
+`random.seed(7)` word sample + xorshift64 `0x123456789ABCDEF1`
+differential schedule, LLVM 18.1.3 classification; `results/` and
+raw LLVM I/O excluded as regenerable).
+
+- **Phase A (`aa58b29`):** permanent `#[cfg(test)]` runners
+  adapted from the audit probes: golden cases through interpreter,
+  legacy translator and engine against the independent Python
+  reference model (interpreter parity is never the oracle);
+  197-record divergence replay parity tracker; 25 shim cases;
+  decoder-validity over 34,033 unallocated words; driver-tracked
+  INT-02 corpus test; subprocess-isolated crash probes
+  (`run_crashes.py`). Known failures are tracked BY FINDING ID in
+  `expected_failures.json` - runners fail on BOTH unexpected
+  failures and unexpected passes, so nothing is silently skipped.
+  Baseline reproduced exactly before production changes (golden
+  passes: translator 1/18, interpreter 3/18, engine 1/18; divergences
+  193 DIFF + 4 PANIC; decoder accepts 2,257/34,033; interpreter
+  executes 1,256/34,033; crash driver: erase panic, printf abort,
+  legacy 9/9 access violations). QA-04's Win64-invalid RSI/RDI
+  preservation test rewritten onto R12/R13 (callee-saved on both
+  ABIs; RSI/RDI are SysV argument registers and Win64-volatile,
+  untestable at a call boundary; RBX is LLVM-reserved for asm).
+  NEW-01: the real-sample unwinder test now skips explicitly with
+  a message when Git-LFS objects are not pulled.
+- **Phase B (`3034528`, `800ee65`, `b4ed454`):**
+  - ISA-01: modified-immediate guard tightened to the full
+    template (bits23:19=0, bit10=1); shift-by-immediate and
+    by-indexed-element encodings are no longer executed as
+    MOVI/MVNI. New `SimdShiftImm` (right group, SRI/SLI, SHL,
+    saturating SQSHL/UQSHL/SQSHLU, narrowing SHRN family, long
+    SSHLL/USHLL, scalar+vector) and `SimdByElem` (integer
+    MUL/MLA/MLS/long/SQDMULH family, FP FMUL/FMULX/FMLA/FMLS S/D)
+    implemented in decoder, translator and interpreter;
+    unsupported sub-forms stop explicitly.
+  - ISA-02/03/04: `AdvSIMDExpandImm` rewritten to the spec table
+    (MSL `(imm8<<8)|0xFF` / `(imm8<<16)|0xFFFF`; 16-bit ORR/BIC
+    element widths), MVNI inversion moved to callers, ORR/BIC
+    immediate now read-modify-write the destination (was
+    overwrite); interpreter modimm `op` read from bit29 (was 23).
+  - ISA-05: Q=0 destination upper-half zeroing fixed at integer
+    three-same, FP compare, FP three-same and five FP-misc tails.
+  - ISA-06: INS (element) source is the Rn field, not the imm5
+    field the decoder copied into `rm` (silent no-op for byte
+    lanes).
+  - ISA-07: `half_to_f64` subnormal exponent corrected
+    (1023+e-14; was exactly 2x low); `f64_to_half` shift computed
+    in i32 (was `43 - e as u32` wrap: debug panic, release
+    accidentally correct - QA-07 divergence closed in both
+    profiles). Translator/engine still reject `fcvt s,h` (G18)
+    explicitly as unsupported (ISA-09).
+  - INT-03: shift-by-register amount is the signed low byte of
+    the shift lane in both backends (translator byte load;
+    interpreter i8 lane clamped to +-127, eliminating the
+    shift-by-128 host panic).
+  - Latent bugs found en route: `load_staged_lane` AND-mask
+    imm32 sign-extension (0xFFFFFFFF no-op leaked hi-pair bits);
+    long shift forms are dest-128 with Q selecting the source
+    half; two pre-existing tests used spec-invalid MOVI words
+    (bit10=0) accepted only by the old loose guard.
+- **Phase C (`8c7ada4`, `fed0280`, `11e4620`):**
+  - MEM-05: guest malloc/realloc size arithmetic checked
+    (overflow -> NULL, original preserved; was debug panic /
+    release bogus small allocation).
+  - LIBC-04: `erase(pos, npos)` saturating end computation
+    (was host panic in both profiles).
+  - LIBC-03: sscanf length modifiers hh/h/(none)/l/ll store
+    1/2/4/8 bytes (was 8 bytes for any modifier - `%hd`
+    corrupted 6 bytes past the destination).
+  - LIBC-02: printf width/precision clamped (1 MiB field cap,
+    4096 float precision - core::fmt itself panics above its
+    bound) so hostile guest formats cannot abort the host.
+  - JIT-01: legacy `TranslatedBlock::execute` is now
+    `pub unsafe fn` with the caller contract spelled out; all
+    four in-tree call sites audited with SAFETY comments. The
+    9 audit crash words remain subprocess unsafe-contract
+    demonstrations (driver-classified), not safe-API reachable.
+- **Audit corpus after fixes (reported separately by class):**
+  golden fixed cases: G01-G17 pass in every applicable backend
+  (G18 interpreter passes; translator/engine explicitly
+  unsupported). Remaining golden failure: none applicable.
+  Decoder: unallocated accepted 2,257 -> 2,050 (derived baseline
+  file; audit TSV untouched). Interpreter unallocated executed:
+  1,256 -> 879 (driver-tracked). Divergences replay: 197 -> 83
+  keys (114 resolved, 0 added; interp panics eliminated).
+  Shim failures remaining (out of Cycle-23 scope, tracked):
+  LIBC-01 printf divergences (5), LIBC-06 strerror (5),
+  MEM-08 posix_memalign semantics (2), LIBC-08 utf8 repair (1),
+  MEM-04 out-of-window hint (1). Host crashes: loader classes
+  all PASS gracefully (driver); legacy-block words SIGSEGV only
+  under the documented unsafe contract.
+- **Endpoints (honest):** native `guest _exit(134)` with callouts
+  56,831 -> 56,832, weighted 748,318 -> 748,347, blocks 5,365,
+  fallback 0; interpreter exit 134, calls 56,832, executed
+  1,165,406. Both backends moved identically (+1 callout) as
+  corrected semantics execute previously misdecoded instructions
+  on the init path; same stop, not a restored bug.
+- **Verification:** 231 tests pass in release AND debug profiles
+  (+1 driver-tracked ignored INT-02 corpus, run green via
+  driver); fmt/clippy (`-D warnings`) clean; zero fallback.
+  Linux execution was unavailable on this host (no WSL) - noted
+  honestly; the new asm register test uses R12/R13 (callee-saved
+  on both SysV and Win64).

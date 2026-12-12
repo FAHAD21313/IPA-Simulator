@@ -107,7 +107,7 @@
    "G18": "ISA-07"
   }
  },
- "interp_unallocated_executed_baseline": 1256,
+ "interp_unallocated_executed_baseline": 879,
  "notes": "Generated from bundle results/c26e9cf/verdicts.json + conformance corpus at Cycle-23 Phase A. Update by removing entries as fixes land; conformance tests fail on unexpected passes so stale entries cannot linger silently.",
  "shim_expected_failures": {
   "mmap_out_of_window_hint_falls_back": "MEM-04",
