@@ -287,8 +287,27 @@ Endpoint: native outcome/callouts/pc/blocks unchanged, weighted
 stop/calls, executed 1176353 -> 1165345 (same FP value corrections
 on the init path).
 
+### Cycle 20.1 (corrective pass — completed)
+
+Independent-review fixes at `9afc4cf`: SABA/UABA accumulation
+corrected to wrapping (both backends + tests; removed from SD-22
+QC list); FP/integer pairwise produce every destination lane
+(alias-staged, upper-half zeroing, scalar FADDP split from FABD);
+MSR FPSR clears stale MXCSR flags (set-only re-sync) with
+same-block/chained/exit/thread-switch regressions; bogus
+vector-rd GPR cache notes removed; FMAX/FMIN ARM signed-zero and
+full NaN-selection rules in both backends (raw-bit tests);
+encoder setcc REX bug for SPL/BPL/SIL/DIL found and fixed;
+Dekker bounds tightened ([1e-150,1e150] multiplicands) with SD-23
+rewritten (software FMA not universally correctly rounded, no
+full FPCR-to-MXCSR equivalence claim); FCVTN staging anomaly
+investigated to evidence (no encoder/harness defect reproduced;
+cause undetermined, recorded honestly). 176/176 tests. Endpoint
+identical to Cycle 20 final in both backends (native weighted
+748130; interpreter 1165345 executed, same stops).
+
 Current verification state at HEAD: `cargo fmt --check` clean;
-`cargo clippy --all-targets -- -D warnings` clean; `cargo test` 165/165;
+`cargo clippy --all-targets -- -D warnings` clean; `cargo test` 176/176;
 73 `unsafe` blocks/fns all with `// SAFETY:`; zero `todo!`/
 `unimplemented!`; zero TEMP traps; `fallback_count 0`.
 

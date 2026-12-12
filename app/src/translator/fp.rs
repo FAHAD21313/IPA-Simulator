@@ -681,9 +681,14 @@ pub(super) fn set_fma_override(v: Option<bool>) {
 ///   for round-to-nearest: intermediate precision exceeds f32 by
 ///   29 bits and its exponent range is wider).
 /// - f64: Dekker double-double product error + Knuth two-sum,
-///   falling back to unfused mul+add for non-finite or
-///   splitter-overflowing operands (documented limitation:
-///   the fallback can double-round for huge finite operands).
+///   falling back to unfused mul+add outside proven-safe bounds
+///   (Cycle 20.1 audit: multiplicands must satisfy
+///   |op| in [1e-150, 1e150] or be zero, addend |c| <= 1e300, all
+///   finite - inside those bounds the splitter S*x (<=1e158), the
+///   product (<=1e300) and the two-sum (<=2e300) cannot overflow,
+///   and no multiplicand is denormal; outside, the unfused
+///   fallback may double-round, SD-23). The f32 pipeline and the
+///   Dekker path assume round-to-nearest (see SD-23).
 pub(super) fn emit_fused_scalar(buf: &mut CodeBuffer, ctx: &mut LowerCtx, is_d: bool) {
     if host_has_fma() {
         buf.vfma213_scalar(Reg::Rax, Reg::Rcx, Reg::Rdx, is_d);
@@ -711,16 +716,38 @@ fn emit_fused_d64_software(buf: &mut CodeBuffer, ctx: &mut LowerCtx) {
     let fallback = ctx.fresh_label();
     let done = ctx.fresh_label();
     let split_bits = 134217729.0f64.to_bits();
-    // Finite/range guards: |op| <= 1e300 and not NaN, else unfused.
+    // Range guards (Cycle 20.1 audit): multiplicands must be
+    // finite with |op| in [1e-150, 1e150] or exactly zero; the
+    // addend must be finite with |c| <= 1e300. Anything else takes
+    // the unfused fallback. Inside the bounds: splitter t=S*x
+    // <= 1e158 (no overflow; the old 1e300 bound allowed splitter
+    // overflow above 2^996 and product overflow to inf/NaN),
+    // product <= 1e300, two-sum <= 2e300, no denormal
+    // multiplicands (splitter exactness), error terms normal.
     emit_load_fp_const(buf, Reg::R8, Reg::Rsi, 0x7FFF_FFFF_FFFF_FFFF, true);
-    emit_load_fp_const(buf, Reg::R10, Reg::Rsi, (1.0e300f64).to_bits(), true);
-    for op in [Reg::Rax, Reg::Rcx, Reg::Rdx] {
+    emit_load_fp_const(buf, Reg::R10, Reg::Rsi, (1.0e150f64).to_bits(), true);
+    emit_load_fp_const(buf, Reg::R11, Reg::Rsi, (1.0e-150f64).to_bits(), true);
+    emit_load_fp_const(buf, Reg::Rsi, Reg::Rdi, 0, true);
+    for op in [Reg::Rax, Reg::Rcx] {
+        let ok_label = ctx.fresh_label();
         buf.movsd_load(Reg::R9, Operand::Reg(op));
         buf.andpd(Reg::R9, Operand::Reg(Reg::R8));
         buf.ucomiss(Reg::R9, Operand::Reg(Reg::R10), true);
         buf.jcc_label(Cc::P, fallback);
         buf.jcc_label(Cc::A, fallback);
+        buf.ucomiss(Reg::R9, Operand::Reg(Reg::R11), true);
+        buf.jcc_label(Cc::Ae, ok_label);
+        buf.ucomiss(Reg::R9, Operand::Reg(Reg::Rsi), true);
+        buf.jcc_label(Cc::E, ok_label);
+        buf.jmp_label(fallback);
+        buf.mark_label(ok_label);
     }
+    emit_load_fp_const(buf, Reg::R10, Reg::Rsi, (1.0e300f64).to_bits(), true);
+    buf.movsd_load(Reg::R9, Operand::Reg(Reg::Rdx));
+    buf.andpd(Reg::R9, Operand::Reg(Reg::R8));
+    buf.ucomiss(Reg::R9, Operand::Reg(Reg::R10), true);
+    buf.jcc_label(Cc::P, fallback);
+    buf.jcc_label(Cc::A, fallback);
     // p = a*b -> Rdi
     buf.movsd_load(Reg::Rdi, Operand::Reg(Reg::Rax));
     buf.fp_arith(p, 0x59, Reg::Rdi, Operand::Reg(Reg::Rcx));

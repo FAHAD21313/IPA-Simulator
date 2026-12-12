@@ -317,6 +317,12 @@ implementation-defined choice within DDI0487's allowances:
   payloads propagate). DN (default-NaN substitution) is unimplemented
   in BOTH backends: NaN results keep payloads/signs from host
   arithmetic instead of the default NaN `0x7FC00000`/`0x7FF8000000000000`.
+  Additionally (Cycle 20.1): FPCR.AH=1 alternate handling is mapped
+  only for rounding/flush in the translator MXCSR sync; FMAX/FMIN
+  NaN selection and signed-zero rules always follow AH=0 semantics
+  in both backends (under AH=1, FMAX/FMIN would also return the
+  numerical operand and ignore DN for zero-sign cases). The MXCSR
+  mapping is therefore not a full FPCR-equivalence claim.
 - **Fix direction:** interpreter: wrap scalar add/sub/mul/div/sqrt/
   fma with software directed-rounding helpers when RMode != RN
   (conversions already have explicit rmode forms); DN: post-op
@@ -377,20 +383,35 @@ implementation-defined choice within DDI0487's allowances:
   (compare-based, as in the SQXTN clamp arms) OR-ing QC into
   state.fpsr directly.
 
-## SD-23: translator software-fallback FMA can double-round huge finite operands
+## SD-23: translator software-fallback FMA is not universally correctly rounded
 
-- **Where:** `emit_fused_d64_software` (translator/fp.rs), used only
-  when the host lacks FMA (`std::is_x86_feature_detected!("fma")`
-  false); the hardware VFMADD213 path is exact.
-- **Defect:** the Dekker double-double path falls back to unfused
-  mul+add for non-finite operands or |operand| > 1e300 (splitter
-  overflow guard), which can double-round where a true fused op
-  would not. The f32 software path (exact f64 pipeline) is
-  single-rounding-equivalent under round-to-nearest only; under
-  directed rounding modes the intermediate f64 rounding can leak
-  into the f32 result. Hosts with FMA (all currently tested hosts,
-  including CI-equivalent x86-64 with FMA3) never take these paths.
-- **Fix direction:** extend the Dekker guard boundary with scaling
-  for huge finite operands, or route the fallback through a
-  correctly-rounded software fma (big-integer) implementation.
+- **Where:** `emit_fused_scalar` software paths (translator/fp.rs),
+  used only when the host lacks FMA
+  (`std::is_x86_feature_detected!("fma")` false); the hardware
+  VFMADD213 path is exact under every rounding mode.
+- **Defect (Cycle 20.1 audit):** neither software path is
+  universally correctly rounded. (a) f64 Dekker path: guarded to
+  multiplicands with |op| in [1e-150, 1e150] or zero and addend
+  |c| <= 1e300, all finite (inside those bounds splitter/product/
+  two-sum cannot overflow and no multiplicand is denormal — the
+  original 1e300 bound admitted splitter overflow above 2^996 and
+  product overflow to inf/NaN). Outside the bounds the unfused
+  fallback can double-round (signed inf on product overflow is
+  still correct). Residual in-bounds caveat: the a_lo*b_lo error
+  term (~2^-54 of the product) can underflow toward denormal
+  range, so in catastrophic-cancellation cases whose exact result
+  is tiny/denormal the fallback-free path may still differ by
+  ulps. (b) f32 path (exact f64 pipeline): single-rounding-
+  equivalent under round-to-nearest only; under directed rounding
+  modes (guest FPCR.RMode != RN, applied via MXCSR) the
+  intermediate f64 rounding can leak into the f32 result -
+  possible f32 double-rounding. (c) The Dekker error-free
+  transformations themselves assume round-to-nearest; under
+  directed MXCSR rounding modes they are not valid even inside
+  the bounds. Hosts with FMA3 (all currently tested hosts) never
+  take these paths.
+- **Fix direction:** route the fallback through a
+  correctly-rounded software fma (big-integer) implementation, or
+  extend the Dekker path with scaling + directed-rounding-aware
+  correction terms.
 

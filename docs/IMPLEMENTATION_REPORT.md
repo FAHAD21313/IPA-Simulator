@@ -1768,3 +1768,113 @@ encodings), in incremental per-family commits:
   RP-vs-RN + FPSR capture + FRINTN, engine entry/epilogue capture,
   MXCSR encoder bytes, 4 aliasing families), zero fallback.
 
+## Cycle 20.1 - corrective pass: SABA/UABA wrapping, pairwise lanes, FPSR write semantics, FMAX/FMIN zeros, Dekker bounds
+
+Focused fixes from the independent review of `9afc4cf` (no Tokio/
+unwind or unrelated compatibility work; architecture preserved):
+
+- **SABA/UABA wrapping (`c614f3a`):** accumulation is element-width
+  wrapping arithmetic, not saturating (reviewer example: UABA
+  acc=250, |20-10|=10 -> 4). Both backends' clamp logic removed;
+  both test suites' saturating expectations corrected (with
+  wrap-triggering accumulator lanes: SABA 100+255 -> 99, UABA
+  250+28 -> 22). The same arms carried the defect-4 cache bug
+  (below). SD-22 corrected: SABA/UABA removed from the
+  QC-producing list (they never saturate).
+- **GPR cache contamination (`c614f3a`):** the SABA/UABA arms
+  called `ctx.cache.note_store(rd, ...)` with a VECTOR register
+  number, fabricating GPR residency for Xn. Removed (those were
+  the only two note_store sites in FP/SIMD lowering; audited:
+  remaining note_store sites are all genuine GPR destinations).
+  Regression test: SABA V0 followed by ADD X0,X0,X1 must read the
+  real X0 (0x2A+7=0x31), with the wrapped vector lane checked too.
+- **Pairwise lanes (`96d753f`):** FADDP/FMAXP/FMINP/FMAXNMP/
+  FMINNMP vector forms (and integer ADDP/SMAXP/SMINP, same loop
+  shape) iterated only half the destination lanes and switched
+  source at the quarter point. Now every lane is produced
+  (0..half from Rn pairs, half.. from Rm pairs), sources staged
+  before stores (xmm8.. for FP lanes, GPR pairs for integer) so
+  Rd==Rn/Rm aliasing is safe, and 64-bit forms zero the upper
+  destination half. Reviewer example: FADDP.4S [1,2,3,4] +
+  [10,20,30,40] = [3,7,30,70]. Scalar three-same FADDP in the
+  generic path computed FABD |a-b|; split so variant 0 adds
+  (FABD is variant 1). The separate scalar-pair encoding class
+  (asisdpair) remains loud-unsupported in both backends
+  (pre-existing; reviewed scope was the vector variants).
+- **FPSR write semantics (`f19f966`):** MSR FPSR replaced
+  `state.fpsr` but left accumulated hardware MXCSR flags live, so
+  the next merge (MRS / label-0 capture / epilogue) resurrected
+  cleared exceptions. MSR FPSR now re-syncs MXCSR set-only
+  (flags cleared, no merge) after storing the masked value.
+  Regression coverage: same-block (FDIV 1/0 -> DZC -> MSR XZR ->
+  MRS 0 -> new FDIV accumulates again), chained-block,
+  dispatcher-exit (epilogue merge), and guest-thread-switch
+  (spawned thread stores MRS result 0 to its cell while main
+  spins under quantum switching).
+- **FMAX/FMIN signed zeros + NaN rules (`58af39a`):** direct SSE
+  MAXSD/MINSD keep the destination zero sign, contradicting
+  DDI0487 C3.8.9 (opposite-signed zeros -> +0 for max, -0 for
+  min, order-independent). `emit_fp_maxmin` now classifies
+  operand bits in GPRs: both-zero with differing signs forces
+  the ARM zero; NaN selection implements the full rule (numeric
+  forms return the numerical operand for a single quiet NaN but
+  propagate quieted NaN for signaling/both-NaN; non-numeric
+  forms propagate the first NaN quieted) instead of copying
+  sNaN payloads unquieted. Interpreter `fp_max`/`fp_min`
+  rewritten identically (previously returned a constant NaN for
+  non-numeric and the other operand for signaling numeric
+  cases). Raw-bit tests in both backends (scalar D/S both zero
+  orders, sNaN/qNaN numeric + non-numeric, vector lane).
+  AH=1 max/min selection remains AH=0 semantics (SD-19).
+- **Encoder defect found via the NaN work (`58af39a`):** 8-bit
+  `emit_rm` forms addressing SPL/BPL/SIL/DIL emitted no REX, so
+  e.g. `setcc sil` encoded as `setcc dh` (legacy high-byte
+  register). `emit_rm` now forces a bare REX for B-size
+  reg/rm operands in regs 4..7; byte-exact unit tests added.
+  This affected only the new NaN-flag code (all pre-existing
+  setcc callers used Rax/Rcx, which encode correctly bare).
+- **Dekker/software-FMA audit (this commit):** the f64 fallback
+  guard admitted operands up to 1e300, but the Dekker splitter
+  S*x overflows above 2^996 (~6.7e299) and the product itself
+  overflows for e.g. 1e200*1e200 - both produced NaN/garbage
+  instead of the unfused fallback; denormal multiplicands were
+  also unguarded. Guards tightened: multiplicands finite with
+  |op| in [1e-150, 1e150] or zero, addend finite |c| <= 1e300
+  (inside: splitter <= 1e158, product <= 1e300, two-sum <=
+  2e300, no denormal multiplicands). Boundary tests: huge
+  product -> +inf via fallback, splitter-range -> plain finite
+  product, huge*tiny -> ~0, denormal -> exact bits, in-bounds
+  Dekker case unchanged. SD-23 rewritten: neither software path
+  is universally correctly rounded (f32 pipeline is RN-only
+  equivalent and can double-round under directed rounding;
+  Dekker transformations assume RN; residual a_lo*b_lo
+  underflow caveat in-bounds). No full FPCR-to-MXCSR equivalence
+  is claimed (SD-19 amended for AH max/min).
+- **FCVTN staging investigation (evidence, no invented cause):**
+  Cycle 20 left one unexplained observation: a temporary
+  GPR-staged FCVTN variant appeared to leave `cvtsd2ss` without
+  effect while the `movsd_load` form worked. Cycle 20.1
+  re-investigation: (1) capstone disassembly of the generated
+  block for every variant showed correct encodings
+  (`mov r10,[rbx+0x110]; mov rax,r10; cvtsd2ss xmm0,xmm0;
+  mov [rbx+0x168],eax`); (2) guest-level probe (FMOV GP->D via
+  FpConv, then scalar FCVT) converts GPR-loaded doubles
+  correctly; (3) the plain `movsd_load` arm re-tested in
+  isolation converts correctly (lane2 = 0x40400000) with lane3
+  showing exactly the aliasing-predicted corruption (0x3F800002
+  from the overwritten D1 low word). Conclusion: no encoder
+  defect in any FCVTN variant and no harness defect reproduced;
+  the earlier probe anomaly (which also involved a since-fixed
+  test preset error in its first runs) could not be reproduced
+  under controlled conditions and its cause remains
+  undetermined. The shipped FCVTN keeps the xmm8/xmm9
+  `movsd_load` staging (same pattern as scalar FCVT), verified
+  by the aliasing regression test.
+- **Endpoint (honest):** native unchanged - outcome unsupported
+  import `__Unwind_RaiseException` at pc `0x100b9399c`, callouts
+  56,827, blocks_compiled 5,341, weighted 748,130, fallback 0.
+  Interpreter (full GUI trace re-run): same stop (memory-fault
+  `0x100b74c68`), same calls 56,831, instructions_executed
+  1,165,345 (identical to Cycle 20 final).
+- Gates: fmt/clippy (`-D warnings`) clean, 176/176 tests
+  (11 added across the five defects), zero fallback.

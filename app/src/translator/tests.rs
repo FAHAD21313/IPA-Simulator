@@ -1734,3 +1734,51 @@ fn fmax_fmin_signed_zero_and_nan_raw_bits_cycle20_1() {
         "vector fmax lane1"
     );
 }
+
+#[test]
+fn fma_software_fallback_bounds_cycle20_1() {
+    // Cycle 20.1 Dekker audit: huge/tiny multiplicands must take
+    // the unfused fallback and stay sane (product overflow -> inf,
+    // not NaN from splitter inf-inf; denormal multiplicand ->
+    // plain product), never garbage from out-of-range splitting.
+    let words_d = [synth::fp_dp3(1, false, false, 1, 2, 0, 3), synth::ret()];
+    let mut mem = fresh_mem();
+    let run_case = |a: f64, b: f64, c: f64, mem: &mut Vec<u8>| -> u64 {
+        crate::translator::fp::set_fma_override(Some(false));
+        let mut st = GuestState::default();
+        st.v[0] = u128::from(a.to_bits());
+        st.v[1] = u128::from(b.to_bits());
+        st.v[2] = u128::from(c.to_bits());
+        run(&words_d, &mut st, mem);
+        crate::translator::fp::set_fma_override(None);
+        st.v[3] as u64
+    };
+    // a*b overflows f64: fused result is +inf (fallback), not NaN.
+    assert_eq!(
+        run_case(1e200, 1e200, 0.0, &mut mem),
+        f64::INFINITY.to_bits(),
+        "huge product -> inf via fallback"
+    );
+    // Splitter-overflow range (a > 2^996 ~ 6.7e299): fallback
+    // produces the plain finite product 1e301, not inf/NaN debris
+    // from an overflowing Dekker split.
+    assert_eq!(
+        run_case(1e300, 10.0, 0.0, &mut mem),
+        (1e300f64 * 10.0).to_bits(),
+        "splitter-range operand -> fallback product"
+    );
+    // Mixed huge*tiny: exact product ~1, result ~0 (within rounding).
+    let r = f64::from_bits(run_case(1e200, 1e-200, -1.0, &mut mem));
+    assert!(r.is_finite() && r.abs() < 1e-12, "huge*tiny-1 ~ 0, got {r}");
+    // Denormal multiplicand: 2 * min_subnormal = bits 2 exactly.
+    assert_eq!(run_case(5e-324, 2.0, 0.0, &mut mem), 2, "denormal product");
+    // In-bounds Dekker still exact (existing distinguishing case):
+    // (1+2^-28)^2 - (1+2^-27) = 2^-56.
+    let a = f64::from_bits(0x3FF0_0000_0100_0000);
+    let c = f64::from_bits(0xBFF0_0000_0200_0000);
+    assert_eq!(
+        run_case(a, a, c, &mut mem),
+        0x3C70_0000_0000_0000,
+        "in-bounds dekker exact"
+    );
+}
