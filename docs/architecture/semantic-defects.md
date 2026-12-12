@@ -282,6 +282,36 @@ behaviour was changed for any of them in Cycle 18.
   by one block; documented at the label-0 check in
   `translator.rs`).
 
+## SD-24: Darwin mmap/vm_allocate modelled-window limitations (documented Cycle 21.1 review)
+
+- **Window confinement:** guest `mmap`/`vm_allocate` operate only
+  inside the 64 MiB VA window `[stack_floor, stack_limit)`.
+  MAP_FIXED or hints outside it fail ENOMEM/KERN_INVALID_ADDRESS
+  (real Darwin maps anywhere in the task address space);
+  unhinted allocations first-fit inside the window.
+- **Flags:** MAP_SHARED/MAP_PRIVATE both accepted for anonymous
+  mappings with no shared/COW distinction (fresh zero-fill);
+  MAP_HASSEMAPHORE/MAP_SYNC/MAP_NORESERVE accepted but no-ops;
+  unknown bits (MAP_32BIT etc.) are EINVAL. `offset` ignored;
+  `fd` ignored under MAP_ANON, otherwise file-backed is loud
+  ENODEV (no file-backed mappings at all yet).
+- **Hints:** rounded down to the guest page (16 KiB); a non-FIXED
+  hint at an occupied address falls back to first-fit anywhere
+  (no near-hint placement guarantee).
+- **vm_allocate defaults:** fresh entries get modelled RWX
+  current+max. `vm_protect` follows XNU `vm_map_protect` first-pass
+  semantics for CS-enforced user maps (prot must fit the current
+  maximum in both modes; set_maximum can lower but never raise a
+  maximum) - the code-signing-exempt exec-bit adjustment XNU
+  applies to exempt/internal maps is not modelled. POSIX
+  `mprotect` enforces the same subset rule and returns EACCES on
+  violation (BSD `kern_mprotect` source is not in the local
+  corpus; the Mach-layer rule is corpus-verified in
+  `vm_map_protect`, the errno follows kern_mprotect's mapping).
+- **Out-pointers:** `vm_allocate`'s `addr*` is validated readable
+  AND writable before any allocation (failed writeback rolls the
+  allocation back), so a bad out-pointer never leaks a mapping.
+
 ## Exclusive-monitor policy (Cycle 18 implementation, audited in 18.1)
 
 The implemented monitor (both backends) is a documented

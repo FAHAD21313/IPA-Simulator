@@ -4091,19 +4091,41 @@ impl CpuBackend for Interpreter {
                                         } else {
                                             match self.image.memory.read_u64(regs[1]) {
                                                 Err(_) => 1,
+                                                // Validate the out-pointer is
+                                                // WRITABLE before allocating;
+                                                // rollback if writeback fails.
+                                                Ok(_hint)
+                                                    if self
+                                                        .image
+                                                        .memory
+                                                        .check_range(
+                                                            regs[1],
+                                                            8,
+                                                            crate::loader::guest_memory::PROT_W,
+                                                        )
+                                                        .is_err() =>
+                                                {
+                                                    1
+                                                }
                                                 Ok(hint) => {
                                                     match self
                                                         .image
                                                         .memory
                                                         .guest_vm_allocate(hint, regs[2], regs[3])
                                                     {
-                                                        Ok((va, _rounded)) => {
+                                                        Ok((va, rounded)) => {
                                                             if self
                                                                 .image
                                                                 .memory
                                                                 .write_u64(regs[1], va)
                                                                 .is_err()
                                                             {
+                                                                let _ = self
+                                                                    .image
+                                                                    .memory
+                                                                    .vm_deallocate_range(
+                                                                        va, rounded,
+                                                                    );
                                                                 1
                                                             } else {
                                                                 0
@@ -6646,17 +6668,17 @@ mod tests {
         image.memory.write_u64(cell, 0).expect("hint cell");
         let tramp = image.test_install_trampoline("_vm_allocate");
         let mut interp = Interpreter::new(image, entry, None);
-        let run_once = |interp: &mut Interpreter, task: u64, size: u64, flags: u64| {
+        let run_once = |interp: &mut Interpreter, task: u64, size: u64, flags: u64, out: u64| {
             interp.pc = tramp;
             interp.x[30] = 0;
             interp.x[0] = task;
-            interp.x[1] = cell;
+            interp.x[1] = out;
             interp.x[2] = size;
             interp.x[3] = flags;
             let _ = interp.run_trace(100);
             interp.x[0]
         };
-        let rc = run_once(&mut interp, SIM_TASK_TOKEN, 0x1800, 1);
+        let rc = run_once(&mut interp, SIM_TASK_TOKEN, 0x1800, 1, cell);
         assert_eq!(rc, 0, "KERN_SUCCESS");
         let va = interp.image.memory.read_u64(cell).expect("addr out");
         assert_ne!(va, 0);
@@ -6666,14 +6688,32 @@ mod tests {
             "vm_allocate default protection RWX"
         );
         assert_eq!(
-            run_once(&mut interp, 77, 0x1000, 1),
+            run_once(&mut interp, 77, 0x1000, 1, cell),
             16,
             "KERN_INVALID_TASK"
         );
         assert_eq!(
-            run_once(&mut interp, SIM_TASK_TOKEN, 0, 1),
+            run_once(&mut interp, SIM_TASK_TOKEN, 0, 1, cell),
             4,
             "KERN_INVALID_ARGUMENT"
+        );
+        // Readable-but-not-writable out-pointer (RX code page at
+        // `entry`): rejected BEFORE allocating, no leak (next good
+        // allocation lands one 16KiB guest page after `va`).
+        assert_eq!(
+            run_once(&mut interp, SIM_TASK_TOKEN, 0x1000, 1, entry),
+            1,
+            "RX out-pointer -> KERN_INVALID_ADDRESS"
+        );
+        assert_eq!(
+            run_once(&mut interp, SIM_TASK_TOKEN, 0x1000, 1, cell),
+            0,
+            "good alloc after rejected out-pointer"
+        );
+        assert_eq!(
+            interp.image.memory.read_u64(cell).expect("addr out 2"),
+            va + 0x4000,
+            "no leaked mapping from the rejected vm_allocate"
         );
     }
 

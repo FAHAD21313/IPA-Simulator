@@ -1433,9 +1433,23 @@ impl DynEngine {
                 } else {
                     match img.memory.read_u64(b) {
                         Err(_) => 1, // KERN_INVALID_ADDRESS (bad out ptr)
+                        // Cycle 21.1 review: validate the out-pointer
+                        // is WRITABLE before allocating (a readable-
+                        // only ptr must not leak a mapping on failed
+                        // writeback); rollback defensively if the
+                        // writeback still fails after allocation.
+                        Ok(_hint)
+                            if img
+                                .memory
+                                .check_range(b, 8, crate::loader::guest_memory::PROT_W)
+                                .is_err() =>
+                        {
+                            1
+                        }
                         Ok(hint) => match img.memory.guest_vm_allocate(hint, c, state.x[3]) {
-                            Ok((va, _rounded)) => {
+                            Ok((va, rounded)) => {
                                 if img.memory.write_u64(b, va).is_err() {
+                                    let _ = img.memory.vm_deallocate_range(va, rounded);
                                     1
                                 } else {
                                     0

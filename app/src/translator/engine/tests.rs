@@ -2531,7 +2531,7 @@ fn engine_vm_allocate_abi_cycle21_1() {
     // _vm_allocate(task, addr*, size VALUE, flags). Size must NOT
     // be treated as a pointer (the Cycle-21 defect).
     use crate::loader::guest_memory::{PROT_R, PROT_W, PROT_X, SIM_TASK_TOKEN};
-    let (_image, _entry) = image_from_words(&[synth::ret()]);
+    let (_image, entry) = image_from_words(&[synth::ret()]);
     let mut engine = DynEngine::new(_image).expect("engine");
     let cell = engine.ctx_mut().image.host_malloc(16);
     engine
@@ -2588,6 +2588,29 @@ fn engine_vm_allocate_abi_cycle21_1() {
     st.x[3] = 1;
     engine.handle_import("_vm_allocate", &mut st);
     assert_eq!(st.x[0], 1, "KERN_INVALID_ADDRESS");
+    // Readable-but-not-writable out-pointer (RX code page): must
+    // fail BEFORE allocating - no mapping may leak (Cycle 21.1
+    // review). The next good allocation must land immediately
+    // after `va` (one 16KiB guest page), not one page later.
+    let mut st = GuestState::default();
+    st.x[0] = SIM_TASK_TOKEN;
+    st.x[1] = entry;
+    st.x[2] = 0x1000;
+    st.x[3] = 1;
+    engine.handle_import("_vm_allocate", &mut st);
+    assert_eq!(st.x[0], 1, "RX out-pointer -> KERN_INVALID_ADDRESS");
+    let mut st = GuestState::default();
+    st.x[0] = SIM_TASK_TOKEN;
+    st.x[1] = cell;
+    st.x[2] = 0x1000;
+    st.x[3] = 1;
+    engine.handle_import("_vm_allocate", &mut st);
+    assert_eq!(st.x[0], 0, "good alloc after rejected out-pointer");
+    assert_eq!(
+        engine.ctx().image.memory.read_u64(cell).unwrap(),
+        va + 0x4000,
+        "no leaked mapping from the rejected vm_allocate"
+    );
     // _vm_protect / _vm_deallocate through the same dispatcher.
     let mut st = GuestState::default();
     st.x[0] = SIM_TASK_TOKEN;

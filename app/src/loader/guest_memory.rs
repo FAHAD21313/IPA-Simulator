@@ -252,10 +252,18 @@ impl GuestMemory {
     }
 
     /// POSIX `mprotect` core → errno (EINVAL=22 misaligned/zero/
-    /// bad prot, ENOMEM=12 unmapped range). Validates the whole
-    /// range before mutating. Maximum protections are not
-    /// consulted (POSIX has no max concept); mapped state is
-    /// required - mprotect cannot create mappings.
+    /// bad prot, ENOMEM=12 unmapped range, EACCES=13 protection
+    /// exceeds a page's maximum). Validates the whole range
+    /// before mutating. Maximum protections ARE enforced (Cycle
+    /// 21.1 review): Darwin's `kern_mprotect` enters
+    /// `vm_map_protect` with set_maximum=FALSE, whose first pass
+    /// (XNU vm_map.c) rejects any new_prot that is not a subset of
+    /// every entry's max_protection with KERN_PROTECTION_FAILURE;
+    /// the BSD layer maps that to EACCES. (The BSD syscall source
+    /// is not in the local corpus; the Mach-layer semantics are
+    /// corpus-verified, the errno follows kern_mprotect's
+    /// documented mapping.) Mapped state is required - mprotect
+    /// cannot create mappings.
     pub fn mprotect_range(&mut self, addr: u64, len: u64, prot: u8) -> Result<(), u32> {
         if len == 0
             || !addr.is_multiple_of(self.guest_page)
@@ -267,6 +275,13 @@ impl GuestMemory {
         if !self.all_mapped(addr, end) {
             return Err(12);
         }
+        let mut va = addr;
+        while va < end {
+            if prot & !self.max_prot_at(va) != 0 {
+                return Err(13); // EACCES (KERN_PROTECTION_FAILURE)
+            }
+            va += GUEST_PAGE;
+        }
         self.set_range_prot(addr, end, PROT_R | PROT_W | PROT_X, false);
         self.set_range_prot(addr, end, prot & 7, true);
         Ok(())
@@ -275,9 +290,14 @@ impl GuestMemory {
     /// Mach `vm_protect` core → kern_return_t (0 ok,
     /// 1 = KERN_INVALID_ADDRESS, 2 = KERN_PROTECTION_FAILURE,
     /// 4 = KERN_INVALID_ARGUMENT). Zero size succeeds.
-    /// `set_maximum` sets the max protection vector (clamping
-    /// current protections to it); otherwise the new protection
-    /// must be a subset of every page's maximum.
+    /// XNU first-pass semantics (vm_map_protect): in BOTH modes the
+    /// requested protection must be a subset of every page's
+    /// CURRENT maximum (the set_max exec-bit exemption applies
+    /// only to code-signing-exempt maps; this user task is
+    /// CS-enforced, so no exemption) - i.e. vm_protect can lower
+    /// a maximum but never raise it. `set_maximum` additionally
+    /// stores the new max vector, clamping current protections
+    /// to it (protection = new_prot & old_prot, XNU second pass).
     pub fn vm_protect_range(
         &mut self,
         addr: u64,
@@ -295,7 +315,9 @@ impl GuestMemory {
         if !self.all_mapped(addr, end) {
             return Err(1);
         }
-        if !set_maximum {
+        // XNU first pass (both modes): prot must fit the CURRENT
+        // maximum of every page, checked before any mutation.
+        {
             let mut va = addr;
             while va < end {
                 if prot & !self.max_prot_at(va) != 0 {
@@ -303,6 +325,8 @@ impl GuestMemory {
                 }
                 va += GUEST_PAGE;
             }
+        }
+        if !set_maximum {
             self.set_range_prot(addr, end, PROT_R | PROT_W | PROT_X, false);
             self.set_range_prot(addr, end, prot, true);
         } else {
@@ -326,6 +350,22 @@ impl GuestMemory {
     /// ENODEV=19 for file-backed requests). Length and hint are
     /// rounded to the guest page size; the window is
     /// `[stack_floor, stack_limit)` only.
+    ///
+    /// Recorded limitations (Cycle 21.1 review; see SD-24):
+    /// - Window confinement: MAP_FIXED/hints outside the 64 MiB
+    ///   window fail ENOMEM (real Darwin maps anywhere);
+    ///   unhinted allocations first-fit inside the window only.
+    /// - MAP_SHARED vs MAP_PRIVATE: both accepted for anonymous
+    ///   mappings, but no shared/COW semantics are modelled
+    ///   (fresh zero-fill only; file-backed stays ENODEV).
+    /// - MAP_HASSEMAPHORE / MAP_SYNC / MAP_NORESERVE are accepted
+    ///   as known bits but are no-ops (no semaphore, sync or
+    ///   reservation semantics).
+    /// - `offset` is ignored (anonymous only); `fd` is ignored
+    ///   when MAP_ANON is set, ENODEV otherwise.
+    /// - Unknown flag bits (e.g. MAP_32BIT) are EINVAL.
+    /// - A non-FIXED hint at an occupied address falls back to
+    ///   first-fit anywhere (address not guaranteed near hint).
     pub fn guest_mmap(
         &mut self,
         addr: u64,
@@ -848,9 +888,12 @@ mod tests {
             perm: Vec::new(),
         };
         m.build_perm();
-        // Page 0x10000: RX; page 0x11000: RW; page 0x12000: unmapped.
+        // Page 0x10000: RX (max RX); page 0x11000: RW (max RW);
+        // page 0x12000: unmapped.
         m.set_range_prot(0x1_0000, 0x1_1000, PROT_R | PROT_X, true);
+        m.set_range_max(0x1_0000, 0x1_1000, PROT_R | PROT_X);
         m.set_range_prot(0x1_1000, 0x1_2000, PROT_R | PROT_W, true);
+        m.set_range_max(0x1_1000, 0x1_2000, PROT_R | PROT_W);
         m.freeze_protection();
         m
     }
@@ -1059,36 +1102,55 @@ mod tests {
             "double deallocate"
         );
         assert_eq!(m.vm_deallocate_range(va, 0), Ok(()), "size 0 succeeds");
-        // vm_protect max semantics: lowering the ceiling below the
-        // desired protection fails with KERN_PROTECTION_FAILURE (2)
-        // and changes nothing; set_maximum raises the ceiling first.
+        // vm_protect max semantics (XNU first pass, both modes):
+        // the requested prot must fit the CURRENT maximum -
+        // vm_protect can lower a maximum but never raise it.
+        // p3 starts RW with max RWX (mmap modelled default).
         assert_eq!(
             m.vm_protect_range(p3, 0x1000, true, PROT_R | PROT_W),
-            Ok(())
+            Ok(()),
+            "set_maximum RW is a subset of RWX: lowers max to RW"
         );
         assert_eq!(
             m.vm_protect_range(p3, 0x1000, false, PROT_R | PROT_X),
-            Err(2)
+            Err(2),
+            "X exceeds max RW -> KERN_PROTECTION_FAILURE"
         );
         assert_eq!(
             m.prot_at(p3) & (PROT_R | PROT_W | PROT_X),
             PROT_R | PROT_W,
             "unchanged on failure"
         );
+        // POSIX mprotect goes through the same vm_map_protect
+        // first pass (set_maximum=FALSE): EACCES, no mutation.
+        assert_eq!(
+            m.mprotect_range(p3, 0x1000, PROT_R | PROT_X),
+            Err(13),
+            "mprotect beyond max -> EACCES"
+        );
+        assert_eq!(m.prot_at(p3) & (PROT_R | PROT_W | PROT_X), PROT_R | PROT_W);
         assert_eq!(
             m.vm_protect_range(p3, 0x1000, true, PROT_R | PROT_X),
-            Ok(())
+            Err(2),
+            "set_maximum cannot RAISE the maximum (XNU first pass)"
+        );
+        assert_eq!(
+            m.vm_protect_range(p3, 0x1000, true, PROT_R),
+            Ok(()),
+            "set_maximum R lowers max to R"
         );
         assert_eq!(
             m.prot_at(p3) & (PROT_R | PROT_W | PROT_X),
             PROT_R,
-            "set_maximum clamps current"
+            "set_maximum clamps current (new & old)"
         );
         assert_eq!(
             m.vm_protect_range(p3, 0x1000, false, PROT_R | PROT_X),
-            Ok(())
+            Err(2),
+            "max is now R only"
         );
-        assert_eq!(m.prot_at(p3) & PROT_X, PROT_X);
+        assert_eq!(m.mprotect_range(p3, 0x1000, PROT_R | PROT_W), Err(13));
+        assert_eq!(m.vm_protect_range(p3, 0x1000, false, PROT_R), Ok(()));
         assert_eq!(
             m.vm_protect_range(p3, 0, false, PROT_R),
             Ok(()),
@@ -1182,5 +1244,55 @@ mod tests {
         assert_eq!(m.read_cstring(0x1_0000).as_deref(), Some(""));
         // Unmapped start is None.
         assert_eq!(m.read_cstring(0x1_2000), None);
+    }
+
+    #[test]
+    fn mprotect_enforces_existing_max_cycle21_2() {
+        // XNU vm_map_protect first pass: POSIX mprotect (and
+        // vm_protect) may not exceed a page's existing maximum.
+        // Fixture: 0x10000 RX/max-RX, 0x11000 RW/max-RW.
+        let mut m = mem();
+        assert_eq!(
+            m.mprotect_range(0x1_1000, 0x1000, PROT_R | PROT_X),
+            Err(13),
+            "EACCES beyond max RW"
+        );
+        assert_eq!(
+            m.prot_at(0x1_1000) & (PROT_R | PROT_W | PROT_X),
+            PROT_R | PROT_W,
+            "unchanged on EACCES"
+        );
+        assert_eq!(m.mprotect_range(0x1_1000, 0x1000, PROT_X), Err(13));
+        assert_eq!(
+            m.mprotect_range(0x1_1000, 0x1000, PROT_R),
+            Ok(()),
+            "subset of max RW"
+        );
+        assert_eq!(
+            m.mprotect_range(0x1_0000, 0x1000, PROT_R | PROT_W),
+            Err(13),
+            "W beyond max RX"
+        );
+        assert_eq!(m.prot_at(0x1_0000) & PROT_X, PROT_X, "RX page unchanged");
+        assert_eq!(m.mprotect_range(0x1_0000, 0x1000, PROT_R), Ok(()));
+        // vm_protect set_maximum cannot raise max either (XNU).
+        let mut m = mem();
+        assert_eq!(
+            m.vm_protect_range(0x1_1000, 0x1000, true, PROT_R | PROT_W | PROT_X),
+            Err(2),
+            "raise max RW->RWX rejected"
+        );
+        assert_eq!(m.max_prot_at(0x1_1000), PROT_R | PROT_W, "max unchanged");
+        assert_eq!(
+            m.vm_protect_range(0x1_1000, 0x1000, true, PROT_R),
+            Ok(()),
+            "lower max RW->R"
+        );
+        assert_eq!(m.max_prot_at(0x1_1000), PROT_R);
+        assert_eq!(
+            m.prot_at(0x1_1000) & (PROT_R | PROT_W | PROT_X),
+            PROT_R,
+            "current clamped to R"
+        );
     }
 }
