@@ -315,6 +315,141 @@ fn engine_measure(
     ))
 }
 
+/// Sequential data-memory workload on a separate RW stack buffer
+/// (Cycle 21.1): sum 64 qwords at sp-0x800, storing the running
+/// sum back into the same (non-executable) buffer. No code-page
+/// stores, so the warm path must NOT pay cache flushes.
+fn engine_measure_stack_seq() -> Result<String, String> {
+    use crate::translator::engine::{DynEngine, EngineOutcome};
+    let words = {
+        let mut w = vec![
+            synth::movz(true, 0, 0, 0),  // sum
+            synth::movz(true, 64, 0, 1), // count
+            // sub x2, sp, #0x800 (buffer at top of stack minus 2 KiB)
+            synth::add_sub_imm(true, true, false, 0x800, false, 31, 2),
+        ];
+        let loop_idx = w.len();
+        w.push(synth::ldst_unsigned(3, 1, 0, 2, 3)); // ldr x3,[x2]
+        w.push(synth::add_shifted(true, false, false, 3, 0, 0)); // add sum
+        w.push(synth::ldst_unsigned(3, 0, 0, 2, 0)); // str sum,[x2]
+        w.push(synth::add_sub_imm(true, false, false, 8, false, 2, 2));
+        w.push(synth::add_sub_imm(true, true, false, 1, false, 1, 1));
+        let cbnz_idx = w.len();
+        w.push(synth::cbnz(true, loop_idx as i32 - cbnz_idx as i32, 1));
+        w.push(synth::ret());
+        w
+    };
+    let mut buf = vec![0u8; 64 * 8];
+    for i in 0..64u64 {
+        buf[(i as usize) * 8..][..8].copy_from_slice(&(i + 1).to_le_bytes());
+    }
+    let expect: u64 = (1..=64u64).sum();
+    let mut cold_times = Vec::new();
+    let mut warm_times = Vec::new();
+    let mut last_stats = String::new();
+    for _ in 0..5 {
+        let macho =
+            MachO::parse(synth_macho(&words), "bench").map_err(|e| format!("synth macho: {e}"))?;
+        let entry = macho.entry_point();
+        let mut image =
+            loader::load_images(&macho, "bench", &[]).map_err(|e| format!("synth load: {e}"))?;
+        let buf_va = image.memory.stack_top() - 0x800;
+        let base_va = image.memory.host_base().1;
+        let poff = (buf_va - base_va) as usize;
+        image.memory.data[poff..poff + buf.len()].copy_from_slice(&buf);
+        let mut engine = DynEngine::new(image).map_err(|e| e.to_string())?;
+        let mut st = GuestState::default();
+        let t = Instant::now();
+        let outcome = engine.run(entry, &mut st);
+        cold_times.push(t.elapsed());
+        if !matches!(outcome, EngineOutcome::MainReturned) || st.x[0] != expect {
+            return Err(format!(
+                "sequential-data: cold outcome {outcome} x0={}",
+                st.x[0]
+            ));
+        }
+        // Restore the buffer (store-back mutated it) for the warm run.
+        let base_va = engine.ctx().mem_va();
+        let poff = (buf_va - base_va) as usize;
+        engine.ctx_mut().image.memory.data[poff..poff + buf.len()].copy_from_slice(&buf);
+        let mut st2 = GuestState::default();
+        let t = Instant::now();
+        let outcome2 = engine.run(entry, &mut st2);
+        warm_times.push(t.elapsed());
+        if !matches!(outcome2, EngineOutcome::MainReturned) || st2.x[0] != expect {
+            return Err(format!(
+                "sequential-data: warm outcome {outcome2} x0={}",
+                st2.x[0]
+            ));
+        }
+        if engine.stats.fallback_count != 0 {
+            return Err("sequential-data: interpreter fallback used".into());
+        }
+        last_stats = format!(
+            "blocks={} hits={} misses={} dispatcher={} entries={} callouts={}",
+            engine.stats.blocks_compiled,
+            engine.stats.cache_hits,
+            engine.stats.cache_misses,
+            engine.stats.dispatcher_entries,
+            engine.stats.block_entries,
+            engine.stats.callouts
+        );
+    }
+    Ok(format!(
+        "engine[sequential-data chaining=true]: cold median {:.1}us warm median {:.1}us ({last_stats})\n",
+        median_us(cold_times),
+        median_us(warm_times),
+    ))
+}
+
+/// Guest-heap allocator throughput (Cycle 21.1): repeated
+/// malloc(64)/touch/free cycles on the free-list arena, median of
+/// 5 timed trials; calloc zeroing and realloc growth verified.
+fn allocator_measure() -> Result<String, String> {
+    let words = [synth::ret()];
+    let macho =
+        MachO::parse(synth_macho(&words), "bench").map_err(|e| format!("synth macho: {e}"))?;
+    let mut image =
+        loader::load_images(&macho, "bench", &[]).map_err(|e| format!("synth load: {e}"))?;
+    // calloc must zero-fill; realloc must preserve + grow.
+    let c = image.guest_calloc(16, 8);
+    if c == 0 || image.memory.read_u64(c).map_err(|_| "calloc read")? != 0 {
+        return Err("allocator: calloc did not return zeroed memory".into());
+    }
+    image
+        .memory
+        .write_u64(c, 0xABCD)
+        .map_err(|_| "calloc write")?;
+    let r = image.guest_realloc(c, 4096);
+    if r == 0 || image.memory.read_u64(r).map_err(|_| "realloc read")? != 0xABCD {
+        return Err("allocator: realloc lost contents".into());
+    }
+    image.guest_free(r);
+    const N: u64 = 100_000;
+    let mut times = Vec::new();
+    for _ in 0..5 {
+        let t = Instant::now();
+        for _ in 0..N {
+            let p = image.guest_malloc(64);
+            if p == 0 || p % 16 != 0 {
+                return Err(format!("allocator: bad malloc result {p:#x}"));
+            }
+            image
+                .memory
+                .write_u64(p, 0xDEAD_BEEF_CAFE_F00D)
+                .map_err(|_| "allocator: touch write faulted")?;
+            image.guest_free(p);
+        }
+        times.push(t.elapsed());
+    }
+    let med_us = median_us(times);
+    let ops_per_sec = N as f64 / (med_us / 1e6);
+    Ok(format!(
+        "guest-heap allocator: {} malloc64+touch+free ops, median {:.1}us ({:.0} ops/s)\n",
+        N, med_us, ops_per_sec
+    ))
+}
+
 fn engine_section() -> Result<String, String> {
     let mut out =
         String::from("dynamic engine matrix (median of 5 fresh engines; outputs asserted):\n");
@@ -334,36 +469,55 @@ fn engine_section() -> Result<String, String> {
         1275,
     )?);
 
-    // Sequential memory: sum 64 qwords, storing running sum back.
+    // Cycle 21.1 bench split: sequential DATA memory runs on a
+    // separate RW stack buffer (no executable-page stores, so no
+    // cache-flush artefact); the old store-into-code-page workload
+    // is now the dedicated SMC/cache-invalidation bench below.
     let buf_off = 0x800u64;
-    let seq_words = {
+    out.push_str(&engine_measure_stack_seq()?);
+
+    // Self-modifying code: each iteration stores a patched
+    // `add x0,x0,#5` word over the upcoming target instruction in
+    // the executable (W-granted) code page, then branches to it
+    // and loops back. Every iteration must dirty-flush and
+    // recompile; x0 == 100 * 5 proves patched code ran each time.
+    let smc_words = {
+        let target_idx = 8i32;
         let mut w = vec![
-            synth::movz(true, 0, 0, 0),                                 // sum
-            synth::movz(true, 64, 0, 1),                                // count
-            synth::adrp(2, 0),                                          // x2 = BASE page
-            synth::add_sub_imm(true, false, false, 0x800, false, 2, 2), // x2 += 0x800
+            synth::movz(true, 0, 0, 0),      // x0 = sum
+            synth::movz(true, 100, 0, 1),    // x1 = iterations
+            synth::movz(true, 0x1400, 0, 3), // x3 = 0x9100_1400 lo
+            synth::movk(true, 0x9100, 1, 3), // x3 = add x0,x0,#5
         ];
-        let loop_idx = w.len();
-        w.push(synth::ldst_unsigned(3, 1, 0, 2, 3)); // ldr x3,[x2]
-        w.push(synth::add_shifted(true, false, false, 3, 0, 0)); // add sum
-        w.push(synth::ldst_unsigned(3, 0, 0, 2, 0)); // str sum,[x2]
-        w.push(synth::add_sub_imm(true, false, false, 8, false, 2, 2));
-        w.push(synth::add_sub_imm(true, true, false, 1, false, 1, 1));
-        let cbnz_idx = w.len();
-        w.push(synth::cbnz(true, loop_idx as i32 - cbnz_idx as i32, 1));
+        let loop_idx = w.len() as i32;
+        w.push(synth::adrp(2, 0)); // x2 = code page
+        // x2 += 128 (code offset in synth_macho) + target_idx*4
+        w.push(synth::add_sub_imm(
+            true,
+            false,
+            false,
+            128 + (target_idx as u32) * 4,
+            false,
+            2,
+            2,
+        ));
+        // 32-bit patch store (a 64-bit store would zero the next word).
+        w.push(synth::ldst_unsigned(2, 0, 0, 2, 3)); // str w3,[x2] (patch)
+        w.push(synth::branch(false, target_idx - w.len() as i32)); // b target
+        debug_assert_eq!(w.len() as i32, target_idx);
+        w.push(synth::add_sub_imm(true, false, false, 1, false, 0, 0)); // target: add x0,#1 (patched to #5)
+        w.push(synth::add_sub_imm(true, true, false, 1, false, 1, 1)); // sub x1
+        let cbnz_idx = w.len() as i32;
+        w.push(synth::cbnz(true, loop_idx - cbnz_idx, 1));
         w.push(synth::ret());
         w
     };
-    let mut buf = vec![0u8; 64 * 8];
-    for i in 0..64u64 {
-        buf[(i as usize) * 8..][..8].copy_from_slice(&(i + 1).to_le_bytes());
-    }
     out.push_str(&engine_measure(
-        "sequential-memory",
-        &seq_words,
-        Some((buf_off, buf)),
+        "smc-invalidate",
+        &smc_words,
+        Some((buf_off, vec![0u8; 8])),
         true,
-        (1..=64u64).sum(),
+        500,
     )?);
 
     // Random memory via LCG-indexed loads (madd + and-63 addressing).
@@ -475,5 +629,6 @@ fn engine_section() -> Result<String, String> {
         true,
         300,
     )?);
+    out.push_str(&allocator_measure()?);
     Ok(out)
 }

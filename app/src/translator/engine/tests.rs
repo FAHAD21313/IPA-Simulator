@@ -2709,3 +2709,59 @@ fn engine_host_write_to_exec_page_invalidates_cycle21_1() {
         "patched code must recompile, not run stale block"
     );
 }
+
+#[test]
+fn engine_smc_patch_cycle21_1() {
+    // Genuine self-modifying code: each iteration stores a patched
+    // `add x0,x0,#5` word over the upcoming target instruction in
+    // the executable code page, branches to it, and loops back.
+    // The translated-store dirty flush must recompile the target
+    // block every iteration (x0 == 100 * 5).
+    use crate::loader::guest_memory::PROT_W;
+    let target_idx = 8i32;
+    let mut w = vec![
+        synth::movz(true, 0, 0, 0),
+        synth::movz(true, 100, 0, 1),
+        synth::movz(true, 0x1400, 0, 3),
+        synth::movk(true, 0x9100, 1, 3),
+    ];
+    let loop_idx = w.len() as i32;
+    w.push(synth::adrp(2, 0));
+    w.push(synth::add_sub_imm(
+        true,
+        false,
+        false,
+        128 + (target_idx as u32) * 4,
+        false,
+        2,
+        2,
+    ));
+    // 32-bit store: patch exactly one instruction word (a 64-bit
+    // store would zero the following instruction).
+    w.push(synth::ldst_unsigned(2, 0, 0, 2, 3)); // str w3,[x2]
+    w.push(synth::branch(false, target_idx - w.len() as i32)); // b target
+    assert_eq!(w.len() as i32, target_idx);
+    w.push(synth::add_sub_imm(true, false, false, 1, false, 0, 0)); // target add #1
+    w.push(synth::add_sub_imm(true, true, false, 1, false, 1, 1)); // sub x1
+    let cbnz_idx = w.len() as i32;
+    w.push(synth::cbnz(true, loop_idx - cbnz_idx, 1));
+    w.push(synth::ret());
+    let (mut image, entry) = image_from_words(&w);
+    // Grant W on the code page (harness scratch segment, as in bench).
+    let page = entry & !0xFFF;
+    image
+        .memory
+        .set_range_prot(page, page + 0x1000, PROT_W, true);
+    let mut engine = DynEngine::new(image).expect("engine");
+    let mut st = GuestState::default();
+    let outcome = engine.run(entry, &mut st);
+    assert!(
+        matches!(outcome, EngineOutcome::MainReturned),
+        "smc outcome {outcome} x0={} x1={} x2={:#x} x3={:#x}",
+        st.x[0],
+        st.x[1],
+        st.x[2],
+        st.x[3]
+    );
+    assert_eq!(st.x[0], 500, "patched add #5 must run every iteration");
+}
