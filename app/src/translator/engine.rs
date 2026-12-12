@@ -1727,6 +1727,9 @@ impl DynEngine {
     pub fn run(&mut self, entry: u64, state: &mut GuestState) -> EngineOutcome {
         self.current_handle = 0;
         self.ctx.image.set_current_thread(0);
+        // Cycle 21: publish the permission bitmap for inline checks.
+        state.perm_base = self.ctx.image.memory.perm.as_ptr() as u64;
+        state.perm_pages = self.ctx.image.memory.perm.len() as u64;
         self.global_budget_left = self.config.max_instructions.min(i64::MAX as u64) as i64;
         self.slice_allowance = self.global_budget_left.min(THREAD_SLICE_INSTRS);
         state.budget_remaining = self.slice_allowance;

@@ -128,12 +128,7 @@ fn engine_unchained_uses_dispatcher_per_edge() {
 
 #[test]
 fn engine_sequential_memory_sum() {
-    let mut w = vec![
-        synth::movz(true, 0, 0, 0),
-        synth::movz(true, 64, 0, 1),
-        synth::adrp(2, 0),
-        synth::add_sub_imm(true, false, false, 0x800, false, 2, 2),
-    ];
+    let mut w = vec![synth::movz(true, 0, 0, 0), synth::movz(true, 64, 0, 1)];
     let loop_idx = w.len();
     w.push(synth::ldst_unsigned(3, 1, 0, 2, 3));
     w.push(synth::add_shifted(true, false, false, 3, 0, 0));
@@ -148,13 +143,17 @@ fn engine_sequential_memory_sum() {
     for i in 0..64u64 {
         buf[(i as usize) * 8..][..8].copy_from_slice(&(i + 1).to_le_bytes());
     }
-    // Prefill via the backing store directly: the buffer lives inside
-    // the RX __TEXT segment, so protected guest writes would fault.
+    // Buffer in the RW heap (Cycle 21: the loop stores back to the
+    // buffer, so it cannot live in the RX __TEXT segment anymore -
+    // engine permission checks now fault there, matching the
+    // interpreter). Cursor x2 is preset to the buffer.
+    let buf_va = image.host_malloc(64 * 8);
     let base_va = image.memory.host_base().1;
-    let off = (0x1_0000_0000u64 + 0x800 - base_va) as usize;
+    let off = (buf_va - base_va) as usize;
     image.memory.data[off..off + buf.len()].copy_from_slice(&buf);
     let mut engine = DynEngine::new(image).expect("engine");
     let mut st = GuestState::default();
+    st.x[2] = buf_va;
     let outcome = engine.run(entry, &mut st);
     assert!(matches!(outcome, EngineOutcome::MainReturned), "{outcome}");
     assert_eq!(st.x[0], (1..=64u64).sum::<u64>());
@@ -2336,5 +2335,52 @@ fn fpsr_msr_stale_flags_thread_switch_cycle20_1() {
         engine.ctx().image.memory.read_u64(cell).expect("cell"),
         0,
         "spawned thread MRS after MSR reads 0"
+    );
+}
+
+#[test]
+fn engine_perm_faults_cycle21() {
+    // Cycle 21 / SD-16: translated stores to RO (__TEXT) and loads
+    // from unmapped span gaps fault with MemoryFault at the exact
+    // instruction pc; cross-page stores write nothing.
+    const BASE: u64 = 0x1_0000_0000;
+    // Store into the RX code page.
+    let words = [synth::ldst_unsigned(3, 0, 0, 0, 1), synth::ret()];
+    let (image, entry) = image_from_words(&words);
+    let mut engine = DynEngine::new(image).expect("engine");
+    let mut st = GuestState::default();
+    st.x[0] = entry;
+    st.x[1] = 0xAA;
+    match engine.run(entry, &mut st) {
+        EngineOutcome::MemoryFault { pc } => assert_eq!(pc, entry, "store-to-TEXT fault pc"),
+        other => panic!("expected MemoryFault, got {other}"),
+    }
+    // Load from unmapped gap (BASE+0x10000: inside span, prot 0).
+    let words = [synth::ldst_unsigned(3, 1, 0, 0, 2), synth::ret()];
+    let (image, entry) = image_from_words(&words);
+    let mut engine = DynEngine::new(image).expect("engine");
+    let mut st = GuestState::default();
+    st.x[0] = BASE + 0x1_0000;
+    match engine.run(entry, &mut st) {
+        EngineOutcome::MemoryFault { pc } => assert_eq!(pc, entry, "gap-load fault pc"),
+        other => panic!("expected MemoryFault, got {other}"),
+    }
+    // Cross-page store at heap_end-4 faults and writes nothing.
+    let heap_end = BASE + 0x101000 + 16 * 1024 * 1024;
+    let words = [synth::ldst_unsigned(3, 0, 0, 0, 1), synth::ret()];
+    let (image, entry) = image_from_words(&words);
+    let mut engine = DynEngine::new(image).expect("engine");
+    let mut st = GuestState::default();
+    st.x[0] = heap_end - 4;
+    st.x[1] = u64::MAX;
+    match engine.run(entry, &mut st) {
+        EngineOutcome::MemoryFault { pc } => assert_eq!(pc, entry, "cross-page fault pc"),
+        other => panic!("expected MemoryFault, got {other}"),
+    }
+    let off = (heap_end - 4 - BASE) as usize;
+    assert_eq!(
+        &engine.ctx().image.memory.data[off..off + 4],
+        &[0u8; 4],
+        "no partial write on perm fault"
     );
 }

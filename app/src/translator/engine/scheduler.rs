@@ -59,6 +59,10 @@ impl DynEngine {
             self.ui_launch = None;
         }
         state.excl_reservation = 0;
+        // Cycle 21: refresh bitmap pointer (fresh states start at 0;
+        // saved states already carry it, harmless to rewrite).
+        state.perm_base = self.ctx.image.memory.perm.as_ptr() as u64;
+        state.perm_pages = self.ctx.image.memory.perm.len() as u64;
         if let Some(code) = self.ctx.image.take_resume_code(handle) {
             state.x[0] = code;
         }

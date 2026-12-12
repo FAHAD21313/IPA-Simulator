@@ -2296,6 +2296,19 @@ fn translate_instr(
             load_guest_c(buf, &mut ctx.cache, Reg::Rax, rn, true);
             let footprint = if pair || cas_pair { access * 2 } else { access };
             emit_bounds_check(buf, ctx, pc, idx, footprint as u64);
+            // Cycle 21 permissions: CAS reads+writes (R|W), plain
+            // load-exclusive reads (R), store-exclusive writes (W).
+            // Checked before the reservation logic, mirroring the
+            // bounds check order (a faulting STXR never reaches the
+            // monitor update).
+            let perm_need = if cas || cas_pair {
+                crate::loader::guest_memory::PROT_R | crate::loader::guest_memory::PROT_W
+            } else if load {
+                crate::loader::guest_memory::PROT_R
+            } else {
+                crate::loader::guest_memory::PROT_W
+            };
+            emit_perm_check(buf, ctx, pc, footprint as u64, perm_need);
             // Rax still holds the guest address here (transform below).
             if load && !cas && !cas_pair && !acq_rel {
                 buf.mov_reg(Reg::R10, Operand::Reg(Reg::Rax), OpSize::Q);

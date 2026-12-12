@@ -12,8 +12,10 @@
 
 use super::{
     AluOp, Cc, CodeBuffer, EXIT_MEMORY_FAULT, LdStKind, LowerCtx, LowerMode, MEM_BASE, MEM_VA, Mem,
-    OpSize, Operand, Reg, STATE, ShiftOp, TranslateError, load_guest_c, store_guest, v_disp,
+    OpSize, Operand, PERM_BASE_DISP, Reg, STATE, ShiftOp, TranslateError, load_guest_c,
+    store_guest, v_disp,
 };
+use crate::loader::guest_memory::{PROT_R, PROT_W};
 
 pub(super) fn mask_for(width: u32, sf: bool) -> u64 {
     let datasize: u32 = if sf { 64 } else { 32 };
@@ -80,6 +82,58 @@ pub(super) fn emit_bounds_check(
     buf.mark_label(ok_label);
 }
 
+/// Cycle 21 inline permission check: the guest address in rax
+/// (already bounds-checked into the span by `emit_bounds_check`)
+/// must have all `need` bits (PROT_R=1/PROT_W=2) on every touched
+/// 4 KiB guest page of the footprint, else fault-exit to the
+/// dispatcher with pc := this instruction. Inline bitmap loads
+/// only - no host callouts on the fast path. Engine mode only
+/// (skipped when `mem_len` is None, i.e. legacy blocks).
+pub(super) fn emit_perm_check(
+    buf: &mut CodeBuffer,
+    ctx: &mut LowerCtx,
+    pc: u64,
+    footprint: u64,
+    need: u8,
+) {
+    if ctx.mem_len.is_none() {
+        return;
+    }
+    debug_assert_eq!(ctx.mode, LowerMode::Engine);
+    let check_page = |buf: &mut CodeBuffer, ctx: &mut LowerCtx, last: bool| {
+        let ok_label = ctx.fresh_label();
+        if last {
+            buf.mov_reg(Reg::Rcx, Operand::Reg(Reg::Rax), OpSize::Q);
+            buf.alu_imm(AluOp::Add, Reg::Rcx, (footprint - 1) as i64, OpSize::Q);
+        } else {
+            buf.mov_reg(Reg::Rcx, Operand::Reg(Reg::Rax), OpSize::Q);
+        }
+        buf.alu_reg(AluOp::Sub, Operand::Reg(Reg::Rcx), MEM_VA, OpSize::Q);
+        buf.shift_imm(ShiftOp::Shr, Reg::Rcx, 12, OpSize::Q);
+        buf.mov_from(
+            Reg::Rdx,
+            Operand::Mem(Mem::new(STATE, PERM_BASE_DISP)),
+            OpSize::Q,
+        );
+        buf.movzx(
+            Reg::Rdx,
+            Operand::Mem(Mem::indexed(Reg::Rdx, Reg::Rcx, 1, 0)),
+            OpSize::B,
+        );
+        buf.alu_imm(AluOp::And, Reg::Rdx, i64::from(need), OpSize::D);
+        buf.alu_imm(AluOp::Cmp, Reg::Rdx, i64::from(need), OpSize::D);
+        buf.jcc_label(Cc::E, ok_label);
+        ctx.emit_exit_imm(buf, EXIT_MEMORY_FAULT, pc);
+        buf.mark_label(ok_label);
+    };
+    check_page(buf, ctx, false);
+    if footprint > 1 {
+        check_page(buf, ctx, true);
+    }
+    ctx.cache.invalidate_host(Reg::Rcx);
+    ctx.cache.invalidate_host(Reg::Rdx);
+}
+
 /// Store an FP scalar result held in xmm `src` (Reg idx used as xmm number)
 /// into vector register `vreg`, zeroing the lanes above the access size.
 pub(super) fn store_fp_scalar_from_xmm(buf: &mut CodeBuffer, vreg: u8, src: Reg, access: u32) {
@@ -128,6 +182,12 @@ pub(super) fn lower_ldst_access(
     fp: bool,
 ) -> Result<(), TranslateError> {
     emit_bounds_check(buf, ctx, pc, idx, access as u64);
+    let need = if matches!(kind, LdStKind::Store) {
+        PROT_W
+    } else {
+        PROT_R
+    };
+    emit_perm_check(buf, ctx, pc, access as u64, need);
     buf.alu_reg(AluOp::Sub, Operand::Reg(Reg::Rax), MEM_VA, OpSize::Q);
     buf.alu_reg(AluOp::Add, Operand::Reg(Reg::Rax), MEM_BASE, OpSize::Q);
     ctx.cache.invalidate_host(Reg::Rax);
@@ -270,6 +330,7 @@ pub(super) fn lower_pair(
         }
     }
     emit_bounds_check(buf, ctx, pc, idx, footprint);
+    emit_perm_check(buf, ctx, pc, footprint, if load { PROT_R } else { PROT_W });
     buf.alu_reg(AluOp::Sub, Operand::Reg(Reg::Rax), MEM_VA, OpSize::Q);
     buf.alu_reg(AluOp::Add, Operand::Reg(Reg::Rax), MEM_BASE, OpSize::Q);
     ctx.cache.invalidate_host(Reg::Rax);

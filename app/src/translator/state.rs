@@ -37,6 +37,14 @@ pub struct GuestState {
     /// Cumulative flags IOC/DZC/OFC/UFC/IXC/IDC/QC, stored masked
     /// to `isa::FPSR_WRITABLE_MASK`. Per-guest-thread state.
     pub fpsr: u32,
+    /// Cycle 21: host pointer to the process-wide guest permission
+    /// bitmap (`GuestMemory.perm`), set by the engine at dispatch
+    /// and on thread-context loads. Zero in legacy/test states
+    /// (permission checks are engine-mode only, gated on this
+    /// being nonzero via `mem_len` presence at translation time).
+    pub perm_base: u64,
+    /// Number of guest pages covered by `perm_base`.
+    pub perm_pages: u64,
 }
 
 pub(super) const SP_DISP: i32 = std::mem::offset_of!(GuestState, sp) as i32;
@@ -46,6 +54,7 @@ pub(super) const BUDGET_DISP: i32 = std::mem::offset_of!(GuestState, budget_rema
 pub(super) const EXCL_DISP: i32 = std::mem::offset_of!(GuestState, excl_reservation) as i32;
 pub(super) const FPCR_DISP: i32 = std::mem::offset_of!(GuestState, fpcr) as i32;
 pub(super) const FPSR_DISP: i32 = std::mem::offset_of!(GuestState, fpsr) as i32;
+pub(super) const PERM_BASE_DISP: i32 = std::mem::offset_of!(GuestState, perm_base) as i32;
 
 pub(super) fn x_disp(reg: u8) -> i32 {
     (u32::from(reg) * 8) as i32
