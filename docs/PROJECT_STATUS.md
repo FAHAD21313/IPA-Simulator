@@ -361,8 +361,34 @@ the Cycle-22 WIP checkpoint in both backends (native
 `_exit(134)` 56831/5365/748318 fallback 0; interpreter exit 134,
 56831 calls, 1165344 executed) — see section 5.
 
+### Cycle 22 (DWARF unwinding validation — completed)
+
+Resumed from the `8bab779` checkpoint after the Cycle-21.1 review
+conditions (`43791a4`: XNU max-protection enforcement in
+`mprotect`/`vm_protect`, `vm_allocate` out-pointer pre-validation
+with rollback, SD-24 limitations). The new regression suites found
+three checkpoint defects (`exit(134)` alone was never evidence of
+unwinding): indirect personality/LSDA pointers never dereferenced
+(encoding bit masked out), phantom LSDA decoded from CFI bytes at
+auglen 0, and CIE_pointer convention handling (now both Mach-O
+positive-distance and DWARF signed accepted). Real sample indexes
+9,105 FDEs / 208 CIEs (asserted). Native typed catches implemented
+for exact matches only (typeinfo identity or name equality via
+the LP64 `__cxa_exception` layout); guest personalities,
+derived-to-base matching, forced unwind, PAC RA and other
+unsupported mechanisms are enumerated in SD-25. 16 synthetic tests
+(loader-level CFI/two-phase/cleanup/personality/typed-catch plus
+guest-executed engine+interpreter fixtures) prove the mechanism
+end-to-end (cleanup-before-handler ordering, URC observation in
+guest code). Endpoints bit-identical (Raise genuinely returns
+END_OF_STACK; guest aborts itself) — the guest Rust personality
+stays transparent, and legit-vs-defect for the tokio panic remains
+undetermined. 217/217 tests. Next per review sequencing: Darwin
+threading/synchronization/TLS correctness, THEN the panic
+determination below. No suppression or fabrication.
+
 Current verification state at HEAD: `cargo fmt --check` clean;
-`cargo clippy --all-targets -- -D warnings` clean; `cargo test` 200/200;
+`cargo clippy --all-targets -- -D warnings` clean; `cargo test` 217/217;
 73 `unsafe` blocks/fns all with `// SAFETY:` (no new `unsafe` in
 Cycle 21.1); zero `todo!`/
 `unimplemented!`; zero TEMP traps; `fallback_count 0`.
@@ -395,13 +421,16 @@ instructions_weighted: 748318
 fallback_count: 0
 ```
 
-(Since the Cycle-22 WIP checkpoint the panic unwinds through the
-host two-phase unwinder to a genuine guest `_exit(134)` instead of
-stopping loudly at `__Unwind_RaiseException`; weighted count was
-748130 through Cycle 21, +188 from the checkpointed unwinder path.
-Unwinder completion — synthetic-eh_frame regression tests in both
-backends, guest-personality disposition, typed-C++-catch
-limitation — is the parked Cycle-22 work, not yet cycle-gated.)
+(The host two-phase unwinder is now validated (Cycle 22): the
+search genuinely exhausts and returns END_OF_STACK to
+`_Unwind_RaiseException`, after which the guest prints and calls
+`_abort` itself (events 56828–56831) — a returned search
+exhaustion, not the FatalAbort path. The guest-defined Rust
+personality is transparent in our model (SD-25), so no modeled
+handler matches on this stack; weighted count was 748130 through
+Cycle 21, +188 from the checkpointed unwinder path, unchanged
+since. Whether the panic itself is legitimate guest behaviour is
+still undetermined.)
 
 **Interpreter endpoint** (`run --trace --gui --window-smoke`,
 verified Cycle 21.1):
@@ -436,11 +465,14 @@ the future. Alternative hypotheses to check with evidence: worker
 starvation under the quantum, or tokio CONTEXT TLS aliasing between
 threads in our `(descriptor, handle)` keying.
 
-**Still limited (documented):** the checkpointed host unwinder
-(Cycle 22 WIP) passes guest-defined personalities through
-unsupported and unmatched typed C++ catches are a documented
-limitation — completion + legit-vs-defect determination for the
-tokio panic above is parked behind Cycle 21.1 review.
+**Still limited (documented, SD-25):** the validated host unwinder
+passes guest-defined personalities through transparent (incl. the
+guest Rust personality on this stack); native typed catches match
+exact typeinfo identity/name only (no derived-to-base
+`can_catch`); forced unwind and PAC-signed RA abort loudly. The
+legit-vs-defect determination for the tokio panic above is still
+open — next major task is Darwin threading/synchronization/TLS
+correctness, then that determination (section 6).
 **Pending mechanisms:** TLS destructors registered via
 `__tlv_atexit` are not yet invoked at thread exit. `DMB/DSB/ISB` lower
 to nop — sound under cooperative scheduling (guest threads never run
@@ -451,12 +483,13 @@ profile-aspect splash.
 
 ## 6. Next steps (Cycle 15 plan — resume here)
 
-**Resume order after Cycle 21.1 acceptance:** first complete
-Cycle 22 (dedicated synthetic-eh_frame unwinder regression tests
-in both backends, guest-personality + typed-C++-catch disposition,
-docs/gates), then run the legit-vs-defect determination below
-with evidence before any fix. Then Darwin threading (TLS
-destructors, `__tlv_atexit` at thread exit).
+**Resume order (post-Cycle-22 review):** Darwin threading,
+synchronization and TLS correctness first (TLS destructors via
+`__tlv_atexit` at thread exit, modelled async-completion/sleep/
+condvar semantics audit), THEN run the legit-vs-defect
+determination below with evidence before any fix. Do not suppress
+the panic, bypass runtime checks, or fabricate successful
+initialization at any point.
 
 1. **Locate the nested `block_on` call site** in the guest binary:
    zword xrefs on the panic string (VA `0x100ca125e`) / decompile the

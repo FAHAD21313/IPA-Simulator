@@ -2129,3 +2129,84 @@ endpoints revalidated after each step (see below).
   dynamic-exec X add/remove both backends; host-write-to-X
   invalidation; SMC patch), zero `todo!`/`unimplemented!`, zero
   TEMP traps, fallback_count 0.
+
+## Cycle 22 - DWARF unwinding validated (checkpoint bugs found and fixed)
+
+Resumed from the `8bab779` checkpoint after the Cycle-21.1 review
+conditions (max-protection enforcement in `mprotect`/`vm_protect`
+per XNU `vm_map_protect` first pass; `vm_allocate` out-pointer
+pre-validation with rollback; SD-24 mmap limitations) landed as
+`43791a4`. The checkpointed unwinder had never been regression
+tested, and `exit(134)` alone was not evidence of correct
+unwinding - the new suites below proved that warning apt by
+finding three checkpoint defects before any Stremio conclusion
+was drawn:
+
+- **Indirect decoding dropped:** `read_encoded` masked the
+  encoding byte with `0x70` and then tested the indirect bit on
+  the masked value, so `DW_EH_PE_indirect` (0x80) was never set:
+  personality pointers resolved to the GOT slot address itself,
+  classified Guest, and every frame stayed transparent. Fixed to
+  test the raw encoding byte.
+- **Phantom LSDA:** FDE augmentation parsing decoded an LSDA
+  pointer even when the augmentation length was 0, interpreting
+  CFI bytes as an LSDA address for LSDA-less frames. Fixed to
+  decode only when `auglen > 0`.
+- **CIE_pointer conventions:** Mach-O stores the positive
+  backward distance (field − CIE; verified byte-for-byte on the
+  shipped binary: FDE at offset 20 carries CIE_pointer 24 to the
+  CIE at 0), DWARF signed form stores the negative. The parser
+  now accepts whichever resolves to a known CIE; the fixture
+  builder emits the Mach-O form. With these fixes the real sample
+  indexes **9,105 FDEs / 208 CIEs** (asserted in
+  `real_stremio_eh_frame_indexes_thousands_of_fdes`), matching the
+  pre-checkpoint zword counts.
+- **Native typed catches (exact-match subset):** previously typed
+  catches never matched any exception. Native (`CLNGC++` class)
+  exceptions now match a typed catch by typeinfo object identity
+  or by `std::type_info` name equality, reading the thrown type
+  from the corpus-pinned LP64 `__cxa_exception` layout
+  (`cxa_exception.h`: header at +96, `exceptionType` at +16, i.e.
+  `exc-80`; name pointer at typeinfo+8). Derived-to-base
+  `can_catch`, pointer adjustments and native exception-spec
+  lists remain unsupported (SD-25).
+- **Synthetic regression suites (16 tests):** a builder
+  (`loader::unwind::synthetic`) emits a `zPLR` CIE (0x9B indirect
+  pcrel-sdata4 personality via GOT slot, 0x1B LSDA/FDE encodings),
+  three fp-based frames (thrower / cleanup / handler) with preset
+  stack, guest landing-pad code and LSDA callsite/action/type
+  tables. Loader-level tests assert CFI stepping (offset and
+  `DW_CFA_expression` x19 restore), phase-1 `private_2` handler-SP
+  recording, cleanup-pad installation (x0/x1/x19/SP/x29/x30),
+  `_Unwind_Resume` continuation to the handler pad, catch-all,
+  typed match by name and by identity, typed mismatch and foreign
+  typed (END_OF_STACK with registers untouched and no pad run),
+  foreign exception-spec stop (ttype −1), guest/missing
+  personality transparency, forced-unwind FatalAbort, and
+  unknown-PC END_OF_STACK. Both backends additionally EXECUTE the
+  fixtures end-to-end: cleanup pad records ttype/x19/exc and a
+  sequence counter proves cleanup-before-handler ordering in the
+  engine and the interpreter; typed mismatch is observed in guest
+  code as `URC_END_OF_STACK` at the thrower.
+- **Endpoints (honest):** counters are bit-identical to the
+  checkpoint in both backends (native `_exit(134)` 56,831
+  callouts / 5,365 blocks / 748,318 weighted / fallback 0;
+  interpreter exit 134, 56,831 calls, 1,165,344 executed) - now
+  with a precise interpretation: the guest `_write` ×3 + `_abort`
+  imports still execute AFTER `_Unwind_RaiseException` returns,
+  proving the search genuinely exhausts (END_OF_STACK returned to
+  the guest, which aborts itself) rather than terminating via the
+  FatalAbort path. No modeled handler is found on this stack
+  because the guest-defined Rust personality frames are
+  transparent (SD-25). Whether the tokio panic itself is
+  legitimate guest behaviour or an emulator-defect symptom is
+  still **undetermined** - per review sequencing, Darwin
+  threading/synchronization/TLS correctness comes next, before
+  attempting to resolve it. No panic suppression, no fabricated
+  success.
+- Gates: fmt/clippy (`-D warnings`) clean, 217/217 tests
+  (16 unwinder tests + 1 mprotect-max test over the 200-test
+  Cycle-21.1 baseline; `test_install_trampoline` now allocates
+  distinct 16-byte slots for multi-trampoline fixtures), zero
+  fallback. Supported/unsupported mechanism scope is recorded
+  precisely in SD-25 and the `unwind.rs` module doc.

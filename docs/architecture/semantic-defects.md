@@ -312,6 +312,55 @@ behaviour was changed for any of them in Cycle 18.
   AND writable before any allocation (failed writeback rolls the
   allocation back), so a bad out-pointer never leaks a mapping.
 
+## SD-25: unwinder mechanism scope (Cycle 22 validated; limitations enumerated)
+
+Supported (all regression-tested with synthetic fixtures in both
+backends, plus a real-binary index test):
+- `.eh_frame` parsing: CIE `z` augmentations (P/L/R), CIE_pointer
+  in both Mach-O (positive backward distance) and DWARF signed
+  forms, DW_EH_PE abs/uleb/udata/sdata 2/4/8 + pcrel/textrel/
+  datarel/funcrel applications. Aligned (0x50) encoding
+  unsupported.
+- CFI execution: the opcode subset in `exec_cfi` (advance/set_loc,
+  offset/extended/sleb forms, restore/restore_extended, undefined/
+  same_value/register, remember/restore_state, def_cfa*,
+  expression/val_expression for rules, val_offset forms,
+  AARCH64_negate_ra_state tracked) and the DWARF-expression subset
+  in `eval_expression` (constants, deref sizes 1/2/4/8, stack ops,
+  arithmetic/comparisons/branches, register/breg/regx, CFA).
+  DW_OP_fbreg and any unimplemented CFI opcode fail the step
+  loudly (FatalAbort path), never guess.
+- Two-phase protocol: search phase records the handler frame SP
+  in `private_2`; cleanup phase installs cleanup/handler landing
+  pads frame-by-frame (handler identified by SP); `_Unwind_Resume`
+  continues phase 2. LSDA: header (lp omit/encoded), callsite
+  table (uleb and encoded forms), action chains; cleanup actions
+  (ttypeIndex 0), catch-all (null typeinfo entry), foreign
+  exception-spec stop.
+- Personalities: host Gxx/Objc LSDA scan. Foreign exceptions
+  (non-`CLNGC++` class, incl. Rust) match catch-all/exc-spec/
+  cleanup only. Native (`CLNGC++`) typed catches match by exact
+  typeinfo identity or `std::type_info` name equality (thrown
+  type read from the LP64 `__cxa_exception` layout at `exc-80`).
+
+Unsupported (each behaving as stated, not silently approximated):
+- Guest-defined personalities (incl. the guest Rust personality):
+  frame transparent in both phases. This is why the Stremio tokio
+  panic search exhausts (`_URC_END_OF_STACK`; guest aborts itself)
+  instead of reaching the Rust handler.
+- Derived-to-base `can_catch`, pointer-to-member/pointer
+  adjustments, and native exception-spec type lists: no match.
+- Indirect LSDA type-table entries are not dereferenced (catch /
+  catch-all values are read as stored; fixtures use direct forms).
+- Forced unwinding (`_Unwind_ForcedUnwind`, `private_1 != 0`):
+  FatalAbort. `_Unwind_Resume_or_Rethrow` dispatches as Resume
+  (no distinct rethrow-only path).
+- PAC-signed return addresses (`DW_CFA_AARCH64_negate_ra_state`
+  with a rule for x30): step fails loudly (FatalAbort); no PAC
+  authentication is modelled.
+- Unwind attempts whose initial PC has no covering FDE return
+  END_OF_STACK; CFI/expression errors mid-walk abort (134).
+
 ## Exclusive-monitor policy (Cycle 18 implementation, audited in 18.1)
 
 The implemented monitor (both backends) is a documented

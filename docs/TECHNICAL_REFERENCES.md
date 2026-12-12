@@ -327,6 +327,30 @@ not simulated capabilities.
   vm_deallocate / vm_protect user entry points and flag filtering.
   (Semantics consulted; no code copied into the simulator.)
 
+## Itanium C++ ABI exception handling + libc++abi (Cycle 22)
+
+- `references/11-libc-libcpp/itanium-cxx-abi/abi-eh.html` —
+  two-phase unwind protocol, personality actions
+  (_UA_SEARCH_PHASE/_CLEANUP_PHASE/_HANDLER_FRAME/_FORCE_UNWIND),
+  LSDA action-record semantics, foreign vs native exceptions.
+- `llvm-project-llvmorg-19.1.7/libcxxabi/src/cxa_personality.cpp`
+  — `scan_eh_tab` reference behaviour mirrored host-side: catch-all
+  (null typeinfo) matches everything incl. foreign, typed catches
+  never catch foreign exceptions, exception-spec stops foreign
+  search, cleanup actions (ttypeIndex 0).
+- `libcxxabi/src/cxa_exception.h` — LP64 `__cxa_exception` layout
+  (reserve/referenceCount/exceptionType at +16 … unwindHeader at
+  +96; thrown type at `_Unwind_Exception* - 80` for native
+  exact-match typed catches).
+- `libcxxabi/src/private_typeinfo.{h,cpp}` — `__shim_type_info`
+  (name at +8) and `can_catch` dispatch (derived-to-base matching
+  is NOT modelled host-side; exact identity/name only, SD-25).
+- DWARF `.eh_frame` CFI (CIE `z` augmentations P/L/R, CIE_pointer
+  conventions, DW_EH_PE encodings) as implemented in
+  `loader/unwind.rs`; Mach-O arm64 encodings are
+  pers 0x9B / lsda+fde 0x1B (verified on the shipped sample:
+  9,105 FDEs / 208 CIEs indexed in tests).
+
 ## Earlier cycles (still load-bearing)
 
 - Swift 6.0.3 `Metadata.h`/`ProtocolConformance.cpp` (witness
