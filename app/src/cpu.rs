@@ -5957,6 +5957,7 @@ mod tests {
     fn fp_int_pairwise_all_lanes_cycle20_1() {
         use crate::arm64::synth;
         use crate::macho::MachO;
+        #[allow(clippy::too_many_arguments)]
         fn fp3(
             q: bool,
             u: bool,

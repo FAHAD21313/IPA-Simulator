@@ -617,8 +617,11 @@ fn translate_instr(
             // the writable fields (RES0/RAZ-WI read as zero); MSR
             // reads Rt through the ZR view (Rt=31 writes zero).
             // MSR to FPCR re-syncs MXCSR immediately (flags merge
-            // first); MRS of FPSR merges MXCSR flags first so a
-            // same-block read observes this block's FP events.
+            // first); MSR to FPSR replaces the register and clears
+            // MXCSR flags set-only so stale hardware flags cannot
+            // resurrect cleared exceptions (Cycle 20.1); MRS of
+            // FPSR merges MXCSR flags first so a same-block read
+            // observes this block's FP events.
             let disp = if fpsr { FPSR_DISP } else { FPCR_DISP };
             if write {
                 let mask = if fpsr {
@@ -633,6 +636,16 @@ fn translate_instr(
                 if !fpsr {
                     emit_mxcsr_capture_and_sync(buf);
                     for h in [Reg::Rcx, Reg::Rdx, Reg::R8, Reg::R9, Reg::R10, Reg::R11] {
+                        ctx.cache.invalidate_host(h);
+                    }
+                } else {
+                    // MSR FPSR REPLACES the register: discard any
+                    // hardware flags accumulated in MXCSR so a later
+                    // merge (MRS/epilogue/label-0) cannot resurrect
+                    // exceptions the guest just cleared (Cycle 20.1).
+                    // Set-only sync (no merge) clears MXCSR flags.
+                    emit_mxcsr_set_from_fpcr(buf);
+                    for h in [Reg::Rax, Reg::Rcx, Reg::Rdx, Reg::R9, Reg::R10, Reg::R11] {
                         ctx.cache.invalidate_host(h);
                     }
                 }

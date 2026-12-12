@@ -1387,6 +1387,7 @@ fn fp_pairwise_all_lanes_cycle20_1() {
     // produce EVERY destination lane (0..half from Rn pairs,
     // half.. from Rm pairs). Reviewer example: FADDP.4S
     // [1,2,3,4] + [10,20,30,40] = [3,7,30,70].
+    #[allow(clippy::too_many_arguments)]
     fn fp3(
         q: bool,
         u: bool,
@@ -1592,5 +1593,43 @@ fn int_pairwise_all_lanes_cycle20_1() {
         st.v[2],
         pack8([5, 8, 1, 1, 0, 0, 0, 0, 4, 9, 0, 0, 0, 0, 0, 0]),
         "smaxp.16b"
+    );
+}
+
+#[test]
+fn fpsr_msr_clears_stale_mxcsr_flags_same_block_cycle20_1() {
+    // Cycle 20.1 defect 3 regression: FDIV 1/0 sets DZC; MRS sees
+    // it; MSR FPSR,XZR clears the register; a following MRS must
+    // read 0 (stale MXCSR flags must not resurrect), and a NEW
+    // divide-by-zero afterwards accumulates DZC again.
+    let mut st = GuestState::default();
+    set_v_f64(&mut st, 0, 1.0);
+    set_v_f64(&mut st, 1, 0.0);
+    let words = [
+        synth::fp_dp2(1, 1, 1, 0, 2), // fdiv d2, d0, d1
+        synth::mrs_fpsr(1),
+        synth::msr_fpsr(31), // MSR FPSR, XZR
+        synth::mrs_fpsr(2),
+        synth::fp_dp2(1, 1, 1, 0, 2),
+        synth::mrs_fpsr(3),
+        synth::ret(),
+    ];
+    let mut mem = fresh_mem();
+    run(&words, &mut st, &mut mem);
+    assert_ne!(
+        st.x[1] & u64::from(crate::isa::FPSR_DZC),
+        0,
+        "DZC before clear"
+    );
+    assert_eq!(st.x[2], 0, "FPSR reads 0 after MSR XZR (no resurrection)");
+    assert_ne!(
+        st.x[3] & u64::from(crate::isa::FPSR_DZC),
+        0,
+        "new exception accumulates"
+    );
+    assert_ne!(
+        st.fpsr & crate::isa::FPSR_DZC,
+        0,
+        "final state has the new DZC only"
     );
 }

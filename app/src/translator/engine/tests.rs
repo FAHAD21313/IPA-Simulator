@@ -2260,3 +2260,81 @@ fn fpcr_fpsr_engine_entry_and_epilogue_capture() {
     assert_ne!(st.x[4] & u64::from(crate::isa::FPSR_DZC), 0, "MRS FPSR DZC");
     assert_ne!(st.fpsr & crate::isa::FPSR_DZC, 0, "epilogue merge DZC");
 }
+
+#[test]
+fn fpsr_msr_stale_flags_chained_and_exit_cycle20_1() {
+    // Chained-block path: FDIV in block 1 (ends with a branch),
+    // MSR FPSR,XZR + MRS in the chained block 2. The label-0
+    // capture at block 2 entry merges DZC correctly, then MSR
+    // must clear both the register and MXCSR so the MRS (and the
+    // epilogue merge at RET) read 0.
+    let words = [
+        synth::fp_dp2(1, 1, 1, 0, 2), // fdiv d2, d0, d1
+        synth::branch(false, 2),      // b +8 -> index 3
+        synth::movz(true, 9, 0, 9),   // skipped filler
+        synth::msr_fpsr(31),
+        synth::mrs_fpsr(2),
+        synth::ret(),
+    ];
+    let (image, entry) = image_from_words(&words);
+    let mut engine = DynEngine::new(image).expect("engine");
+    let mut st = GuestState::default();
+    st.v[0] = u128::from(1.0f64.to_bits());
+    let outcome = engine.run(entry, &mut st);
+    assert!(matches!(outcome, EngineOutcome::MainReturned), "{outcome}");
+    assert_eq!(st.x[2], 0, "chained MRS after MSR reads 0");
+    assert_eq!(st.fpsr, 0, "epilogue merge must not resurrect DZC");
+    // Dispatcher-exit path: clear as the last action before RET.
+    let words2 = [
+        synth::fp_dp2(1, 1, 1, 0, 2),
+        synth::msr_fpsr(31),
+        synth::ret(),
+    ];
+    let (image2, entry2) = image_from_words(&words2);
+    let mut engine2 = DynEngine::new(image2).expect("engine");
+    let mut st2 = GuestState::default();
+    st2.v[0] = u128::from(1.0f64.to_bits());
+    let outcome2 = engine2.run(entry2, &mut st2);
+    assert!(
+        matches!(outcome2, EngineOutcome::MainReturned),
+        "{outcome2}"
+    );
+    assert_eq!(st2.fpsr, 0, "exit merge must not resurrect DZC");
+}
+
+#[test]
+fn fpsr_msr_stale_flags_thread_switch_cycle20_1() {
+    // Thread-switch path: main thread spins; the spawned thread
+    // does FDIV-by-zero, MSR FPSR,XZR, MRS FPSR and stores the
+    // result to its argument cell. The read-back must be 0 (the
+    // thread's stale MXCSR flags must not resurrect across the
+    // switch in either direction).
+    // Layout: [0] main spin (b .), [1..] start routine.
+    let words = [
+        synth::branch(false, 0),             // main: b . (spin)
+        synth::movz(true, 0x3FF0, 3, 3),     // movz x3, #0x3FF0, lsl 48
+        synth::fp_conv(true, 1, 0, 7, 3, 0), // fmov d0, x3 (1.0)
+        synth::fp_dp2(1, 1, 1, 0, 0),        // fdiv d0, d0, d1 (d1=0 fresh)
+        synth::msr_fpsr(31),
+        synth::mrs_fpsr(2),
+        synth::ldst_unsigned(3, 0, 0, 0, 2), // str x2, [x0] (arg = cell)
+        synth::ret(),
+    ];
+    let (mut image, entry) = image_from_words(&words);
+    let cell = image.host_malloc(8);
+    let out = image.host_malloc(8);
+    assert_eq!(image.pthread_create(out, 0, entry + 4, cell), 0);
+    let mut engine = DynEngine::new(image).expect("engine");
+    engine.config.max_instructions = 2_000_000;
+    let mut st = GuestState::default();
+    let outcome = engine.run(entry, &mut st);
+    assert!(
+        matches!(outcome, EngineOutcome::BudgetExceeded),
+        "{outcome}"
+    );
+    assert_eq!(
+        engine.ctx().image.memory.read_u64(cell).expect("cell"),
+        0,
+        "spawned thread MRS after MSR reads 0"
+    );
+}
