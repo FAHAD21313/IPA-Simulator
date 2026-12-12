@@ -14,6 +14,30 @@
 //! personalities are passed through (documented limitation).
 //! Frame walking executes the DWARF CFI program (CIE initial +
 //! FDE instructions) with a stack-machine expression evaluator.
+//!
+//! Supported exactly (Cycle 22, regression-tested synthetically):
+//! `.eh_frame` parsing for CIE `z` augmentations (P/L/R) under
+//! abs/uleb/sdata2-4-8/udata2-4-8/pcrel/textrel/datarel/funcrel
+//! encodings (aligned 0x50 unsupported); both CIE_pointer
+//! conventions (Mach-O positive backward distance and DWARF
+//! signed); the CFI opcodes in `exec_cfi` and DWARF-error subset
+//! in `eval_expression` (DW_OP_fbreg unsupported); LSDA header +
+//! callsite/action tables with uleb/encoded callsites; cleanup
+//! actions (ttypeIndex 0), catch-all (null typeinfo), foreign
+//! exception-spec stop, and NATIVE typed catches matched by
+//! exact typeinfo identity or typeinfo-name equality only.
+//!
+//! Unsupported (documented, SD-25): guest-defined personalities
+//! (frames transparent - e.g. the guest Rust personality, which
+//! is why the Stremio panic still exhausts the search);
+//! derived-to-base `can_catch` and pointer adjustments; native
+//! exception-spec type lists; indirect LSDA type-table entries
+//! are not dereferenced; forced unwinding
+//! (`_Unwind_ForcedUnwind`, private_1 != 0 -> FatalAbort);
+//! PAC-signed RA (`DW_CFA_AARCH64_negate_ra_state` -> fatal);
+//! `_Unwind_Resume_or_Rethrow` is dispatched as `_Unwind_Resume`;
+//! unsupported CFI opcodes abort the unwind (FatalAbort) rather
+//! than guessing.
 
 use std::collections::HashMap;
 
@@ -237,7 +261,11 @@ fn read_encoded(
     };
     let signed = fmt == 0x09 || fmt == 0x0A || fmt == 0x0B || fmt == 0x0C || fmt == 0x00;
     let _ = signed;
-    Some(((base + raw) as u64, app & 0x80 != 0, next))
+    // Indirect bit is 0x80 in the encoding byte itself; `app`
+    // above masks it out (0x70), so test `enc` directly.
+    // (Cycle 22 regression fix: personalities/LSDA pointers with
+    // DW_EH_PE_indirect were returned un-dereferenced.)
+    Some(((base + raw) as u64, enc & 0x80 != 0, next))
 }
 
 impl EhIndex {
@@ -325,8 +353,17 @@ impl EhIndex {
                 cie_offsets.insert(p, img.cies.len());
                 img.cies.push(cie);
             } else {
-                let cie_blob_off = (p + 4).checked_sub(cie_id as usize);
-                let cie_idx = cie_blob_off.and_then(|o| cie_offsets.get(&o).copied());
+                // CIE_pointer conventions differ by producer: Mach-O
+                // .eh_frame stores the positive backward distance
+                // (field - cie, verified against the shipped guest
+                // binary), DWARF signed form stores (cie - field).
+                // Accept whichever resolves to a known CIE.
+                let field = p as i64 + 4;
+                let cand_a: Option<usize> = (field - i64::from(cie_id)).try_into().ok();
+                let cand_b: Option<usize> = (field + i64::from(cie_id)).try_into().ok();
+                let cie_idx = cand_a
+                    .and_then(|o| cie_offsets.get(&o).copied())
+                    .or_else(|| cand_b.and_then(|o| cie_offsets.get(&o).copied()));
                 if let Some(cie_idx) = cie_idx {
                     let (fde_enc, lsda_enc) = {
                         let c = &img.cies[cie_idx];
@@ -366,7 +403,13 @@ impl EhIndex {
                         if cie_is_z && let Some((auglen, nq)) = read_uleb(&img.blob, q) {
                             q = nq;
                             let aug_start = q;
-                            if let Some(enc) = lsda_enc
+                            // Only decode an LSDA pointer when the
+                            // augmentation actually contains one
+                            // (auglen > 0); otherwise q points at the
+                            // CFI instructions and decoding there
+                            // invents a garbage LSDA.
+                            if auglen > 0
+                                && let Some(enc) = lsda_enc
                                 && let Some((v, ind, _nq2)) = read_encoded(
                                     &img.blob, q, enc, blob_va, image_base, image_base, init_loc,
                                 )
@@ -1207,17 +1250,21 @@ impl LoadedImage {
     }
 
     /// Scan an LSDA for the action applicable to `ip` (return
-    /// address in the frame). Mirrors libc++abi `scan_eh_tab`
-    /// foreign-exception behaviour (see module docs): typed C++
-    /// catches are not matched (documented limitation), catch-all
-    /// (null typeinfo entry) and exception-spec entries stop the
-    /// search, cleanup (ttypeIndex 0) actions are reported.
+    /// address in the frame). Mirrors libc++abi `scan_eh_tab`:
+    /// catch-all (null typeinfo entry) matches everything;
+    /// exception-spec entries stop foreign exceptions; typed
+    /// catches match NATIVE exceptions only via exact typeinfo
+    /// identity or typeinfo-name equality (`native_type_matches`;
+    /// derived-to-base `can_catch` semantics are NOT modelled -
+    /// documented limitation), and never match foreign
+    /// exceptions; cleanup (ttypeIndex 0) actions are reported.
     fn scan_lsda(
         &self,
         img_idx: usize,
         fde: &FdeInfo,
         regs: &UnwindRegs,
         native: bool,
+        exc: u64,
     ) -> LsdaScan {
         let eh_img = &self.eh.images[img_idx];
         let Some((lsda_raw, lsda_indirect)) = fde.lsda else {
@@ -1336,28 +1383,35 @@ impl LoadedImage {
                         return LsdaScan::default();
                     };
                     if ttype > 0 {
-                        if let Some(ci) = class_info {
+                        let catch_val: Option<u64> = class_info.and_then(|ci| {
                             let entry_size = match ttype_enc & 0x0F {
                                 0x02 | 0x0A => 2u64,
                                 0x03 | 0x0B => 4,
                                 _ => 8,
                             };
                             let entry_va = ci.wrapping_sub((ttype as u64).wrapping_mul(entry_size));
-                            let is_catch_all = match self.lsda_read_enc(
+                            self.lsda_read_enc(
                                 entry_va, ttype_enc, text_base, data_base, func_start,
-                            ) {
-                                Some((v, _)) => v == 0,
-                                None => false,
-                            };
-                            if is_catch_all {
-                                out.catch_stop = true;
-                                out.ttype = ttype;
-                                return out;
-                            }
+                            )
+                            .map(|(v, _)| v)
+                        });
+                        if catch_val == Some(0) {
+                            // catch (...) matches everything.
+                            out.catch_stop = true;
+                            out.ttype = ttype;
+                            return out;
                         }
-                        // Typed catch: never matches a foreign
-                        // exception; native matching is a documented
-                        // limitation. Keep scanning.
+                        if native
+                            && exc != 0
+                            && catch_val.is_some_and(|cp| self.native_type_matches(exc, cp))
+                        {
+                            out.catch_stop = true;
+                            out.ttype = ttype;
+                            return out;
+                        }
+                        // Typed catch vs foreign exception (or
+                        // non-matching native type): never matches.
+                        // Keep scanning.
                     } else if ttype < 0 {
                         // Exception specification catches foreign
                         // exceptions; for native C++ exceptions the
@@ -1388,6 +1442,39 @@ impl LoadedImage {
         LsdaScan::default()
     }
 
+    /// Exact native typed-catch test (Cycle 22): the thrown
+    /// exception's `exceptionType` (LP64 `__cxa_exception` layout,
+    /// cxa_exception.h: `_Unwind_Exception` header at +96,
+    /// `exceptionType` at +16, i.e. `exc - 80`) matches the LSDA
+    /// catch typeinfo by object identity, or by `std::type_info`
+    /// name-string equality (name pointer at typeinfo+8).
+    /// Derived-to-base `can_catch`, pointer adjustments and
+    /// polymorphic matching are NOT modelled (documented
+    /// limitation - see module docs).
+    fn native_type_matches(&self, exc: u64, catch_type: u64) -> bool {
+        if catch_type == 0 {
+            return false;
+        }
+        let Some(thrown) = exc.checked_sub(80).and_then(|p| self.raw_read_u64(p)) else {
+            return false;
+        };
+        if thrown == 0 {
+            return false;
+        }
+        if thrown == catch_type {
+            return true;
+        }
+        let name_of = |ti: u64| -> Option<String> {
+            self.raw_read_u64(ti.wrapping_add(8))
+                .filter(|&p| p != 0)
+                .and_then(|p| self.memory.read_cstring(p))
+        };
+        match (name_of(thrown), name_of(catch_type)) {
+            (Some(a), Some(b)) => !a.is_empty() && a == b,
+            _ => false,
+        }
+    }
+
     fn personality(
         &self,
         img_idx: usize,
@@ -1395,8 +1482,9 @@ impl LoadedImage {
         regs: &UnwindRegs,
         mode: PersMode,
         native: bool,
+        exc: u64,
     ) -> ScanResult {
-        let scan = self.scan_lsda(img_idx, fde, regs, native);
+        let scan = self.scan_lsda(img_idx, fde, regs, native, exc);
         let Some(landing) = scan.landing_pad else {
             return ScanResult::Continue;
         };
@@ -1438,7 +1526,12 @@ impl LoadedImage {
 
     /// Phase 1 search: walk frames calling personalities with
     /// SEARCH actions. On handler found, returns its SP.
-    fn unwind_phase1(&self, initial: &UnwindRegs, native: bool) -> Result<u64, UnwindOutcome> {
+    fn unwind_phase1(
+        &self,
+        initial: &UnwindRegs,
+        native: bool,
+        exc: u64,
+    ) -> Result<u64, UnwindOutcome> {
         let mut regs = *initial;
         loop {
             if regs.pc == 0 {
@@ -1462,7 +1555,7 @@ impl LoadedImage {
                     let stop = {
                         let fde = &self.eh.images[img_idx].fdes[fde_idx];
                         matches!(
-                            self.personality(img_idx, fde, &regs, PersMode::Search, native),
+                            self.personality(img_idx, fde, &regs, PersMode::Search, native, exc),
                             ScanResult::StopSearch
                         )
                     };
@@ -1505,7 +1598,7 @@ impl LoadedImage {
                 };
                 let installed = {
                     let fde = &self.eh.images[img_idx].fdes[fde_idx];
-                    match self.personality(img_idx, fde, regs, mode, native) {
+                    match self.personality(img_idx, fde, regs, mode, native, exc) {
                         ScanResult::Install { landing, ttype } => {
                             regs.pc = landing;
                             regs.gpr[0] = exc;
@@ -1540,7 +1633,7 @@ impl LoadedImage {
         let _ = self.memory.write_u64(exc + EXC_PRIVATE_2, 0);
         let native = self.exc_is_native(exc);
         let initial = *regs;
-        let handler_sp = match self.unwind_phase1(&initial, native) {
+        let handler_sp = match self.unwind_phase1(&initial, native, exc) {
             Ok(sp) => sp,
             Err(o) => return o,
         };
@@ -1596,5 +1689,700 @@ impl EhIndex {
                 }
             }
         }
+    }
+}
+
+/// Synthetic `.eh_frame`/LSDA fixture builder for Cycle-22
+/// regression tests (independent of any shipped binary).
+///
+/// Layout (guest BASE = 0x1_0000_0000 from `synth_macho`):
+/// - F_THROW   (BASE+0x1000): `b raise_tramp`; +8: `movz x0,#0xE05; ret`
+///   (the URC_END_OF_STACK observation path). No LSDA.
+/// - F_CLEAN   (BASE+0x1100): cleanup-only LSDA covering [0,0x20),
+///   landing pad at +0x40 recording x1/x19/x0 + sequence counter,
+///   then `bl resume_tramp`.
+/// - F_HANDLER (BASE+0x1200): LSDA covering [0,0x30), landing pad
+///   at +0x60 recording x1/x0/sequence, `movz x0,#42; ret`.
+///
+/// Frames are fp-based: CFA = x29+16, saved x29 at CFA-16,
+/// saved x30 at CFA-8 (thrower also saves x19 at CFA-24).
+/// Encodings mirror real arm64 Mach-O: CIE aug `zPLR` with
+/// pers_enc 0x9B (indirect pcrel sdata4 via a GOT slot),
+/// lsda_enc/fde_enc 0x1B (pcrel sdata4); LSDA header uses
+/// lp-omit/absptr type table and uleb128 callsites.
+#[cfg(test)]
+pub(crate) mod synthetic {
+    use super::*;
+    use crate::arm64::synth;
+    use crate::loader::guest_memory::{PROT_R, PROT_W, PROT_X};
+    use crate::macho::MachO;
+    use crate::translator::bench::synth_macho;
+
+    pub const BASE: u64 = 0x1_0000_0000;
+    pub const F_THROW: u64 = BASE + 0x1000;
+    pub const F_CLEAN: u64 = BASE + 0x1100;
+    pub const F_HANDLER: u64 = BASE + 0x1200;
+    pub const CLEAN_PAD: u64 = F_CLEAN + 0x40;
+    pub const HANDLER_PAD: u64 = F_HANDLER + 0x60;
+    pub const BLOB_VA: u64 = BASE + 0x800;
+    pub const X19_SENTINEL: u64 = 0x5E17_0000_0001;
+    /// "MOZ\0RUST" exception class (foreign, as in the guest panic shim).
+    pub const FOREIGN_CLASS: u64 = 0x5453_5552_005A_4F4D;
+    pub const MARKER_RETVAL: u64 = 42;
+    // Marker block offsets (host_malloc'd 64-byte cell, x28 presets it).
+    pub const M_CLEAN_TTYPE: usize = 0;
+    pub const M_CLEAN_X19: usize = 8;
+    pub const M_CLEAN_EXC: usize = 16;
+    pub const M_SEQ: usize = 24;
+    pub const M_HANDLER_TTYPE: usize = 32;
+    pub const M_HANDLER_EXC: usize = 40;
+
+    #[derive(Clone, Copy, Debug, PartialEq)]
+    pub enum HandlerAction {
+        CatchAll,
+        TypedName(&'static str),
+        TypedSameObject,
+        ExcSpec,
+    }
+
+    #[derive(Clone, Copy, Debug, PartialEq)]
+    pub enum Pers {
+        Gxx,
+        Guest,
+        None,
+    }
+
+    pub struct Spec {
+        pub native: bool,
+        pub handler: HandlerAction,
+        pub personality: Pers,
+        pub thrower_x19_expr: bool,
+    }
+
+    impl Default for Spec {
+        fn default() -> Self {
+            Spec {
+                native: false,
+                handler: HandlerAction::CatchAll,
+                personality: Pers::Gxx,
+                thrower_x19_expr: false,
+            }
+        }
+    }
+
+    pub struct Scenario {
+        pub exc: u64,
+        pub marker: u64,
+        pub initial: UnwindRegs,
+    }
+
+    fn uleb(out: &mut Vec<u8>, mut v: u64) {
+        loop {
+            let mut b = (v & 0x7F) as u8;
+            v >>= 7;
+            if v != 0 {
+                b |= 0x80;
+            }
+            out.push(b);
+            if v == 0 {
+                break;
+            }
+        }
+    }
+    fn uleb_len(mut v: u64) -> usize {
+        let mut n = 1;
+        while v >= 0x80 {
+            v >>= 7;
+            n += 1;
+        }
+        n
+    }
+    fn sleb_bytes(v: i64) -> Vec<u8> {
+        let mut out = Vec::new();
+        let mut x = v;
+        loop {
+            let mut b = (x & 0x7F) as u8;
+            x >>= 7;
+            let done = (x == 0 && b & 0x40 == 0) || (x == -1 && b & 0x40 != 0);
+            if !done {
+                b |= 0x80;
+            }
+            out.push(b);
+            if done {
+                break;
+            }
+        }
+        out
+    }
+
+    fn make_typeinfo(image: &mut LoadedImage, name: &str) -> u64 {
+        let ti = image.host_malloc(16);
+        let name_cell = image.host_malloc(name.len() as u64 + 1);
+        let mut bytes = name.as_bytes().to_vec();
+        bytes.push(0);
+        image
+            .memory
+            .write_bytes(name_cell, &bytes)
+            .expect("ti name");
+        image.memory.write_u64(ti, 0).expect("ti vtable dummy");
+        image
+            .memory
+            .write_u64(ti + 8, name_cell)
+            .expect("ti name ptr");
+        ti
+    }
+
+    fn lsda_cleanup() -> Vec<u8> {
+        // lpEnc omit, ttypeEnc omit, csEnc uleb128, csLen=4,
+        // callsite {start 0, len 0x20, pad 0x40, action 0 (cleanup)}.
+        vec![0xFF, 0xFF, 0x01, 0x04, 0x00, 0x20, 0x40, 0x00]
+    }
+
+    fn lsda_handler(action: HandlerAction, catch_ti: u64) -> Vec<u8> {
+        // lpEnc omit (0xFF), ttypeEnc absptr (0x04), ttypeOff uleb,
+        // csEnc uleb128 (0x01), csLen uleb, callsite {0, 0x30, 0x60, 1},
+        // one action record, one 8-byte type-table entry (index 1).
+        let mut action_rec: Vec<u8> = Vec::new();
+        match action {
+            HandlerAction::CatchAll
+            | HandlerAction::TypedName(_)
+            | HandlerAction::TypedSameObject => {
+                action_rec.extend(sleb_bytes(1));
+            }
+            HandlerAction::ExcSpec => action_rec.extend(sleb_bytes(-1)),
+        }
+        action_rec.extend(sleb_bytes(0));
+        let callsite: Vec<u8> = vec![0x00, 0x30, 0x60, 0x01];
+        let cs_len = callsite.len();
+        let off_len = 1usize;
+        let total = 2 + off_len + 1 + uleb_len(cs_len as u64) + cs_len + action_rec.len() + 8;
+        let class_info_off = 2 + off_len;
+        let ttype_off = (total - class_info_off) as u64;
+        assert_eq!(uleb_len(ttype_off), off_len, "fixture layout assumption");
+        let mut b: Vec<u8> = vec![0xFF, 0x04];
+        uleb(&mut b, ttype_off);
+        b.push(0x01);
+        uleb(&mut b, cs_len as u64);
+        b.extend_from_slice(&callsite);
+        b.extend_from_slice(&action_rec);
+        let entry_val = match action {
+            HandlerAction::CatchAll | HandlerAction::ExcSpec => 0,
+            _ => catch_ti,
+        };
+        b.extend_from_slice(&entry_val.to_le_bytes());
+        debug_assert_eq!(b.len(), total);
+        b
+    }
+
+    fn cfi_bytes(save_x19_expr: bool) -> Vec<u8> {
+        // def_cfa_offset 16; offset x29,2; offset x30,1; [x19]; advance 32.
+        let mut c: Vec<u8> = vec![0x0E, 16, 0x80 | 29, 2, 0x80 | 30, 1];
+        if save_x19_expr {
+            // DW_CFA_expression x19: DW_OP_call_frame_cfa; lit24; minus
+            c.extend_from_slice(&[0x10, 19, 3, 0x9C, 0x30 + 24, 0x1C]);
+        } else {
+            c.extend_from_slice(&[0x80 | 19, 3]);
+        }
+        c.extend_from_slice(&[0x02, 32]);
+        c
+    }
+
+    fn build_blob(
+        got_va: u64,
+        pers: Pers,
+        thrower_x19_expr: bool,
+        clean_lsda: u64,
+        handler_lsda: u64,
+    ) -> Vec<u8> {
+        let mut blob: Vec<u8> = Vec::new();
+        // ---- CIE at offset 0 ----
+        let mut payload: Vec<u8> = Vec::new();
+        payload.extend_from_slice(&0i32.to_le_bytes()); // CIE id
+        payload.push(1); // version
+        let aug: &[u8] = match pers {
+            Pers::None => b"zLR\0",
+            _ => b"zPLR\0",
+        };
+        payload.extend_from_slice(aug);
+        uleb(&mut payload, 1); // code_align
+        payload.extend(sleb_bytes(-8)); // data_align
+        uleb(&mut payload, 30); // return register x30
+        uleb(
+            &mut payload,
+            match pers {
+                Pers::None => 2,
+                _ => 7,
+            },
+        ); // auglen
+        if pers != Pers::None {
+            payload.push(0x9B); // pers_enc: indirect|pcrel|sdata4
+            let field_off = 4 + payload.len() as u64; // +4 length field
+            let raw = got_va as i64 - (BLOB_VA + field_off) as i64;
+            payload.extend_from_slice(&(raw as i32).to_le_bytes());
+        }
+        payload.push(0x1B); // lsda_enc: pcrel|sdata4
+        payload.push(0x1B); // fde_enc: pcrel|sdata4
+        blob.extend_from_slice(&(payload.len() as u32).to_le_bytes());
+        blob.extend_from_slice(&payload);
+
+        // ---- FDEs ----
+        fn fde(blob: &mut Vec<u8>, func_va: u64, size: u32, lsda_va: Option<u64>, cfi: &[u8]) {
+            let entry_off = blob.len() as u64;
+            let mut body: Vec<u8> = Vec::new();
+            // Mach-O convention: CIE_pointer is the positive
+            // backward distance from this field to the CIE at 0.
+            let cie_ptr: i32 = (entry_off + 4) as i32;
+            body.extend_from_slice(&cie_ptr.to_le_bytes());
+            let init_field_off = entry_off + 4 + body.len() as u64;
+            let raw_init = func_va as i64 - (BLOB_VA + init_field_off) as i64;
+            body.extend_from_slice(&(raw_init as i32).to_le_bytes());
+            body.extend_from_slice(&size.to_le_bytes());
+            if let Some(lva) = lsda_va {
+                uleb(&mut body, 4); // augmentation length
+                let field_off = entry_off + 4 + body.len() as u64;
+                let raw = lva as i64 - (BLOB_VA + field_off) as i64;
+                body.extend_from_slice(&(raw as i32).to_le_bytes());
+            } else {
+                uleb(&mut body, 0);
+            }
+            body.extend_from_slice(cfi);
+            blob.extend_from_slice(&(body.len() as u32).to_le_bytes());
+            blob.extend_from_slice(&body);
+        }
+        fde(&mut blob, F_THROW, 0x20, None, &cfi_bytes(thrower_x19_expr));
+        fde(
+            &mut blob,
+            F_CLEAN,
+            0x80,
+            Some(clean_lsda),
+            &cfi_bytes(false),
+        );
+        fde(
+            &mut blob,
+            F_HANDLER,
+            0x80,
+            Some(handler_lsda),
+            &cfi_bytes(false),
+        );
+        blob
+    }
+
+    fn branch_to(pc: u64, target: u64, link: bool) -> u32 {
+        synth::branch(link, ((target as i64 - pc as i64) / 4) as i32)
+    }
+
+    fn write_words(image: &mut LoadedImage, va: u64, words: &[u32]) {
+        let off = (va - image.memory.base) as usize;
+        for (i, w) in words.iter().enumerate() {
+            image.memory.data[off + i * 4..off + i * 4 + 4].copy_from_slice(&w.to_le_bytes());
+        }
+    }
+
+    pub fn build(spec: &Spec) -> (LoadedImage, Scenario) {
+        let macho = MachO::parse(synth_macho(&[synth::ret()]), "synth").expect("synth macho");
+        let mut image = crate::loader::load_images(&macho, "synth", &[]).expect("load synth");
+
+        let tramp_raise = image.test_install_trampoline("__Unwind_RaiseException");
+        let tramp_resume = image.test_install_trampoline("__Unwind_Resume");
+        let tramp_pers = match spec.personality {
+            Pers::Gxx => image.test_install_trampoline("___gxx_personality_v0"),
+            Pers::Guest => image.test_install_trampoline("__test_guest_personality"),
+            Pers::None => 0,
+        };
+        let marker = image.host_malloc(64);
+        let got = image.host_malloc(8);
+        image.memory.write_u64(got, tramp_pers).expect("got");
+
+        // Exception object (LP64 __cxa_exception: header exc = base+96).
+        let exc_base = image.host_malloc(256);
+        let exc = exc_base + 96;
+        let class = if spec.native {
+            CPP_CLASS
+        } else {
+            FOREIGN_CLASS
+        };
+        image.memory.write_u64(exc, class).expect("exc class");
+        let thrown_ti = if spec.native {
+            let ti = make_typeinfo(&mut image, "i");
+            image.memory.write_u64(exc - 80, ti).expect("exceptionType");
+            ti
+        } else {
+            0
+        };
+        let catch_ti = match spec.handler {
+            HandlerAction::TypedName(name) => make_typeinfo(&mut image, name),
+            HandlerAction::TypedSameObject => thrown_ti,
+            _ => 0,
+        };
+
+        let clean_lsda = image.host_malloc(64);
+        image
+            .memory
+            .write_bytes(clean_lsda, &lsda_cleanup())
+            .expect("clean lsda");
+        let handler_lsda = image.host_malloc(64);
+        image
+            .memory
+            .write_bytes(handler_lsda, &lsda_handler(spec.handler, catch_ti))
+            .expect("handler lsda");
+
+        let blob = build_blob(
+            got,
+            spec.personality,
+            spec.thrower_x19_expr,
+            clean_lsda,
+            handler_lsda,
+        );
+        image.eh.add_image(blob, BLOB_VA, BASE);
+
+        // Executable pages for the three fixture functions.
+        image
+            .memory
+            .set_range_prot(F_THROW, BASE + 0x2000, PROT_R | PROT_X | PROT_W, true);
+        image
+            .memory
+            .set_range_max(F_THROW, BASE + 0x2000, PROT_R | PROT_X);
+
+        // Guest code.
+        write_words(
+            &mut image,
+            F_THROW,
+            &[
+                branch_to(F_THROW, tramp_raise, false),
+                0xD503_201F,                    // nop
+                synth::movz(true, 0xE05, 0, 0), // URC_END_OF_STACK observation
+                synth::movz(true, 0, 0, 30),    // lr = 0 so the ret below ends the run
+                synth::ret(),
+            ],
+        );
+        write_words(
+            &mut image,
+            CLEAN_PAD,
+            &[
+                synth::ldst_unsigned(3, 0, 0, 28, 1),  // str x1,[x28]
+                synth::ldst_unsigned(3, 0, 1, 28, 19), // str x19,[x28,#8]
+                synth::ldst_unsigned(3, 0, 2, 28, 0),  // str x0,[x28,#16]
+                synth::ldst_unsigned(3, 1, 3, 28, 6),  // ldr x6,[x28,#24]
+                synth::add_sub_imm(true, false, false, 1, false, 6, 6),
+                synth::ldst_unsigned(3, 0, 3, 28, 6), // str x6,[x28,#24]
+                branch_to(CLEAN_PAD + 24, tramp_resume, true),
+                synth::ret(),
+            ],
+        );
+        write_words(
+            &mut image,
+            HANDLER_PAD,
+            &[
+                synth::ldst_unsigned(3, 0, 4, 28, 1), // str x1,[x28,#32]
+                synth::ldst_unsigned(3, 0, 5, 28, 0), // str x0,[x28,#40]
+                synth::ldst_unsigned(3, 1, 3, 28, 6),
+                synth::add_sub_imm(true, false, false, 1, false, 6, 6),
+                synth::ldst_unsigned(3, 0, 3, 28, 6),
+                synth::movz(true, MARKER_RETVAL as u16, 0, 0),
+                // At pad install x30 holds the return address INTO
+                // the handler; zero it so the ret ends the run.
+                synth::movz(true, 0, 0, 30),
+                synth::ret(),
+            ],
+        );
+
+        // Stack frames (fp-based) preset in guest memory.
+        let fp_t = image.memory.stack_top() - 0x1000;
+        let fp_c = fp_t + 16;
+        let fp_h = fp_t + 32;
+        let w = |image: &mut LoadedImage, va: u64, v: u64| {
+            image.memory.write_u64(va, v).expect("preset stack");
+        };
+        w(&mut image, fp_t - 8, X19_SENTINEL);
+        w(&mut image, fp_t, fp_c);
+        w(&mut image, fp_t + 8, F_CLEAN + 0x10);
+        w(&mut image, fp_c, fp_h);
+        w(&mut image, fp_c + 8, F_HANDLER + 0x18);
+        w(&mut image, fp_h, 0);
+        w(&mut image, fp_h + 8, 0);
+
+        let mut gpr = [0u64; 31];
+        gpr[0] = exc;
+        gpr[19] = 0xBAD;
+        gpr[28] = marker;
+        gpr[29] = fp_t;
+        gpr[30] = F_THROW + 8;
+        let initial = UnwindRegs {
+            gpr,
+            sp: fp_t,
+            pc: F_THROW + 8,
+        };
+        (
+            image,
+            Scenario {
+                exc,
+                marker,
+                initial,
+            },
+        )
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::synthetic::{
+        CLEAN_PAD, F_CLEAN, F_THROW, HANDLER_PAD, HandlerAction, Pers, Spec, X19_SENTINEL, build,
+    };
+    use super::{URC_END_OF_STACK, UnwindOutcome, UnwindRegs};
+
+    #[test]
+    fn cie_pointer_signed_parse_regression() {
+        // Regression: FDE->CIE resolution must work under the
+        // Mach-O positive-backward-distance CIE_pointer convention
+        // (fixture) - and the parser also accepts the DWARF signed
+        // form. All three fixture FDEs must index. (The checkpoint
+        // parser's actual real-binary failure was elsewhere:
+        // DW_EH_PE_indirect was never decoded, so personalities
+        // resolved to Guest and every frame stayed transparent -
+        // see real_stremio_eh_frame_indexes_thousands_of_fdes.)
+        let (image, _sc) = build(&Spec::default());
+        assert_eq!(image.eh.images[0].fdes.len(), 3, "all FDEs parsed");
+        assert_eq!(image.eh.images[0].cies.len(), 1);
+        assert!(image.eh.find_fde(F_THROW + 4).is_some());
+        assert!(image.eh.find_fde(F_CLEAN + 0x2).is_some());
+        assert!(image.eh.find_fde(HANDLER_PAD).is_some());
+        assert!(image.eh.find_fde(super::synthetic::BASE + 0x9000).is_none());
+    }
+
+    #[test]
+    fn raise_installs_cleanup_then_resume_installs_catchall() {
+        let (mut image, sc) = build(&Spec::default());
+        let fp_t = sc.initial.sp;
+        let mut regs: UnwindRegs = sc.initial;
+        let out = image.unwind_raise(&mut regs, sc.exc);
+        assert_eq!(out, UnwindOutcome::Installed);
+        // Cleanup phase installs the clean frame's pad first.
+        assert_eq!(regs.pc, CLEAN_PAD);
+        assert_eq!(regs.gpr[0], sc.exc, "x0 = exception object");
+        assert_eq!(regs.gpr[1], 0, "x1 = ttype 0 for cleanup");
+        assert_eq!(regs.gpr[19], X19_SENTINEL, "x19 restored by thrower CFI");
+        assert_eq!(regs.gpr[28], sc.marker);
+        assert_eq!(regs.sp, fp_t + 16);
+        assert_eq!(regs.gpr[29], fp_t + 16);
+        assert_eq!(regs.gpr[30], F_CLEAN + 0x10);
+        // Phase 1 recorded the handler frame SP in private_2.
+        assert_eq!(
+            image.memory.read_u64(sc.exc + 24).expect("private_2"),
+            fp_t + 32,
+            "handler SP recorded by search phase"
+        );
+        // Landing pad ran (simulated) and calls _Unwind_Resume:
+        // PC = return into the pad after the bl at CLEAN_PAD+24.
+        regs.pc = CLEAN_PAD + 28;
+        let out2 = image.unwind_resume(&mut regs, sc.exc);
+        assert_eq!(out2, UnwindOutcome::Installed);
+        assert_eq!(regs.pc, HANDLER_PAD);
+        assert_eq!(regs.gpr[0], sc.exc);
+        assert_eq!(regs.gpr[1], 1, "x1 = catch-all ttype index");
+        assert_eq!(regs.sp, fp_t + 32);
+    }
+
+    #[test]
+    fn native_typed_catch_matches_by_name_and_identity() {
+        for handler in [
+            HandlerAction::TypedName("i"),
+            HandlerAction::TypedSameObject,
+        ] {
+            let spec = Spec {
+                native: true,
+                handler,
+                ..Spec::default()
+            };
+            let (mut image, sc) = build(&spec);
+            let mut regs = sc.initial;
+            assert_eq!(
+                image.unwind_raise(&mut regs, sc.exc),
+                UnwindOutcome::Installed,
+                "cleanup installs first for {handler:?}"
+            );
+            assert_eq!(regs.pc, CLEAN_PAD);
+            regs.pc = CLEAN_PAD + 28;
+            assert_eq!(
+                image.unwind_resume(&mut regs, sc.exc),
+                UnwindOutcome::Installed
+            );
+            assert_eq!(
+                regs.pc, HANDLER_PAD,
+                "typed handler reached for {handler:?}"
+            );
+            assert_eq!(regs.gpr[1], 1, "ttype index of the typed catch");
+        }
+    }
+
+    #[test]
+    fn typed_mismatch_and_foreign_typed_end_of_stack() {
+        // Native thrown "i" vs catch "c": no match, search exhausts.
+        let spec = Spec {
+            native: true,
+            handler: HandlerAction::TypedName("c"),
+            ..Spec::default()
+        };
+        let (mut image, sc) = build(&spec);
+        let mut regs = sc.initial;
+        assert_eq!(
+            image.unwind_raise(&mut regs, sc.exc),
+            UnwindOutcome::EndOfStack(URC_END_OF_STACK)
+        );
+        assert_eq!(regs, sc.initial, "regs untouched when phase 1 exhausts");
+        assert_eq!(
+            image.memory.read_u64(sc.exc + 24).unwrap(),
+            0,
+            "private_2 unset"
+        );
+        // Foreign exception: typed catches never match, even with
+        // the same type name present in the LSDA.
+        let spec = Spec {
+            native: false,
+            handler: HandlerAction::TypedName("i"),
+            ..Spec::default()
+        };
+        let (mut image, sc) = build(&spec);
+        let mut regs = sc.initial;
+        assert_eq!(
+            image.unwind_raise(&mut regs, sc.exc),
+            UnwindOutcome::EndOfStack(URC_END_OF_STACK)
+        );
+    }
+
+    #[test]
+    fn exc_spec_stops_foreign_search() {
+        let spec = Spec {
+            handler: HandlerAction::ExcSpec,
+            ..Spec::default()
+        };
+        let (mut image, sc) = build(&spec);
+        let mut regs = sc.initial;
+        assert_eq!(
+            image.unwind_raise(&mut regs, sc.exc),
+            UnwindOutcome::Installed
+        );
+        assert_eq!(regs.pc, CLEAN_PAD, "cleanup still runs first");
+        regs.pc = CLEAN_PAD + 28;
+        assert_eq!(
+            image.unwind_resume(&mut regs, sc.exc),
+            UnwindOutcome::Installed
+        );
+        assert_eq!(regs.pc, HANDLER_PAD);
+        assert_eq!(regs.gpr[1], (-1i64) as u64, "exception-spec ttype index -1");
+    }
+
+    #[test]
+    fn guest_and_missing_personality_are_transparent() {
+        // Documented limitations pinned: guest-defined personalities
+        // are not called (frame transparent even with a catch-all
+        // LSDA), and frames without a personality are transparent.
+        for personality in [Pers::Guest, Pers::None] {
+            let spec = Spec {
+                personality,
+                ..Spec::default()
+            };
+            let (mut image, sc) = build(&spec);
+            let mut regs = sc.initial;
+            assert_eq!(
+                image.unwind_raise(&mut regs, sc.exc),
+                UnwindOutcome::EndOfStack(URC_END_OF_STACK),
+                "personality {personality:?} must stay transparent"
+            );
+        }
+    }
+
+    #[test]
+    fn forced_unwind_resume_is_fatal() {
+        let (mut image, sc) = build(&Spec::default());
+        let mut regs = sc.initial;
+        assert_eq!(
+            image.unwind_raise(&mut regs, sc.exc),
+            UnwindOutcome::Installed
+        );
+        image
+            .memory
+            .write_u64(sc.exc + 16, 1)
+            .expect("set private_1");
+        regs.pc = CLEAN_PAD + 28;
+        assert_eq!(
+            image.unwind_resume(&mut regs, sc.exc),
+            UnwindOutcome::FatalAbort
+        );
+    }
+
+    #[test]
+    fn cfi_expression_rule_restores_register() {
+        // Thrower saves x19 via DW_CFA_expression
+        // (DW_OP_call_frame_cfa; lit24; minus) instead of offset.
+        let spec = Spec {
+            thrower_x19_expr: true,
+            ..Spec::default()
+        };
+        let (mut image, sc) = build(&spec);
+        let mut regs = sc.initial;
+        assert_eq!(
+            image.unwind_raise(&mut regs, sc.exc),
+            UnwindOutcome::Installed
+        );
+        assert_eq!(regs.pc, CLEAN_PAD);
+        assert_eq!(
+            regs.gpr[19], X19_SENTINEL,
+            "x19 restored via CFI expression"
+        );
+    }
+
+    #[test]
+    fn real_stremio_eh_frame_indexes_thousands_of_fdes() {
+        // Real-binary regression (sample IPA is tracked in git):
+        // the parser + signed CIE-pointer + indirect-pers fixes must
+        // index the shipped __eh_frame (9105 FDEs / 208 CIEs in the
+        // main binary at last count) - not silently drop them.
+        use crate::macho::MachO;
+        let ipa = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../samples/Stremio-2.1.4-29-plain.ipa");
+        let pkg = crate::package::load_package(ipa.to_str().expect("ipa path utf8"))
+            .expect("load sample package");
+        let macho = MachO::parse(pkg.executable_bytes.clone(), &pkg.executable)
+            .expect("parse sample macho");
+        let (seg, sect) = macho
+            .segments
+            .iter()
+            .flat_map(|s| s.sections.iter().map(move |sec| (s, sec)))
+            .find(|(_, sec)| sec.name == "__eh_frame" && sec.size > 0)
+            .expect("__eh_frame section present");
+        let file_off = (seg.fileoff + (sect.addr - seg.vmaddr)) as usize;
+        let bytes = macho
+            .data
+            .get(file_off..file_off + sect.size as usize)
+            .expect("__eh_frame bytes in file")
+            .to_vec();
+        let mut idx = super::EhIndex::default();
+        idx.add_image(bytes, sect.addr, macho.image_base);
+        let img = &idx.images[0];
+        assert!(
+            img.fdes.len() > 1000,
+            "real __eh_frame must index thousands of FDEs, got {}",
+            img.fdes.len()
+        );
+        assert!(
+            img.cies.len() > 100,
+            "real CIE count, got {}",
+            img.cies.len()
+        );
+        assert!(
+            img.cies.iter().any(|c| c.pers.is_some_and(|(_v, ind)| ind)),
+            "real CIEs use indirect personality pointers (0x9B)"
+        );
+    }
+
+    #[test]
+    fn raise_with_unknown_pc_is_end_of_stack() {
+        let (mut image, sc) = build(&Spec::default());
+        let mut regs = sc.initial;
+        regs.pc = 0xDEAD_0000;
+        assert_eq!(
+            image.unwind_raise(&mut regs, sc.exc),
+            UnwindOutcome::EndOfStack(URC_END_OF_STACK)
+        );
     }
 }

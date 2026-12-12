@@ -2873,7 +2873,13 @@ impl LoadedImage {
     #[cfg(test)]
     pub(crate) fn test_install_trampoline(&mut self, symbol: &str) -> u64 {
         let (lo, hi) = self.island_range;
-        let pc = if hi > lo { lo } else { lo.max(1) };
+        // Allocate successive distinct 16-byte slots so one image
+        // can carry several synthetic trampolines at once (Cycle
+        // 22 unwinder fixtures need raise/resume/personality).
+        let mut pc = if hi > lo { lo } else { lo.max(1) };
+        while self.trampoline_symbols.contains_key(&pc) {
+            pc += 16;
+        }
         if self.island_range.1 <= pc {
             self.island_range.1 = pc + 0x1000;
         }

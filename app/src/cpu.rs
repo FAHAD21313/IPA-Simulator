@@ -6764,4 +6764,97 @@ mod tests {
             "fetch from non-X page faults"
         );
     }
+
+    /// Runs one synthetic unwind scenario in the interpreter.
+    /// Returns (final x0, exc ptr, marker cells in offset order
+    /// [clean_ttype, clean_x19, clean_exc, seq, handler_ttype, handler_exc]).
+    fn interp_unwind_run(spec: &crate::loader::unwind::synthetic::Spec) -> (u64, u64, [u64; 6]) {
+        use crate::loader::unwind::synthetic::{
+            F_THROW, M_CLEAN_EXC, M_CLEAN_TTYPE, M_CLEAN_X19, M_HANDLER_EXC, M_HANDLER_TTYPE,
+            M_SEQ, build,
+        };
+        let (image, sc) = build(spec);
+        let exc = sc.exc;
+        let marker = sc.marker;
+        let mut interp = Interpreter::new(image, F_THROW, None);
+        interp.x = sc.initial.gpr;
+        interp.sp = sc.initial.sp;
+        let out = interp.run_trace(10000);
+        // Clean end for these fixtures is `ret` to the sentinel
+        // lr=0, which the interpreter reports as a fetch fault at
+        // pc 0 (existing convention for main-return in run_trace).
+        assert_eq!(
+            out.stop_reason,
+            TraceStop::MemoryFault,
+            "clean ret-to-sentinel end"
+        );
+        let err = out.error.expect("fault error");
+        assert!(
+            format!("{err}").contains("memory fault at pc 0x0"),
+            "fault must be the pc==0 sentinel fetch, got {err}"
+        );
+        let rd = |off: usize| {
+            interp
+                .image
+                .memory
+                .read_u64(marker + off as u64)
+                .expect("marker cell")
+        };
+        (
+            interp.x[0],
+            exc,
+            [
+                rd(M_CLEAN_TTYPE),
+                rd(M_CLEAN_X19),
+                rd(M_CLEAN_EXC),
+                rd(M_SEQ),
+                rd(M_HANDLER_TTYPE),
+                rd(M_HANDLER_EXC),
+            ],
+        )
+    }
+
+    #[test]
+    fn interpreter_unwind_cleanup_then_catchall_cycle22() {
+        use crate::loader::unwind::synthetic::{MARKER_RETVAL, Spec, X19_SENTINEL};
+        let (x0, exc, m) = interp_unwind_run(&Spec::default());
+        assert_eq!(x0, MARKER_RETVAL, "handler pad ran and returned 42");
+        assert_eq!(m[0], 0, "cleanup pad saw ttype 0");
+        assert_eq!(m[1], X19_SENTINEL, "x19 restored by CFI into cleanup pad");
+        assert_eq!(m[2], exc, "cleanup pad saw the exception object");
+        assert_eq!(m[3], 2, "cleanup ran before handler (sequence counter)");
+        assert_eq!(m[4], 1, "handler saw catch-all ttype 1");
+        assert_eq!(m[5], exc, "handler saw the exception object");
+    }
+
+    #[test]
+    fn interpreter_unwind_native_typed_match_cycle22() {
+        use crate::loader::unwind::synthetic::{HandlerAction, MARKER_RETVAL, Spec};
+        let spec = Spec {
+            native: true,
+            handler: HandlerAction::TypedName("i"),
+            ..Spec::default()
+        };
+        let (x0, _exc, m) = interp_unwind_run(&spec);
+        assert_eq!(x0, MARKER_RETVAL);
+        assert_eq!(m[4], 1, "typed handler ttype index");
+        assert_eq!(m[3], 2, "cleanup before typed handler");
+    }
+
+    #[test]
+    fn interpreter_unwind_typed_mismatch_returns_end_of_stack_cycle22() {
+        use crate::loader::unwind::synthetic::{HandlerAction, Spec};
+        let spec = Spec {
+            native: true,
+            handler: HandlerAction::TypedName("c"),
+            ..Spec::default()
+        };
+        let (x0, _exc, m) = interp_unwind_run(&spec);
+        assert_eq!(
+            x0, 0xE05,
+            "RaiseException returned URC_END_OF_STACK to thrower"
+        );
+        assert_eq!(m[3], 0, "no cleanup/handler pad ran when search exhausts");
+        assert_eq!(m[4], 0, "handler pad never ran");
+    }
 }

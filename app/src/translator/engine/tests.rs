@@ -2788,3 +2788,95 @@ fn engine_smc_patch_cycle21_1() {
     );
     assert_eq!(st.x[0], 500, "patched add #5 must run every iteration");
 }
+
+// ---- Cycle 22 synthetic unwinder fixtures (both backends) ----
+
+/// Runs one synthetic unwind scenario to completion in the engine.
+/// Returns (final x0, exc ptr, marker cells in offset order
+/// [clean_ttype, clean_x19, clean_exc, seq, handler_ttype, handler_exc]).
+fn engine_unwind_run(spec: &crate::loader::unwind::synthetic::Spec) -> (u64, u64, [u64; 6]) {
+    use crate::loader::unwind::synthetic::{
+        F_THROW, M_CLEAN_EXC, M_CLEAN_TTYPE, M_CLEAN_X19, M_HANDLER_EXC, M_HANDLER_TTYPE, M_SEQ,
+        build,
+    };
+    let (image, sc) = build(spec);
+    let exc = sc.exc;
+    let marker = sc.marker;
+    let mut engine = DynEngine::new(image).expect("engine");
+    let mut st = GuestState {
+        x: sc.initial.gpr,
+        sp: sc.initial.sp,
+        ..GuestState::default()
+    };
+    let outcome = engine.run(F_THROW, &mut st);
+    assert!(
+        matches!(outcome, EngineOutcome::MainReturned),
+        "unwind run outcome {outcome} x0={:#x}",
+        st.x[0]
+    );
+    assert_eq!(engine.stats.fallback_count, 0);
+    let rd = |off: usize| {
+        engine
+            .ctx()
+            .image
+            .memory
+            .read_u64(marker + off as u64)
+            .expect("marker cell")
+    };
+    (
+        st.x[0],
+        exc,
+        [
+            rd(M_CLEAN_TTYPE),
+            rd(M_CLEAN_X19),
+            rd(M_CLEAN_EXC),
+            rd(M_SEQ),
+            rd(M_HANDLER_TTYPE),
+            rd(M_HANDLER_EXC),
+        ],
+    )
+}
+
+#[test]
+fn engine_unwind_cleanup_then_catchall_cycle22() {
+    use crate::loader::unwind::synthetic::{MARKER_RETVAL, Spec, X19_SENTINEL};
+    let (x0, exc, m) = engine_unwind_run(&Spec::default());
+    assert_eq!(x0, MARKER_RETVAL, "handler pad ran and returned 42");
+    assert_eq!(m[0], 0, "cleanup pad saw ttype 0");
+    assert_eq!(m[1], X19_SENTINEL, "x19 restored by CFI into cleanup pad");
+    assert_eq!(m[2], exc, "cleanup pad saw the exception object");
+    assert_eq!(m[3], 2, "cleanup ran before handler (sequence counter)");
+    assert_eq!(m[4], 1, "handler saw catch-all ttype 1");
+    assert_eq!(m[5], exc, "handler saw the exception object");
+}
+
+#[test]
+fn engine_unwind_native_typed_match_cycle22() {
+    use crate::loader::unwind::synthetic::{HandlerAction, MARKER_RETVAL, Spec};
+    let spec = Spec {
+        native: true,
+        handler: HandlerAction::TypedName("i"),
+        ..Spec::default()
+    };
+    let (x0, _exc, m) = engine_unwind_run(&spec);
+    assert_eq!(x0, MARKER_RETVAL);
+    assert_eq!(m[4], 1, "typed handler ttype index");
+    assert_eq!(m[3], 2, "cleanup before typed handler");
+}
+
+#[test]
+fn engine_unwind_typed_mismatch_returns_end_of_stack_cycle22() {
+    use crate::loader::unwind::synthetic::{HandlerAction, Spec};
+    let spec = Spec {
+        native: true,
+        handler: HandlerAction::TypedName("c"),
+        ..Spec::default()
+    };
+    let (x0, _exc, m) = engine_unwind_run(&spec);
+    assert_eq!(
+        x0, 0xE05,
+        "RaiseException returned URC_END_OF_STACK to thrower"
+    );
+    assert_eq!(m[3], 0, "no cleanup/handler pad ran when search exhausts");
+    assert_eq!(m[4], 0, "handler pad never ran");
+}
