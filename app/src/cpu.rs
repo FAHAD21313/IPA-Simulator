@@ -1810,14 +1810,15 @@ impl Interpreter {
                     ) && !scalar;
                     let mut fout: u128 = 0;
                     if pairwise_fp {
+                        // Every destination lane: 0..half from Rn
+                        // pairs, half..lanes from Rm pairs (a/b are
+                        // register snapshots, so aliasing is safe;
+                        // fout starts at 0, zeroing the upper half
+                        // of 64-bit forms).
                         let lanes = width_bits / fesize;
                         let half = lanes / 2;
-                        for i in 0..half {
-                            let (src, idx) = if q && i >= half / 2 {
-                                (b, i - half / 2)
-                            } else {
-                                (a, i)
-                            };
+                        for i in 0..lanes {
+                            let (src, idx) = if i < half { (a, i) } else { (b, i - half) };
                             let x = flane(src, 2 * idx);
                             let y = flane(src, 2 * idx + 1);
                             let r = match (opcode, variant) {
@@ -1875,6 +1876,10 @@ impl Interpreter {
                             (0b11000, false, _) => fp_min(x, y, true),
                             (0b11010, false, 0) => x + y,
                             (0b11010, false, _) => x - y,
+                            // Scalar FADDP (variant 0; vector form goes
+                            // through pairwise_fp above): plain add.
+                            (0b11010, true, 0) => x + y,
+                            // FABD (variant 1).
                             (0b11010, true, _) => (x - y).abs(),
                             (0b11011, false, _) => x * y,
                             (0b11011, true, _) => x * y,
@@ -1907,11 +1912,15 @@ impl Interpreter {
                 let pairwise =
                     matches!((opcode, u), (0b10111, _) | (0b10100, _) | (0b10101, _)) && !scalar;
                 if pairwise {
+                    // ADDP/SMAXP/SMINP vector: lanes 0..half from Rn
+                    // pairs, half..lanes from Rm pairs (snapshots
+                    // a/b make aliasing safe; out=0 zeroes the upper
+                    // half of 64-bit forms).
                     let half = lanes / 2;
                     let mut out: u128 = 0;
-                    for i in 0..half {
-                        let s = if q && i >= half / 2 { b } else { a };
-                        let idx = if q && i >= half / 2 { i - half / 2 } else { i };
+                    for i in 0..lanes {
+                        let s = if i < half { a } else { b };
+                        let idx = if i < half { i } else { i - half };
                         let x = lane(s, 2 * idx);
                         let y = lane(s, 2 * idx + 1);
                         let r: u64 = match opcode {
@@ -5942,5 +5951,112 @@ mod tests {
             0,
             "IOE suppresses IOC"
         );
+    }
+
+    #[test]
+    fn fp_int_pairwise_all_lanes_cycle20_1() {
+        use crate::arm64::synth;
+        use crate::macho::MachO;
+        fn fp3(
+            q: bool,
+            u: bool,
+            scalar: bool,
+            size: u32,
+            opcode: u32,
+            rm: u32,
+            rn: u32,
+            rd: u32,
+        ) -> u32 {
+            (u32::from(q) << 30)
+                | (u32::from(u) << 29)
+                | (if scalar { 0b11110 } else { 0b01110 } << 24)
+                | (size << 22)
+                | (1 << 21)
+                | (rm << 16)
+                | (opcode << 11)
+                | (1 << 10)
+                | (rn << 5)
+                | rd
+        }
+        fn run_words(w: Vec<u32>, preset: &dyn Fn(&mut Interpreter)) -> Interpreter {
+            let macho =
+                MachO::parse(crate::translator::bench::synth_macho(&w), "synth").expect("synth");
+            let entry = macho.entry_point();
+            let image = crate::loader::load_images(&macho, "synth", &[]).expect("load synth");
+            let mut interp = Interpreter::new(image, entry, None);
+            preset(&mut interp);
+            let _ = interp.run_trace(10000);
+            interp
+        }
+        let pack_s = |a: [f32; 4]| -> u128 {
+            let mut v = 0u128;
+            for (i, x) in a.iter().enumerate() {
+                v |= u128::from(x.to_bits()) << (32 * i);
+            }
+            v
+        };
+        // Reviewer example FADDP.4S [1,2,3,4]+[10,20,30,40] = [3,7,30,70], Rd==Rm.
+        let i = run_words(
+            vec![fp3(true, true, false, 0, 0b11010, 1, 0, 1), synth::ret()],
+            &|it: &mut Interpreter| {
+                it.vec_regs[0] = pack_s([1.0, 2.0, 3.0, 4.0]);
+                it.vec_regs[1] = pack_s([10.0, 20.0, 30.0, 40.0]);
+            },
+        );
+        assert_eq!(
+            i.vec_regs[1],
+            pack_s([3.0, 7.0, 30.0, 70.0]),
+            "faddp.4s Rd==Rm"
+        );
+        assert_eq!(i.vec_regs[0], pack_s([1.0, 2.0, 3.0, 4.0]), "Rn unchanged");
+        // FADDP.2S upper zeroed.
+        let i = run_words(
+            vec![fp3(false, true, false, 0, 0b11010, 1, 0, 2), synth::ret()],
+            &|it: &mut Interpreter| {
+                it.vec_regs[0] = pack_s([1.0, 2.0, 99.0, 99.0]);
+                it.vec_regs[1] = pack_s([10.0, 20.0, 99.0, 99.0]);
+                it.vec_regs[2] = u128::MAX;
+            },
+        );
+        assert_eq!(i.vec_regs[2] >> 64, 0, "faddp.2s upper zeroed");
+        assert_eq!(f32::from_bits(i.vec_regs[2] as u32), 3.0);
+        assert_eq!(f32::from_bits((i.vec_regs[2] >> 32) as u32), 30.0);
+        // FMINP.4S (opcode 11110 U=1 variant1, non-numeric): Rn [1,5,2,8]->[1,2]; Rm [3,4,9,1]->[3,1].
+        let i = run_words(
+            vec![fp3(true, true, false, 2, 0b11110, 1, 0, 2), synth::ret()],
+            &|it: &mut Interpreter| {
+                it.vec_regs[0] = pack_s([1.0, 5.0, 2.0, 8.0]);
+                it.vec_regs[1] = pack_s([3.0, 4.0, 9.0, 1.0]);
+            },
+        );
+        assert_eq!(i.vec_regs[2], pack_s([1.0, 2.0, 3.0, 1.0]), "fminp.4s");
+        // Scalar FADDP S: plain add, rest zeroed.
+        let i = run_words(
+            vec![fp3(false, true, true, 0, 0b11010, 1, 0, 2), synth::ret()],
+            &|it: &mut Interpreter| {
+                it.vec_regs[0] = pack_s([1.5, 9.0, 9.0, 9.0]);
+                it.vec_regs[1] = pack_s([2.25, 9.0, 9.0, 9.0]);
+                it.vec_regs[2] = u128::MAX;
+            },
+        );
+        assert_eq!(f32::from_bits(i.vec_regs[2] as u32), 3.75, "scalar faddp");
+        assert_eq!(i.vec_regs[2] >> 32, 0, "scalar zeroes rest");
+        // Integer ADDP.16B Rd==Rn.
+        let p16 = |a: [u8; 16]| u128::from_le_bytes(a);
+        let rn = [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16];
+        let rm = [
+            101, 102, 103, 104, 105, 106, 107, 108, 109, 110, 111, 112, 113, 114, 115, 116,
+        ];
+        let expect = [
+            3, 7, 11, 15, 19, 23, 27, 31, 203, 207, 211, 215, 219, 223, 227, 231,
+        ];
+        let i = run_words(
+            vec![fp3(true, false, false, 0, 0b10111, 1, 0, 0), synth::ret()],
+            &|it: &mut Interpreter| {
+                it.vec_regs[0] = p16(rn);
+                it.vec_regs[1] = p16(rm);
+            },
+        );
+        assert_eq!(i.vec_regs[0], p16(expect), "addp.16b Rd==Rn");
     }
 }

@@ -1380,3 +1380,217 @@ fn simd_write_then_gpr_read_same_number_no_cache_contamination() {
     assert_eq!(st.x[0], 0x31, "X0 must be the real GPR value 0x2A+7");
     assert_eq!(st.v[0] as u8, 10, "saba lane0 wrapped 200+66");
 }
+
+#[test]
+fn fp_pairwise_all_lanes_cycle20_1() {
+    // Cycle 20.1 defect 2: FADDP/FMAXP/FMINP/FMAXNMP/FMINNMP must
+    // produce EVERY destination lane (0..half from Rn pairs,
+    // half.. from Rm pairs). Reviewer example: FADDP.4S
+    // [1,2,3,4] + [10,20,30,40] = [3,7,30,70].
+    fn fp3(
+        q: bool,
+        u: bool,
+        scalar: bool,
+        size: u32,
+        opcode: u32,
+        rm: u32,
+        rn: u32,
+        rd: u32,
+    ) -> u32 {
+        (u32::from(q) << 30)
+            | (u32::from(u) << 29)
+            | (if scalar { 0b11110 } else { 0b01110 } << 24)
+            | (size << 22)
+            | (1 << 21)
+            | (rm << 16)
+            | (opcode << 11)
+            | (1 << 10)
+            | (rn << 5)
+            | rd
+    }
+    let pack_s = |a: [f32; 4]| -> u128 {
+        let mut v = 0u128;
+        for (i, x) in a.iter().enumerate() {
+            v |= u128::from(x.to_bits()) << (32 * i);
+        }
+        v
+    };
+    let get_s = |st: &GuestState, r: u8, i: u32| -> f32 {
+        f32::from_bits((st.v[r as usize] >> (32 * i)) as u32)
+    };
+    let mut mem = fresh_mem();
+    // FADDP.4S reviewer example.
+    let mut st = GuestState::default();
+    st.v[0] = pack_s([1.0, 2.0, 3.0, 4.0]);
+    st.v[1] = pack_s([10.0, 20.0, 30.0, 40.0]);
+    run(
+        &[fp3(true, true, false, 0, 0b11010, 1, 0, 2), synth::ret()],
+        &mut st,
+        &mut mem,
+    );
+    assert_eq!(st.v[2], pack_s([3.0, 7.0, 30.0, 70.0]), "faddp.4s");
+    // FADDP.2S (64-bit form): upper half zeroed.
+    let mut st = GuestState::default();
+    st.v[0] = pack_s([1.0, 2.0, 99.0, 99.0]);
+    st.v[1] = pack_s([10.0, 20.0, 99.0, 99.0]);
+    st.v[2] = u128::MAX;
+    run(
+        &[fp3(false, true, false, 0, 0b11010, 1, 0, 2), synth::ret()],
+        &mut st,
+        &mut mem,
+    );
+    assert_eq!(get_s(&st, 2, 0), 3.0);
+    assert_eq!(get_s(&st, 2, 1), 30.0);
+    assert_eq!(st.v[2] >> 64, 0, "faddp.2s upper zeroed");
+    // FADDP.2D.
+    let mut st = GuestState::default();
+    set_v_f64(&mut st, 0, 1.5);
+    st.v[0] |= u128::from(2.5f64.to_bits()) << 64;
+    set_v_f64(&mut st, 1, 10.0);
+    st.v[1] |= u128::from(20.0f64.to_bits()) << 64;
+    run(
+        &[fp3(true, true, false, 1, 0b11010, 1, 0, 2), synth::ret()],
+        &mut st,
+        &mut mem,
+    );
+    assert_eq!(get_f64(&st, 2), 4.0);
+    assert_eq!(f64::from_bits((st.v[2] >> 64) as u64), 30.0);
+    // FMAXP.4S: Rn [1,5,2,8] -> [5,8]; Rm [3,4,9,1] -> [4,9].
+    let mut st = GuestState::default();
+    st.v[0] = pack_s([1.0, 5.0, 2.0, 8.0]);
+    st.v[1] = pack_s([3.0, 4.0, 9.0, 1.0]);
+    run(
+        &[fp3(true, true, false, 0, 0b11110, 1, 0, 2), synth::ret()],
+        &mut st,
+        &mut mem,
+    );
+    assert_eq!(st.v[2], pack_s([5.0, 8.0, 4.0, 9.0]), "fmaxp.4s");
+    // FMINNMP.4S: Rn -> [1,2]; Rm -> [3,1].
+    let mut st = GuestState::default();
+    st.v[0] = pack_s([1.0, 5.0, 2.0, 8.0]);
+    st.v[1] = pack_s([3.0, 4.0, 9.0, 1.0]);
+    run(
+        &[fp3(true, true, false, 2, 0b11000, 1, 0, 2), synth::ret()],
+        &mut st,
+        &mut mem,
+    );
+    assert_eq!(st.v[2], pack_s([1.0, 2.0, 3.0, 1.0]), "fminnmp.4s");
+    // Aliases: Rd==Rn, Rd==Rm, Rd==Rn==Rm (snapshot semantics).
+    let mut st = GuestState::default();
+    st.v[0] = pack_s([1.0, 2.0, 3.0, 4.0]);
+    st.v[1] = pack_s([10.0, 20.0, 30.0, 40.0]);
+    run(
+        &[fp3(true, true, false, 0, 0b11010, 1, 0, 0), synth::ret()],
+        &mut st,
+        &mut mem,
+    );
+    assert_eq!(st.v[0], pack_s([3.0, 7.0, 30.0, 70.0]), "faddp Rd==Rn");
+    let mut st = GuestState::default();
+    st.v[0] = pack_s([1.0, 2.0, 3.0, 4.0]);
+    st.v[1] = pack_s([10.0, 20.0, 30.0, 40.0]);
+    run(
+        &[fp3(true, true, false, 0, 0b11010, 1, 0, 1), synth::ret()],
+        &mut st,
+        &mut mem,
+    );
+    assert_eq!(st.v[1], pack_s([3.0, 7.0, 30.0, 70.0]), "faddp Rd==Rm");
+    assert_eq!(st.v[0], pack_s([1.0, 2.0, 3.0, 4.0]), "Rn unchanged");
+    let mut st = GuestState::default();
+    st.v[0] = pack_s([1.0, 2.0, 3.0, 4.0]);
+    run(
+        &[fp3(true, true, false, 0, 0b11010, 0, 0, 0), synth::ret()],
+        &mut st,
+        &mut mem,
+    );
+    assert_eq!(st.v[0], pack_s([3.0, 7.0, 3.0, 7.0]), "faddp Rd==Rn==Rm");
+    // Scalar FADDP S: plain lane-0 add, rest zeroed.
+    let mut st = GuestState::default();
+    st.v[0] = pack_s([1.5, 9.0, 9.0, 9.0]);
+    st.v[1] = pack_s([2.25, 9.0, 9.0, 9.0]);
+    st.v[2] = u128::MAX;
+    run(
+        &[fp3(false, true, true, 0, 0b11010, 1, 0, 2), synth::ret()],
+        &mut st,
+        &mut mem,
+    );
+    assert_eq!(get_s(&st, 2, 0), 3.75, "scalar faddp");
+    assert_eq!(st.v[2] >> 32, 0, "scalar faddp zeroes rest");
+}
+
+#[test]
+fn int_pairwise_all_lanes_cycle20_1() {
+    // Integer ADDP/SMAXP share the FP pairwise structure: every
+    // destination lane (Rn pairs then Rm pairs), upper half
+    // zeroed for 64-bit forms, alias-safe.
+    fn i3(q: bool, u: bool, size: u32, opcode: u32, rm: u32, rn: u32, rd: u32) -> u32 {
+        (u32::from(q) << 30)
+            | (u32::from(u) << 29)
+            | (0b01110 << 24)
+            | (size << 22)
+            | (1 << 21)
+            | (rm << 16)
+            | (opcode << 11)
+            | (1 << 10)
+            | (rn << 5)
+            | rd
+    }
+    let pack8 = |b: [u8; 16]| -> u128 { u128::from_le_bytes(b) };
+    let mut mem = fresh_mem();
+    let rn = [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16];
+    let rm = [
+        101, 102, 103, 104, 105, 106, 107, 108, 109, 110, 111, 112, 113, 114, 115, 116,
+    ];
+    let expect = [
+        3, 7, 11, 15, 19, 23, 27, 31, 203, 207, 211, 215, 219, 223, 227, 231,
+    ];
+    let mut st = GuestState::default();
+    st.v[0] = pack8(rn);
+    st.v[1] = pack8(rm);
+    run(
+        &[i3(true, false, 0, 0b10111, 1, 0, 2), synth::ret()],
+        &mut st,
+        &mut mem,
+    );
+    assert_eq!(st.v[2], pack8(expect), "addp.16b");
+    // Rd==Rm alias.
+    let mut st = GuestState::default();
+    st.v[0] = pack8(rn);
+    st.v[1] = pack8(rm);
+    run(
+        &[i3(true, false, 0, 0b10111, 1, 0, 1), synth::ret()],
+        &mut st,
+        &mut mem,
+    );
+    assert_eq!(st.v[1], pack8(expect), "addp Rd==Rm");
+    assert_eq!(st.v[0], pack8(rn), "Rn unchanged");
+    // ADDP.8B (64-bit form): upper half zeroed.
+    let mut st = GuestState::default();
+    st.v[0] = pack8(rn);
+    st.v[1] = pack8(rm);
+    st.v[2] = u128::MAX;
+    run(
+        &[i3(false, false, 0, 0b10111, 1, 0, 2), synth::ret()],
+        &mut st,
+        &mut mem,
+    );
+    assert_eq!(
+        st.v[2] as u64,
+        u64::from_le_bytes([3, 7, 11, 15, 203, 207, 211, 215])
+    );
+    assert_eq!(st.v[2] >> 64, 0, "addp.8b upper zeroed");
+    // SMAXP.16B: pairwise signed max of Rn pairs then Rm pairs
+    // (negatives included via byte pattern 0xF0 = -16).
+    let mut st = GuestState::default();
+    st.v[0] = pack8([0xF0, 5, 2, 8, 1, 1, 1, 1, 0, 0, 0, 0, 0, 0, 0, 0]);
+    st.v[1] = pack8([3, 4, 9, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]);
+    run(
+        &[i3(true, false, 0, 0b10100, 1, 0, 2), synth::ret()],
+        &mut st,
+        &mut mem,
+    );
+    assert_eq!(
+        st.v[2],
+        pack8([5, 8, 1, 1, 0, 0, 0, 0, 4, 9, 0, 0, 0, 0, 0, 0]),
+        "smaxp.16b"
+    );
+}

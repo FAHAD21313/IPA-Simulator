@@ -17,7 +17,7 @@ use super::fp::{
 };
 use super::{
     AluOp, Cc, CodeBuffer, LowerCtx, Mem, OpSize, Operand, Reg, STATE, ShiftOp, TranslateError,
-    load_v128, v_disp,
+    load_v128, v_disp, xmm_reg,
 };
 
 pub(super) fn op_size(esize: u32) -> OpSize {
@@ -239,15 +239,25 @@ pub(super) fn lower_simd_three_same(
     let wop = op_size(esize);
     let pairwise = matches!((opcode, u), (0b10111, _) | (0b10100, _) | (0b10101, _)) && !scalar;
     if pairwise {
+        // ADDP/SMAXP/SMINP (vector): EVERY destination lane is
+        // produced - lanes 0..half from Rn pairs, lanes
+        // half..lanes from Rm pairs (Cycle 20.1: the previous
+        // half-loop with a quarter-point source switch dropped
+        // half the results). Sources are staged in GPR pairs
+        // first so Rd==Rn/Rm aliasing cannot corrupt unread
+        // source lanes (dest lane half overwrites Rm lane half
+        // when Rd==Rm).
         let half = lanes / 2;
-        for i in 0..half {
-            let (sreg, sidx) = if q && i >= half / 2 {
-                (rm, i - half / 2)
+        load_v128(buf, Reg::R8, Reg::R9, rn);
+        load_v128(buf, Reg::R10, Reg::R11, rm);
+        for i in 0..lanes {
+            let (pair, idx) = if i < half {
+                ((Reg::R8, Reg::R9), i)
             } else {
-                (rn, i)
+                ((Reg::R10, Reg::R11), i - half)
             };
-            load_lane(buf, Reg::Rax, sreg, 2 * sidx * (esize / 8), esize);
-            load_lane(buf, Reg::Rcx, sreg, (2 * sidx + 1) * (esize / 8), esize);
+            load_staged_lane(buf, Reg::Rax, pair, 2 * idx * (esize / 8), esize);
+            load_staged_lane(buf, Reg::Rcx, pair, (2 * idx + 1) * (esize / 8), esize);
             match opcode {
                 0b10111 => {
                     buf.alu_reg(AluOp::Add, Operand::Reg(Reg::Rax), Reg::Rcx, wop);
@@ -262,6 +272,9 @@ pub(super) fn lower_simd_three_same(
                 }
             }
             store_lane(buf, rd, i * (esize / 8), esize, Reg::Rax);
+        }
+        if width_bits < 128 {
+            zero_v_range(buf, rd, width_bits / 8);
         }
         return Ok(());
     }
@@ -492,15 +505,31 @@ pub(super) fn lower_simd_fp_three_same(
         (0b11010, true, 0) | (0b11110, true, _) | (0b11000, true, _)
     ) && !scalar;
     if pairwise_fp {
+        // FADDP/FMAXP/FMINP/FMAXNMP/FMINNMP (vector): EVERY
+        // destination lane is produced - lanes 0..half combine
+        // Rn pairs (2i, 2i+1), lanes half.. copy Rm pairs
+        // (Cycle 20.1: the previous half-loop with a quarter-point
+        // source switch dropped half the results, e.g. FADDP.4S
+        // [1,2,3,4]+[10,20,30,40] must give [3,7,30,70]). Both
+        // sources are staged in xmm8.. before any store so
+        // Rd==Rn/Rm aliasing cannot corrupt unread source lanes;
+        // 64-bit forms zero the upper destination half.
         let half = flanes / 2;
-        for i in 0..half {
-            let (sreg, sidx) = if q && i >= half / 2 {
-                (rm, i - half / 2)
+        for lane in 0..flanes {
+            load_fp_lane(buf, xmm_reg(8 + lane), rn, lane * access, ftype);
+            load_fp_lane(buf, xmm_reg(12 + lane), rm, lane * access, ftype);
+        }
+        for i in 0..flanes {
+            let (base, idx) = if i < half { (8, i) } else { (12, i - half) };
+            let src0 = xmm_reg(base + 2 * idx);
+            let src1 = xmm_reg(base + 2 * idx + 1);
+            if is_d {
+                buf.movsd_load(Reg::Rax, Operand::Reg(src0));
+                buf.movsd_load(Reg::Rcx, Operand::Reg(src1));
             } else {
-                (rn, i)
-            };
-            load_fp_lane(buf, Reg::Rax, sreg, 2 * sidx * access, ftype);
-            load_fp_lane(buf, Reg::Rcx, sreg, (2 * sidx + 1) * access, ftype);
+                buf.movss_load(Reg::Rax, Operand::Reg(src0));
+                buf.movss_load(Reg::Rcx, Operand::Reg(src1));
+            }
             match (opcode, variant) {
                 (0b11010, _) => {
                     buf.fp_arith(p, 0x58, Reg::Rax, Operand::Reg(Reg::Rcx));
@@ -511,6 +540,9 @@ pub(super) fn lower_simd_fp_three_same(
                 _ => emit_fp_maxmin(buf, ctx, ftype, true, true),
             }
             store_fp_lane(buf, rd, i * access, Reg::Rax, access);
+        }
+        if width_bits < 128 {
+            zero_v_range(buf, rd, width_bits / 8);
         }
         return Ok(());
     }
@@ -577,7 +609,14 @@ pub(super) fn lower_simd_fp_three_same(
         match (opcode, u, variant) {
             (0b11010, false, 0) => buf.fp_arith(p, 0x58, Reg::Rax, Operand::Reg(Reg::Rcx)),
             (0b11010, false, _) => buf.fp_arith(p, 0x5C, Reg::Rax, Operand::Reg(Reg::Rcx)),
+            (0b11010, true, 0) => {
+                // Scalar FADDP (vector FADDP goes through the
+                // pairwise path above): plain lane-0 add. Variant 0
+                // here is only reachable with scalar=true.
+                buf.fp_arith(p, 0x58, Reg::Rax, Operand::Reg(Reg::Rcx));
+            }
             (0b11010, true, _) => {
+                // FABD: |Rn - Rm| per lane.
                 buf.fp_arith(p, 0x5C, Reg::Rax, Operand::Reg(Reg::Rcx));
                 let mask_bits: u64 = if is_d {
                     0x7FFF_FFFF_FFFF_FFFF
