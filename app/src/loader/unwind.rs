@@ -20,8 +20,11 @@ use std::collections::HashMap;
 use super::LoadedImage;
 
 /// `_Unwind_Reason_Code` values (Itanium ABI).
+#[allow(dead_code)]
 pub const URC_NO_REASON: u32 = 0;
+#[allow(dead_code)]
 pub const URC_FATAL_PHASE2_ERROR: u32 = 2;
+#[allow(dead_code)]
 pub const URC_FATAL_PHASE1_ERROR: u32 = 3;
 pub const URC_END_OF_STACK: u32 = 5;
 
@@ -30,7 +33,7 @@ const EXC_CLASS: u64 = 0;
 const EXC_PRIVATE_1: u64 = 16;
 const EXC_PRIVATE_2: u64 = 24;
 /// libc++abi native C++ exception class ("CLNGC++\0").
-const C_PlusPlus_CLASS: u64 = 0x434C_4E47_432B_2B00;
+const CPP_CLASS: u64 = 0x434C_4E47_432B_2B00;
 const VENDOR_LANGUAGE_MASK: u64 = 0xFFFF_FFFF_FFFF_FF00;
 
 /// Architectural registers for unwinding (DWARF numbering:
@@ -49,14 +52,6 @@ impl UnwindRegs {
             31 => self.sp,
             32 => self.pc,
             _ => 0,
-        }
-    }
-    pub fn set(&mut self, reg: u32, v: u64) {
-        match reg {
-            0..=30 => self.gpr[reg as usize] = v,
-            31 => self.sp = v,
-            32 => self.pc = v,
-            _ => {}
         }
     }
 }
@@ -129,7 +124,6 @@ struct FdeInfo {
 #[derive(Debug)]
 struct EhImage {
     blob: Vec<u8>,
-    blob_va: u64,
     text_base: u64,
     data_base: u64,
     cies: Vec<CieInfo>,
@@ -212,10 +206,7 @@ fn read_encoded(
             p + 4,
         ),
         0x04 => (
-            i128::from(
-                u64::from_le_bytes(blob.get(p..p + 8)?.try_into().ok()?) as u128 as u64 as i64
-                    as i128,
-            ),
+            (u64::from_le_bytes(blob.get(p..p + 8)?.try_into().ok()?) as i64) as i128,
             p + 8,
         ),
         0x09 => {
@@ -254,7 +245,6 @@ impl EhIndex {
         let img_idx = self.images.len();
         let mut img = EhImage {
             blob,
-            blob_va,
             text_base: image_base,
             data_base: image_base,
             cies: Vec::new(),
@@ -329,7 +319,6 @@ impl EhIndex {
                     }
                     if aug.contains('R') {
                         cie.fde_enc = img.blob[q];
-                        q += 1;
                     }
                     cie.init_off = aug_end;
                 }
@@ -361,7 +350,7 @@ impl EhIndex {
                             0x04 => u64::from_le_bytes(img.blob.get(q..q + 8)?.try_into().ok()?),
                             0x0B => u64::from(u32::from_le_bytes(
                                 img.blob.get(q..q + 4)?.try_into().ok()?,
-                            )) as u64,
+                            )),
                             _ => return None,
                         };
                         q += match fmt {
@@ -374,21 +363,17 @@ impl EhIndex {
                     if let Some((init_loc, range)) = parsed {
                         let mut lsda = None;
                         let cie_is_z = img.cies[cie_idx].init_off > 0 && lsda_enc.is_some();
-                        if cie_is_z {
-                            if let Some((auglen, nq)) = read_uleb(&img.blob, q) {
-                                q = nq;
-                                let aug_start = q;
-                                if let Some(enc) = lsda_enc {
-                                    if let Some((v, ind, nq2)) = read_encoded(
-                                        &img.blob, q, enc, blob_va, image_base, image_base,
-                                        init_loc,
-                                    ) {
-                                        lsda = Some((v, ind));
-                                        q = nq2;
-                                    }
-                                }
-                                q = aug_start + auglen as usize;
+                        if cie_is_z && let Some((auglen, nq)) = read_uleb(&img.blob, q) {
+                            q = nq;
+                            let aug_start = q;
+                            if let Some(enc) = lsda_enc
+                                && let Some((v, ind, _nq2)) = read_encoded(
+                                    &img.blob, q, enc, blob_va, image_base, image_base, init_loc,
+                                )
+                            {
+                                lsda = Some((v, ind));
                             }
+                            q = aug_start + auglen as usize;
                         }
                         let fde_idx = img.fdes.len();
                         img.fdes.push(FdeInfo {
@@ -465,13 +450,13 @@ impl<'a> EvalCtx<'a> {
         range: (usize, usize),
         regs: &UnwindRegs,
         cfa: u64,
-        initial: u64,
+        _initial: u64,
     ) -> Result<u64, ()> {
         let blob = &self.eh_img.blob;
         let mut p = range.0;
         let end = range.1.min(blob.len());
         let mut stack: Vec<u64> = Vec::with_capacity(16);
-        let mut push = |stack: &mut Vec<u64>, v: u64| -> Result<(), ()> {
+        let push = |stack: &mut Vec<u64>, v: u64| -> Result<(), ()> {
             if stack.len() >= 64 {
                 return Err(());
             }
@@ -602,7 +587,7 @@ impl<'a> EvalCtx<'a> {
                     let a = stack.pop().ok_or(())? as i64;
                     push(&mut stack, a.unsigned_abs())?;
                 }
-                0x1A..=0x27 => {
+                0x1A..=0x22 | 0x24..=0x27 => {
                     let b = stack.pop().ok_or(())?;
                     let a = stack.pop().ok_or(())?;
                     let r = match op {
@@ -625,7 +610,6 @@ impl<'a> EvalCtx<'a> {
                         0x20 => !a,
                         0x21 => a | b,
                         0x22 => a.wrapping_add(b),
-                        0x23 => unreachable!(), // handled below (has operand)
                         0x24 => a << (b & 63),
                         0x25 => a >> (b & 63),
                         0x26 => ((a as i64) >> (b & 63)) as u64,
@@ -1109,6 +1093,7 @@ impl<'a> EvalCtx<'a> {
     }
 }
 
+#[derive(Default)]
 struct LsdaScan {
     landing_pad: Option<u64>,
     ttype: i64,
@@ -1165,10 +1150,7 @@ impl LoadedImage {
                 4,
             ),
             0x04 => (
-                i128::from(
-                    u64::from_le_bytes(bytes.get(off..off + 8)?.try_into().ok()?) as u128 as u64
-                        as i64 as i128,
-                ),
+                (u64::from_le_bytes(bytes.get(off..off + 8)?.try_into().ok()?) as i64) as i128,
                 8,
             ),
             0x09 => {
@@ -1230,7 +1212,13 @@ impl LoadedImage {
     /// catches are not matched (documented limitation), catch-all
     /// (null typeinfo entry) and exception-spec entries stop the
     /// search, cleanup (ttypeIndex 0) actions are reported.
-    fn scan_lsda(&self, img_idx: usize, fde: &FdeInfo, regs: &UnwindRegs) -> LsdaScan {
+    fn scan_lsda(
+        &self,
+        img_idx: usize,
+        fde: &FdeInfo,
+        regs: &UnwindRegs,
+        native: bool,
+    ) -> LsdaScan {
         let eh_img = &self.eh.images[img_idx];
         let Some((lsda_raw, lsda_indirect)) = fde.lsda else {
             return LsdaScan::default();
@@ -1371,10 +1359,15 @@ impl LoadedImage {
                         // exception; native matching is a documented
                         // limitation. Keep scanning.
                     } else if ttype < 0 {
-                        // Exception specification catches foreign.
-                        out.catch_stop = true;
-                        out.ttype = ttype;
-                        return out;
+                        // Exception specification catches foreign
+                        // exceptions; for native C++ exceptions the
+                        // spec list match is not modelled (documented
+                        // limitation) - keep scanning.
+                        if !native {
+                            out.catch_stop = true;
+                            out.ttype = ttype;
+                            return out;
+                        }
                     } else {
                         out.has_cleanup = true;
                     }
@@ -1401,8 +1394,9 @@ impl LoadedImage {
         fde: &FdeInfo,
         regs: &UnwindRegs,
         mode: PersMode,
+        native: bool,
     ) -> ScanResult {
-        let scan = self.scan_lsda(img_idx, fde, regs);
+        let scan = self.scan_lsda(img_idx, fde, regs, native);
         let Some(landing) = scan.landing_pad else {
             return ScanResult::Continue;
         };
@@ -1444,7 +1438,7 @@ impl LoadedImage {
 
     /// Phase 1 search: walk frames calling personalities with
     /// SEARCH actions. On handler found, returns its SP.
-    fn unwind_phase1(&self, initial: &UnwindRegs) -> Result<u64, UnwindOutcome> {
+    fn unwind_phase1(&self, initial: &UnwindRegs, native: bool) -> Result<u64, UnwindOutcome> {
         let mut regs = *initial;
         loop {
             if regs.pc == 0 {
@@ -1468,7 +1462,7 @@ impl LoadedImage {
                     let stop = {
                         let fde = &self.eh.images[img_idx].fdes[fde_idx];
                         matches!(
-                            self.personality(img_idx, fde, &regs, PersMode::Search),
+                            self.personality(img_idx, fde, &regs, PersMode::Search, native),
                             ScanResult::StopSearch
                         )
                     };
@@ -1485,7 +1479,13 @@ impl LoadedImage {
     /// Phase 2: walk from `regs`, installing cleanup/handler
     /// landing pads. Frame identity for the handler frame is
     /// matched by SP (`handler_sp` recorded in phase 1).
-    fn unwind_phase2(&self, regs: &mut UnwindRegs, exc: u64, handler_sp: u64) -> UnwindOutcome {
+    fn unwind_phase2(
+        &self,
+        regs: &mut UnwindRegs,
+        exc: u64,
+        handler_sp: u64,
+        native: bool,
+    ) -> UnwindOutcome {
         loop {
             if regs.pc == 0 {
                 return UnwindOutcome::EndOfStack(URC_END_OF_STACK);
@@ -1505,7 +1505,7 @@ impl LoadedImage {
                 };
                 let installed = {
                     let fde = &self.eh.images[img_idx].fdes[fde_idx];
-                    match self.personality(img_idx, fde, &regs, mode) {
+                    match self.personality(img_idx, fde, regs, mode, native) {
                         ScanResult::Install { landing, ttype } => {
                             regs.pc = landing;
                             regs.gpr[0] = exc;
@@ -1529,18 +1529,24 @@ impl LoadedImage {
     /// `regs.pc` must hold the return address into the throwing
     /// frame (x30 at import entry); `exc` is the exception
     /// object pointer (x0 at entry).
+    fn exc_is_native(&self, exc: u64) -> bool {
+        let class = self.raw_read_u64(exc + EXC_CLASS).unwrap_or(0);
+        class & VENDOR_LANGUAGE_MASK == CPP_CLASS & VENDOR_LANGUAGE_MASK
+    }
+
     pub fn unwind_raise(&mut self, regs: &mut UnwindRegs, exc: u64) -> UnwindOutcome {
         // libunwind: private_1 = 0 (non-forced), private_2 = 0.
         let _ = self.memory.write_u64(exc + EXC_PRIVATE_1, 0);
         let _ = self.memory.write_u64(exc + EXC_PRIVATE_2, 0);
+        let native = self.exc_is_native(exc);
         let initial = *regs;
-        let handler_sp = match self.unwind_phase1(&initial) {
+        let handler_sp = match self.unwind_phase1(&initial, native) {
             Ok(sp) => sp,
             Err(o) => return o,
         };
         let _ = self.memory.write_u64(exc + EXC_PRIVATE_2, handler_sp);
         *regs = initial;
-        self.unwind_phase2(regs, exc, handler_sp)
+        self.unwind_phase2(regs, exc, handler_sp, native)
     }
 
     /// `_Unwind_Resume` core: continue phase 2 from the landing
@@ -1552,20 +1558,10 @@ impl LoadedImage {
             return UnwindOutcome::FatalAbort;
         }
         let handler_sp = self.raw_read_u64(exc + EXC_PRIVATE_2).unwrap_or(0);
-        match self.unwind_phase2(regs, exc, handler_sp) {
+        let native = self.exc_is_native(exc);
+        match self.unwind_phase2(regs, exc, handler_sp, native) {
             UnwindOutcome::EndOfStack(_) => UnwindOutcome::FatalAbort,
             other => other,
-        }
-    }
-}
-
-impl Default for LsdaScan {
-    fn default() -> Self {
-        LsdaScan {
-            landing_pad: None,
-            ttype: 0,
-            has_cleanup: false,
-            catch_stop: false,
         }
     }
 }
