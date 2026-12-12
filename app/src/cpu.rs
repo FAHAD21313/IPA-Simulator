@@ -5058,6 +5058,16 @@ impl CpuBackend for Interpreter {
                 continue;
             }
             let cur = self.pc;
+            // Cycle 21: instruction fetch requires PROT_X (NX),
+            // matching the engine's exec_ranges dispatch check.
+            if let Err(f) =
+                self.image
+                    .memory
+                    .check_range(cur, 4, crate::loader::guest_memory::PROT_X)
+            {
+                let err = self.fault(cur, f.addr);
+                return outcome(events, TraceStop::MemoryFault, self.executed, Some(err));
+            }
             let word = match self.image.memory.read_u32(cur) {
                 Ok(w) => w,
                 Err(f) => {
@@ -6120,5 +6130,84 @@ mod tests {
             },
         );
         assert_eq!(i.vec_regs[2] as u32, 0x8000_0000, "fmin s(-0,+0)=-0");
+    }
+
+    #[test]
+    fn perm_faults_interpreter_cycle21() {
+        use crate::arm64::synth;
+        use crate::macho::MachO;
+        fn run_words(
+            w: Vec<u32>,
+            preset: &dyn Fn(&mut Interpreter),
+        ) -> (TraceOutcome, Interpreter) {
+            let macho =
+                MachO::parse(crate::translator::bench::synth_macho(&w), "synth").expect("synth");
+            let entry = macho.entry_point();
+            let image = crate::loader::load_images(&macho, "synth", &[]).expect("load synth");
+            let mut interp = Interpreter::new(image, entry, None);
+            preset(&mut interp);
+            let out = interp.run_trace(1000);
+            (out, interp)
+        }
+        const BASE: u64 = 0x1_0000_0000;
+        const ENTRY: u64 = BASE + 128;
+        // Store into the RX code page faults (W denied).
+        let (out, _) = run_words(
+            vec![synth::ldst_unsigned(3, 0, 0, 0, 1), synth::ret()],
+            &|it: &mut Interpreter| {
+                it.x[0] = ENTRY;
+                it.x[1] = 0xAA;
+            },
+        );
+        assert_eq!(out.stop_reason, TraceStop::MemoryFault, "store to TEXT");
+        assert!(
+            out.error.unwrap().to_string().contains("100000080"),
+            "fault pc is the store instruction"
+        );
+        // Load from the unmapped gap inside the span faults
+        // (previously read as zero).
+        let (out, _) = run_words(
+            vec![synth::ldst_unsigned(3, 1, 0, 0, 2), synth::ret()],
+            &|it: &mut Interpreter| {
+                it.x[0] = BASE + 0x1_0000;
+            },
+        );
+        assert_eq!(out.stop_reason, TraceStop::MemoryFault, "load from gap");
+        // Store crossing from RW heap into the unmapped gap faults
+        // with no partial write (sentinel bytes preserved).
+        let heap_end = BASE + 0x101000 + 16 * 1024 * 1024;
+        let (out, mut interp) = run_words(
+            vec![synth::ldst_unsigned(3, 0, 0, 0, 1), synth::ret()],
+            &|it: &mut Interpreter| {
+                it.x[0] = heap_end - 4;
+                it.x[1] = 0xFFFF_FFFF_FFFF_FFFF;
+            },
+        );
+        assert_eq!(out.stop_reason, TraceStop::MemoryFault, "cross-page store");
+        let off = (heap_end - 4 - BASE) as usize;
+        assert_eq!(
+            &interp.image.memory.data[off..off + 4],
+            &[0u8; 4],
+            "no partial write on fault"
+        );
+        let _ = &mut interp;
+        // Fetch from RW (non-executable) heap faults at the target pc.
+        let cell = std::cell::Cell::new(0u64);
+        let (out, _) = run_words(
+            vec![0xD61F_0000], // br x0
+            &|it: &mut Interpreter| {
+                let p = it.image.host_malloc(64);
+                cell.set(p);
+                it.x[0] = p;
+            },
+        );
+        assert_eq!(out.stop_reason, TraceStop::MemoryFault, "NX fetch");
+        assert!(
+            out.error
+                .unwrap()
+                .to_string()
+                .contains(&format!("{:x}", cell.get())),
+            "fault pc is the heap target"
+        );
     }
 }

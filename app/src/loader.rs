@@ -860,6 +860,7 @@ pub fn load_images(
             stack_floor,
             protected: Vec::new(),
             protection_frozen: false,
+            perm: Vec::new(),
         },
         binds: BTreeMap::new(),
         defined_symbols: BTreeMap::new(),
@@ -1121,6 +1122,82 @@ pub fn load_images(
                 && let Some(dst) = image.memory.data.get_mut(off as usize..off as usize + 8)
             {
                 dst.copy_from_slice(&v.to_le_bytes());
+            }
+        }
+    }
+    // Cycle 21: build the per-page permission bitmap over the
+    // final span. Segment pages take their Mach-O initprot bits
+    // (VM_PROT_READ=1/WRITE=2/EXECUTE=4 map 1:1 onto PROT_R/W/X);
+    // heap and stack reserve are RW; the trampoline island is RX
+    // (guest stubs jump there; host dispatch intercepts first);
+    // everything else (segment gaps, alignment remainders) stays
+    // unmapped (0). __DATA_CONST loses W here - dyld's
+    // post-relocation mprotect - now that all fixups are written.
+    {
+        use guest_memory::{PROT_R, PROT_W, PROT_X};
+        image.memory.build_perm();
+        let mark_segment = |image: &mut LoadedImage, vmaddr: u64, vmsize: u64, initprot: u32| {
+            if vmsize > 0 {
+                image
+                    .memory
+                    .set_range_prot(vmaddr, vmaddr + vmsize, (initprot & 7) as u8, true);
+            }
+        };
+        for seg in &macho.segments {
+            if seg.name != "__PAGEZERO" {
+                mark_segment(&mut image, seg.vmaddr, seg.vmsize, seg.initprot);
+            }
+        }
+        for (_, slide, name) in image.dyld_images.clone().into_iter().skip(1) {
+            if let Some((_, fw)) = ordered.iter().find(|(n, _)| n == &name) {
+                for seg in &fw.segments {
+                    if seg.name != "__PAGEZERO" {
+                        mark_segment(
+                            &mut image,
+                            seg.vmaddr.wrapping_add(slide),
+                            seg.vmsize,
+                            seg.initprot,
+                        );
+                    }
+                }
+            }
+        }
+        let heap_start = align_up(image_top, 16);
+        image
+            .memory
+            .set_range_prot(heap_start, image_top + HEAP_CAPACITY, PROT_R | PROT_W, true);
+        let (isl_lo, isl_hi) = image.island_range;
+        if isl_hi > isl_lo {
+            image
+                .memory
+                .set_range_prot(isl_lo, isl_hi, PROT_R | PROT_X, true);
+        }
+        image.memory.set_range_prot(
+            stack_floor,
+            stack_top + STACK_HEADROOM_BYTES,
+            PROT_R | PROT_W,
+            true,
+        );
+        // dyld post-relocation DATA_CONST is read-only.
+        for seg in &macho.segments {
+            if seg.name == "__DATA_CONST" && seg.vmsize > 0 {
+                image
+                    .memory
+                    .set_range_prot(seg.vmaddr, seg.vmaddr + seg.vmsize, PROT_W, false);
+            }
+        }
+        for (_, slide, name) in image.dyld_images.clone().into_iter().skip(1) {
+            if let Some((_, fw)) = ordered.iter().find(|(n, _)| n == &name) {
+                for seg in &fw.segments {
+                    if seg.name == "__DATA_CONST" && seg.vmsize > 0 {
+                        image.memory.set_range_prot(
+                            seg.vmaddr.wrapping_add(slide),
+                            seg.vmaddr.wrapping_add(slide).wrapping_add(seg.vmsize),
+                            PROT_W,
+                            false,
+                        );
+                    }
+                }
             }
         }
     }

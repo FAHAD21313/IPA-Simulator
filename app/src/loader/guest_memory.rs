@@ -21,8 +21,19 @@ pub struct BindInfo {
     pub library: String,
 }
 
+/// Guest page size for permission granularity (Cycle 21). Fixed at
+/// 4 KiB independent of the host page size, matching the arm64
+/// Darwin page size used by the guest images.
+pub const GUEST_PAGE: u64 = 4096;
+/// Permission bits in the per-page bitmap.
+pub const PROT_R: u8 = 0x1;
+pub const PROT_W: u8 = 0x2;
+pub const PROT_X: u8 = 0x4;
+
 /// Flat guest memory from the lowest segment address to the stack top.
-/// Segments are mapped at their preferred addresses; gaps read as zero.
+/// Segments are mapped at their preferred addresses; gaps inside the
+/// span are UNMAPPED (permission 0) since Cycle 21 - accesses there
+/// fault instead of reading zeros.
 #[derive(Debug)]
 pub struct GuestMemory {
     pub(crate) base: u64,
@@ -33,9 +44,16 @@ pub struct GuestMemory {
     pub(crate) stack_floor: u64,
     /// Read-only VA ranges (dyld post-load protections: __TEXT,
     /// __DATA_CONST, __LINKEDIT ). Enforced only after
-    /// `freeze_protection`, once loading is complete.
+    /// `freeze_protection`, once loading is complete. Kept alongside
+    /// the Cycle-21 permission bitmap (the bitmap is the primary
+    /// enforcement for guest accesses; this list remains as the
+    /// host-side write guard's legacy input).
     pub(crate) protected: Vec<(u64, u64)>,
     pub(crate) protection_frozen: bool,
+    /// Per-guest-page permission bytes over `[base, base+span)`,
+    /// built once at load completion (`build_perm`); empty while
+    /// loading (checks skipped). Index = (va - base) / GUEST_PAGE.
+    pub(crate) perm: Vec<u8>,
 }
 
 impl GuestMemory {
@@ -58,6 +76,12 @@ impl GuestMemory {
     }
 
     fn offset(&self, va: u64) -> Result<usize, MemoryFault> {
+        // Cycle 21: once the bitmap is built, reads require PROT_R
+        // on the touched page (gaps/guards fault). Before build
+        // (loader phase) only the span bound applies.
+        if self.perm_built() && self.prot_at(va) & PROT_R == 0 {
+            return Err(MemoryFault { addr: va });
+        }
         let off = va.checked_sub(self.base).ok_or(MemoryFault { addr: va })? as usize;
         if off >= self.data.len() {
             return Err(MemoryFault { addr: va });
@@ -124,9 +148,97 @@ impl GuestMemory {
         self.protection_frozen = true;
     }
 
+    /// Allocate the per-page permission bitmap over the final span
+    /// (all zero = unmapped). Called once at load completion, before
+    /// `freeze_protection`; region setup follows via `set_range_prot`.
+    pub fn build_perm(&mut self) {
+        let pages = (self.data.len() as u64).div_ceil(GUEST_PAGE) as usize;
+        self.perm = vec![0u8; pages];
+    }
+
+    pub fn perm_built(&self) -> bool {
+        !self.perm.is_empty()
+    }
+
+    /// Permission byte for the guest page containing `va`
+    /// (0 = unmapped, also for addresses outside the span/bitmap).
+    pub fn prot_at(&self, va: u64) -> u8 {
+        let Some(off) = va.checked_sub(self.base) else {
+            return 0;
+        };
+        let idx = (off / GUEST_PAGE) as usize;
+        self.perm.get(idx).copied().unwrap_or(0)
+    }
+
+    /// Set (add_bits=true) or clear (add_bits=false) permission bits
+    /// over the page-rounded range [start, end). No-op before
+    /// `build_perm` or for ranges outside the span.
+    pub fn set_range_prot(&mut self, start: u64, end: u64, bits: u8, set_bits: bool) {
+        if !self.perm_built() || end <= start {
+            return;
+        }
+        let page_start = start / GUEST_PAGE * GUEST_PAGE;
+        let page_end = end.div_ceil(GUEST_PAGE) * GUEST_PAGE;
+        let first = page_start.checked_sub(self.base);
+        let Some(first_off) = first else { return };
+        let mut va = self.base + (first_off / GUEST_PAGE) * GUEST_PAGE;
+        while va < page_end {
+            let idx = ((va - self.base) / GUEST_PAGE) as usize;
+            if idx >= self.perm.len() {
+                break;
+            }
+            if set_bits {
+                self.perm[idx] |= bits;
+            } else {
+                self.perm[idx] &= !bits;
+            }
+            match va.checked_add(GUEST_PAGE) {
+                Some(next) => va = next,
+                None => break,
+            }
+        }
+    }
+
+    /// Validate that every guest page touched by `[va, va+len)` has
+    /// all `need` permission bits. Overflow-safe: an access whose
+    /// end wraps, starts below the span base, or leaves the bitmap
+    /// faults. The fault address is the first inaccessible page
+    /// start (or `va` itself when below base / overflowing).
+    pub fn check_range(&self, va: u64, len: u64, need: u8) -> Result<(), MemoryFault> {
+        if len == 0 || !self.perm_built() {
+            return Ok(());
+        }
+        let end = va.checked_add(len).ok_or(MemoryFault { addr: va })?;
+        let first_off = va.checked_sub(self.base).ok_or(MemoryFault { addr: va })?;
+        let last_off = end - 1 - self.base;
+        let first_page = first_off / GUEST_PAGE;
+        let last_page = last_off / GUEST_PAGE;
+        let mut page = first_page;
+        loop {
+            let idx = page as usize;
+            let bits = self.perm.get(idx).copied().unwrap_or(0);
+            if bits & need != need {
+                let page_va = self.base + page * GUEST_PAGE;
+                return Err(MemoryFault {
+                    addr: va.max(page_va),
+                });
+            }
+            if page == last_page {
+                return Ok(());
+            }
+            page += 1;
+        }
+    }
+
     fn check_writable(&self, va: u64, len: usize) -> Result<(), MemoryFault> {
         if !self.protection_frozen {
             return Ok(());
+        }
+        // Cycle 21 primary enforcement: full-footprint W check
+        // against the bitmap (rejects RO segments, unmapped gaps
+        // and guard pages, including partial-page crossings).
+        if self.perm_built() {
+            return self.check_range(va, len as u64, PROT_W);
         }
         // The guest stack lives in its own disjoint range
         // [stack_floor, stack_top) above all images; writes inside it
@@ -188,3 +300,80 @@ pub const STACK_RESERVE_BYTES: u64 = 256 * 1024 * 1024;
 /// code writes just above sp before allocating its frame; the flat
 /// span accommodates that without reaching host-unmapped memory.
 pub const STACK_HEADROOM_BYTES: u64 = 1024 * 1024;
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn mem() -> GuestMemory {
+        let mut m = GuestMemory {
+            base: 0x1_0000,
+            data: vec![0u8; 0x3_0000],
+            stack_top: 0x4_0000,
+            stack_floor: 0x3_0000,
+            protected: Vec::new(),
+            protection_frozen: false,
+            perm: Vec::new(),
+        };
+        m.build_perm();
+        // Page 0x10000: RX; page 0x11000: RW; page 0x12000: unmapped.
+        m.set_range_prot(0x1_0000, 0x1_1000, PROT_R | PROT_X, true);
+        m.set_range_prot(0x1_1000, 0x1_2000, PROT_R | PROT_W, true);
+        m.freeze_protection();
+        m
+    }
+
+    #[test]
+    fn perm_bitmap_range_checks() {
+        let m = mem();
+        assert!(m.check_range(0x1_0000, 4, PROT_R).is_ok());
+        assert!(m.check_range(0x1_0000, 4, PROT_X).is_ok());
+        assert!(
+            m.check_range(0x1_0000, 4, PROT_W).is_err(),
+            "RX page not writable"
+        );
+        assert!(m.check_range(0x1_2000, 4, PROT_R).is_err(), "unmapped page");
+        assert!(
+            m.check_range(0x1_1FFC, 4, PROT_R).is_ok(),
+            "last word of RW page"
+        );
+        assert!(
+            m.check_range(0x1_1FFC, 8, PROT_R).is_err(),
+            "cross into unmapped"
+        );
+        assert!(
+            m.check_range(0x1_1FFC, 8, PROT_W).is_err(),
+            "cross into unmapped (W)"
+        );
+        assert!(
+            m.check_range(0xFFFF_FFFF_FFFF_FFFC, 8, PROT_R).is_err(),
+            "overflow"
+        );
+        assert!(m.check_range(0x0_FFF0, 4, PROT_R).is_err(), "below base");
+        assert!(
+            m.check_range(0x1_2000, 0, PROT_R).is_ok(),
+            "zero-length always ok"
+        );
+        // Fault address is the first inaccessible page start.
+        let e = m.check_range(0x1_1FFC, 8, PROT_R).unwrap_err();
+        assert_eq!(e.addr, 0x1_2000);
+    }
+
+    #[test]
+    fn perm_enforced_on_read_write_paths() {
+        let mut m = mem();
+        // Write to RX page faults; write to RW page works.
+        assert!(m.write_bytes(0x1_0000, &[1, 2, 3, 4]).is_err());
+        assert!(m.write_bytes(0x1_1000, &[1, 2, 3, 4]).is_ok());
+        assert_eq!(m.read_bytes(0x1_1000, 4).unwrap(), vec![1, 2, 3, 4]);
+        // Read from unmapped page faults (offset() R check).
+        assert!(m.read_bytes(0x1_2000, 4).is_err());
+        assert!(m.read_u32(0x1_2000).is_err());
+        // Cross-page write is all-or-nothing: bytes in the RW page
+        // before the boundary stay untouched on fault.
+        let sentinel = [0xAAu8; 4];
+        m.write_bytes(0x1_1FFC, &sentinel).unwrap();
+        assert!(m.write_bytes(0x1_1FFC, &[0x11u8; 8]).is_err());
+        assert_eq!(m.read_bytes(0x1_1FFC, 4).unwrap(), sentinel.to_vec());
+    }
+}
