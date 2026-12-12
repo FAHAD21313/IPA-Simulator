@@ -90,11 +90,24 @@ re-validation — do not fold into structural commits.
 
 ## SD-6: memory barriers lower to nop (cooperative-only soundness)
 
-- **Where:** `Decoded::Barrier` (DMB/DSB/ISB) in `translator.rs`.
-- **Status:** sound **only** because guest threads execute
-  cooperatively on one host thread (Cycle 14+ scheduler). Must be
-  revisited before any true-parallel guest execution (directive §16);
-  retained as an explicit limitation, not a silent assumption.
+- **Where:** `Decoded::Barrier` (DMB/DSB/ISB) in `translator.rs`
+  (interpreter mirrors with raw-word nops in `cpu.rs`).
+- **Status (precise model statement, Cycle 21):** all guest threads
+  execute cooperatively on a single host thread with deterministic
+  quantum rotation (Cycle 14+). There is exactly one observer of
+  guest memory at any instant, execution order equals program order
+  across slices, and no guest access can be observed reordered
+  relative to a barrier by another guest thread — the other threads
+  are frozen while the current slice runs. DMB/DSB/ISB as nops are
+  therefore sound for the current execution model, including the
+  acquire/release flavours of exclusives/LDAR/STLR/CAS (whose
+  ordering effects are likewise unobservable with a single active
+  observer). **Required before any true-parallel guest execution:**
+  real barrier semantics (fences ordering guest accesses across
+  host threads), a global exclusives monitor shared across cores
+  (DDI0487 B2.12.2), and re-audit of every `nop` barrier hint and
+  the CLREX/monitor clearing points. Retained as an explicit
+  limitation, not a silent assumption.
 
 ## SD-7: `__Unwind_RaiseException` unmodelled
 
@@ -208,30 +221,39 @@ behaviour was changed for any of them in Cycle 18.
   (`__thread_data` size); key pending metadata completions by
   thread handle.
 
-## SD-15: guest heap is fixed-size and `free` is a no-op
+## SD-15: guest heap is fixed-size and `free` is a no-op (RESOLVED in Cycle 21)
 
-- **Where:** `loader/guest_memory.rs` (`HEAP_CAPACITY` bump region),
-  `host_malloc`/`host_free` in `loader.rs` (frees are leaked by
-  design, documented in code).
-- **Defect:** long-running guests exhaust the fixed heap; address
-  reuse patterns (free-then-malloc returning the same block) never
-  occur, so use-after-free bugs in guest code are masked and
-  allocator-behaviour-dependent code diverges.
-- **Fix direction:** free-list allocator over the same arena with
-  size-class reuse; capacity growth policy decided explicitly.
+- **Was:** bump-only allocation, frees leaked, 16 MiB shared heap.
+- **Now:** reusable free-list guest allocator (`loader/guest_heap.rs`)
+  over a dedicated 12 MiB arena sub-region (internal runtime objects
+  keep the separate 4 MiB bump region - separation is structural):
+  first-fit with splitting and two-sided coalescing, header-tracked
+  sizes, 16-byte alignment, overflow-checked calloc, realloc
+  shrink-in-place/grow-by-move with failure preservation. Capacity
+  policy is explicit: fixed arena, exhaustion returns NULL (no span
+  growth - growth would stale cached host pointers; see
+  `docs/architecture/memory-baseline.md`).
+- **Residual:** exact Darwin malloc size-class/address-reuse
+  patterns are not reproduced (and not guaranteed by Darwin either);
+  foreign/double frees are ignored rather than diagnosed.
 
-## SD-16: native memory-protection enforcement is unvalidated
+## SD-16: native memory-protection enforcement is unvalidated (RESOLVED in Cycle 21)
 
-- **Where:** `freeze_protection` (dyld post-load protections) in
-  `loader/guest_memory.rs`; interpreter reads/writes check the
-  protected ranges, but translated native accesses go through the
-  flat guest buffer with bounds checks only.
-- **Defect:** a guest write to a protected page (e.g. `__DATA_CONST`
-  after freeze) is caught by the interpreter but silently succeeds
-  in the native backend — backend divergence on memory faults.
-- **Fix direction:** independent validation cycle: fault-injection
-  tests per backend (protected write/read/exec) and a native-side
-  guard mechanism (or explicit documented divergence with tests).
+- **Was:** interpreter enforced RO ranges post-freeze; translated
+  native accesses were bounds-checked only, so RO writes silently
+  succeeded in the engine.
+- **Now:** one per-page permission bitmap (4 KiB guest pages,
+  R/W/X) built at load (segment initprot, DATA_CONST read-only
+  post-relocation, heap/stack RW, island RX, gaps unmapped) and
+  enforced equivalently in both backends: interpreter fetch (X),
+  loads (R), stores (W) over full footprints; engine inline
+  bitmap checks in every ld/st/pair/exclusive lowering (CAS needs
+  R|W), fetch gated by `exec_ranges`. Fault-injection tests per
+  backend cover RO store, unmapped-gap load, cross-page partial
+  write suppression, and NX fetch with exact fault PCs.
+- **Residual:** legacy translator mode remains unchecked by
+  design (documented test-harness contract, `mem_len` gate);
+  literal loads are unimplemented (loud) in both backends.
 
 ## Exclusive-monitor policy (Cycle 18 implementation, audited in 18.1)
 
@@ -252,30 +274,44 @@ implementation-defined choice within DDI0487's allowances:
   happen after a switch. Spurious STXR failure after a switch is
   therefore expected by design; guest retry loops re-execute
   LDXR and progress whenever LDXR..STXR land in one slice.
-- **After failed STXR:** the reservation is retained (a retry
-  without a fresh LDXR may succeed if nothing intervened).
-  DDI0487 leaves post-failure monitor state unspecified; this is
-  our documented choice.
+- **After failed STXR (corrected Cycle 21):** the local monitor
+  transitions Exclusive -> Open on ANY store-exclusive attempt
+  while reserved (DDI0487 B2.12.1: "A Store-Exclusive instruction
+  to any address in the marked block clears the marking"; the
+  Cycle 18/18.1 retention was spec-wrong and is fixed in both
+  backends with a distinguishing test: second STXR to the
+  originally reserved address fails after a first failed attempt).
 - **CLREX:** clears only the executing thread's reservation;
   all 16 CRm immediates decode (mask `0xFFFFF0FF`, default
   imm=15 -> `0xD5033F5F`).
 - **CAS/CASP interaction:** LSE atomics do not clear or test the
   reservation (spec permits CAS reads to clear monitors;
   retaining is permitted since CAS is not a store-exclusive).
-- **Unsupported/documented limitations:** (a) pair accesses
-  straddling a 128-byte granule boundary reserve only the base
-  granule — the second granule is unmonitored (naturally aligned
-  pairs are unaffected); (b) no alignment faults are generated
-  for misaligned exclusives. Whether unaligned exclusive accesses
-  fault is configuration-dependent (SCTLR_EL1.A and FEAT_UAO among
-  others) and is **not** established by this model — do not read
-  it as "A=0 permits unaligned atomics"; revisit in the
-  memory-model audit. (c) no forward-progress guarantee under
-  adversarial quantum alignment, as with any
-  spurious-failure-permitting monitor. Likewise, retaining the
-  reservation after a failed STXR is an implementation choice
-  where DDI0487 is unspecified, not an architectural guarantee;
-  revisit in the memory-model audit.
+- **Alignment (Cycle 21, DDI0487 C6.2 STXR/LDXR/CAS "Aborts and
+  alignment"):** load-exclusive/CAS/LDAR/STLR require natural
+  alignment (pair: footprint alignment) - misaligned accesses
+  fault in both backends (strict-alignment model for atomic
+  accesses; normal loads/stores remain unaligned-tolerant).
+  Store-exclusive faults on misalignment only when the monitors
+  pass (reservation covers the whole footprint); otherwise it
+  fails with status 1 (the implementation-defined latitude,
+  chosen here) and clears the reservation.
+- **Granule straddling (Cycle 21):** a 128-byte granule is a
+  multiple of every legal pair footprint (<=16), so naturally
+  aligned pairs can never straddle it; the monitors-pass range
+  check (footprint fully inside the reserved granule) is
+  implemented defensively in both backends.
+- **Context switch (DDI0487 B2.12.4):** exception return clears
+  the local monitor; our switch-clears-all policy matches that
+  model for the cooperative scheduler.
+- **Forward progress (DDI0487 B2.12.5):** within one guest thread
+  slice, LDXR/STXR loops whose intervening code has no competing
+  stores make progress (single active observer, reservation only
+  cleared by the thread's own attempts/CLREX); across threads the
+  quantum rotation guarantees at least the running thread
+  progresses. No livelock arises from switch-clearing alone
+  because a full LDXR..STXR attempt inside one slice is never
+  spuriously cleared.
 
 ## SD-17: `CCRandomGenerateBytes` uses a deterministic non-cryptographic PRNG
 

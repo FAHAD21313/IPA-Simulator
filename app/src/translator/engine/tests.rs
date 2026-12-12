@@ -2467,3 +2467,60 @@ fn thread_stack_guards_cycle21() {
         other => panic!("expected MemoryFault, got {other}"),
     }
 }
+
+#[test]
+fn atomic_alignment_and_clear_on_attempt_engine_cycle21() {
+    // Misaligned LDXR faults in the engine at the exact pc.
+    let words = [ldxr_word(3, 0, 1), synth::ret()];
+    let (mut image, entry) = image_from_words(&words);
+    let cell = image.host_malloc(4096);
+    let mut engine = DynEngine::new(image).expect("engine");
+    let mut st = GuestState::default();
+    st.x[1] = cell + 4;
+    match engine.run(entry, &mut st) {
+        EngineOutcome::MemoryFault { pc } => assert_eq!(pc, entry, "misaligned ldxr pc"),
+        other => panic!("expected MemoryFault, got {other}"),
+    }
+    // Failed STXR clears the reservation (DDI0487 B2.12.1): the
+    // follow-up STXR to the originally reserved address also fails.
+    let words = [
+        ldxr_word(3, 0, 1),
+        stxr_word(3, 2, 3, 4),
+        stxr_word(3, 5, 3, 1),
+        synth::ret(),
+    ];
+    let (mut image, entry) = image_from_words(&words);
+    let cell = image.host_malloc(8192);
+    image.memory.write_u64(cell, 0xDEAD).expect("seed");
+    let mut engine = DynEngine::new(image).expect("engine");
+    let mut st = GuestState::default();
+    st.x[1] = cell;
+    st.x[4] = cell + 0x1000;
+    st.x[3] = 0xBEEF;
+    let outcome = engine.run(entry, &mut st);
+    assert!(matches!(outcome, EngineOutcome::MainReturned), "{outcome}");
+    assert_eq!(st.x[2] & 0xFFFF_FFFF, 1, "first stxr fails (wrong granule)");
+    assert_eq!(
+        st.x[5] & 0xFFFF_FFFF,
+        1,
+        "second stxr fails (cleared on attempt)"
+    );
+    assert_eq!(
+        engine.ctx().image.memory.read_u64(cell).expect("cell"),
+        0xDEAD,
+        "no store happened"
+    );
+    // Misaligned STXR with a covering reservation faults.
+    let words = [ldxr_word(3, 0, 1), stxr_word(3, 2, 3, 4), synth::ret()];
+    let (mut image, entry) = image_from_words(&words);
+    let cell = image.host_malloc(4096);
+    let mut engine = DynEngine::new(image).expect("engine");
+    let mut st = GuestState::default();
+    st.x[1] = cell;
+    st.x[4] = cell + 4;
+    st.x[3] = 1;
+    match engine.run(entry, &mut st) {
+        EngineOutcome::MemoryFault { pc } => assert_eq!(pc, entry + 4, "misaligned stxr pc"),
+        other => panic!("expected MemoryFault, got {other}"),
+    }
+}

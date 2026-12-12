@@ -2316,8 +2316,11 @@ fn translate_instr(
             // written. Load-exclusive sets this thread's reservation
             // (128-byte granule, tagged |1); store-exclusive succeeds
             // only while it still matches, else stores nothing and
-            // reports status 1. Acquire/release bits are no-ops under
-            // cooperative scheduling on one host thread.
+            // reports status 1. Cycle 21: ANY store-exclusive
+            // attempt while reserved clears the reservation (local
+            // monitor -> Open, B2.12.1), successful or not.
+            // Acquire/release bits are no-ops under cooperative
+            // scheduling on one host thread.
             ctx.cache.invalidate();
             load_guest_c(buf, &mut ctx.cache, Reg::Rax, rn, true);
             let footprint = if pair || cas_pair { access * 2 } else { access };
@@ -2342,6 +2345,53 @@ fn translate_instr(
                 perm_need,
                 !load || cas || cas_pair,
             );
+            let store_excl = !load && !cas && !cas_pair && !acq_rel;
+            let excl_fail = store_excl.then(|| ctx.fresh_label());
+            let excl_done = store_excl.then(|| ctx.fresh_label());
+            // Alignment (DDI0487 C6.2 STXR/LDXR/CAS "Aborts and
+            // alignment"): loads/CAS/LDAR/STLR fault unconditionally
+            // on misaligned addresses (strict-alignment model for
+            // atomic accesses). Store-exclusive faults only when
+            // the monitors pass (reservation covers the range);
+            // otherwise it fails with status 1 (implementation
+            // latitude chosen here) and clears the reservation.
+            if footprint > 1 && ctx.mode == LowerMode::Engine {
+                let aligned_label = ctx.fresh_label();
+                buf.mov_reg(Reg::Rcx, Operand::Reg(Reg::Rax), OpSize::Q);
+                buf.alu_imm(AluOp::And, Reg::Rcx, (footprint as i64) - 1, OpSize::Q);
+                buf.alu_imm(AluOp::Cmp, Reg::Rcx, 0, OpSize::Q);
+                buf.jcc_label(Cc::E, aligned_label);
+                if let Some(fail_label) = excl_fail {
+                    // Misaligned store-exclusive: fault iff pass.
+                    buf.mov_from(
+                        Reg::Rcx,
+                        Operand::Mem(Mem::new(STATE, EXCL_DISP)),
+                        OpSize::Q,
+                    );
+                    buf.test_reg(Operand::Reg(Reg::Rcx), Reg::Rcx, OpSize::Q);
+                    buf.jcc_label(Cc::E, fail_label);
+                    buf.mov_reg(Reg::Rdx, Operand::Reg(Reg::Rax), OpSize::Q);
+                    buf.alu_imm(AluOp::And, Reg::Rdx, -128, OpSize::Q);
+                    buf.mov_reg(Reg::R8, Operand::Reg(Reg::Rcx), OpSize::Q);
+                    buf.alu_imm(AluOp::And, Reg::R8, -2, OpSize::Q);
+                    buf.alu_reg(AluOp::Cmp, Operand::Reg(Reg::Rdx), Reg::R8, OpSize::Q);
+                    buf.jcc_label(Cc::Ne, fail_label);
+                    buf.mov_reg(Reg::Rdx, Operand::Reg(Reg::Rax), OpSize::Q);
+                    buf.alu_imm(AluOp::Add, Reg::Rdx, footprint as i64, OpSize::Q);
+                    buf.mov_reg(Reg::R8, Operand::Reg(Reg::Rcx), OpSize::Q);
+                    buf.alu_imm(AluOp::And, Reg::R8, -2, OpSize::Q);
+                    buf.alu_imm(AluOp::Add, Reg::R8, 128, OpSize::Q);
+                    buf.alu_reg(AluOp::Cmp, Operand::Reg(Reg::Rdx), Reg::R8, OpSize::Q);
+                    buf.jcc_label(Cc::A, fail_label);
+                    ctx.emit_exit_imm(buf, EXIT_MEMORY_FAULT, pc);
+                } else {
+                    ctx.emit_exit_imm(buf, EXIT_MEMORY_FAULT, pc);
+                }
+                buf.mark_label(aligned_label);
+                ctx.cache.invalidate_host(Reg::Rcx);
+                ctx.cache.invalidate_host(Reg::Rdx);
+                ctx.cache.invalidate_host(Reg::R8);
+            }
             // Rax still holds the guest address here (transform below).
             if load && !cas && !cas_pair && !acq_rel {
                 buf.mov_reg(Reg::R10, Operand::Reg(Reg::Rax), OpSize::Q);
@@ -2353,9 +2403,6 @@ fn translate_instr(
                     OpSize::Q,
                 );
             }
-            let store_excl = !load && !cas && !cas_pair && !acq_rel;
-            let excl_fail = store_excl.then(|| ctx.fresh_label());
-            let excl_done = store_excl.then(|| ctx.fresh_label());
             if let Some(fail_label) = excl_fail {
                 buf.mov_from(
                     Reg::R10,
@@ -2370,6 +2417,16 @@ fn translate_instr(
                 buf.alu_imm(AluOp::And, Reg::R9, -2, OpSize::Q);
                 buf.alu_reg(AluOp::Cmp, Operand::Reg(Reg::R9), Reg::R11, OpSize::Q);
                 buf.jcc_label(Cc::Ne, fail_label);
+                // Range cover: the whole footprint must lie inside
+                // the reserved granule (pair straddling the granule
+                // boundary fails rather than partially succeeding).
+                buf.mov_reg(Reg::R11, Operand::Reg(Reg::Rax), OpSize::Q);
+                buf.alu_imm(AluOp::Add, Reg::R11, footprint as i64, OpSize::Q);
+                buf.mov_reg(Reg::R8, Operand::Reg(Reg::R9), OpSize::Q);
+                buf.alu_imm(AluOp::Add, Reg::R8, 128, OpSize::Q);
+                buf.alu_reg(AluOp::Cmp, Operand::Reg(Reg::R11), Reg::R8, OpSize::Q);
+                buf.jcc_label(Cc::A, fail_label);
+                ctx.cache.invalidate_host(Reg::R8);
             }
             buf.alu_reg(AluOp::Sub, Operand::Reg(Reg::Rax), MEM_VA, OpSize::Q);
             buf.alu_reg(AluOp::Add, Operand::Reg(Reg::Rax), MEM_BASE, OpSize::Q);
@@ -2499,6 +2556,16 @@ fn translate_instr(
             if let (Some(fail_label), Some(done_label)) = (excl_fail, excl_done) {
                 buf.jmp_label(done_label);
                 buf.mark_label(fail_label);
+                // Local monitor transitions Exclusive -> Open on ANY
+                // store-exclusive attempt while reserved (DDI0487
+                // B2.12.1): clear the reservation on failure too.
+                buf.mov_imm(Reg::Rdx, 0, OpSize::Q);
+                buf.mov_to(
+                    Operand::Mem(Mem::new(STATE, EXCL_DISP)),
+                    Reg::Rdx,
+                    OpSize::Q,
+                );
+                ctx.cache.invalidate_host(Reg::Rdx);
                 buf.mov_imm(Reg::Rcx, 1, OpSize::Q);
                 store_guest(buf, Reg::Rcx, rs, false);
                 ctx.cache.invalidate_host(Reg::Rcx);

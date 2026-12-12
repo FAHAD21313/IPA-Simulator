@@ -806,6 +806,10 @@ impl Interpreter {
                     return Err(Self::unsupported(word, cur));
                 }
                 let nbytes = 1usize << size;
+                // Cycle 21: CAS requires natural alignment.
+                if !base.is_multiple_of(nbytes as u64) {
+                    return Err(self.fault_exec(cur, base));
+                }
                 let old = self.load_int(cur, base, nbytes)?;
                 let mask = if nbytes >= 8 {
                     u64::MAX
@@ -828,6 +832,10 @@ impl Interpreter {
                     return Err(Self::unsupported(word, cur));
                 }
                 let elem = 4usize << size;
+                // Cycle 21: CASP requires 16-byte (4-byte-elem: 8) alignment.
+                if !base.is_multiple_of((2 * elem) as u64) {
+                    return Err(self.fault_exec(cur, base));
+                }
                 let mask = if elem >= 8 {
                     u64::MAX
                 } else {
@@ -838,6 +846,12 @@ impl Interpreter {
                 let exp = (self.reg_zr(rs) & mask, self.reg_zr(rs + 1) & mask);
                 let des = (self.reg_zr(rt), self.reg_zr(rt + 1));
                 if old_lo == exp.0 && old_hi == exp.1 {
+                    // Pre-validate the full footprint (pair atomicity
+                    // vs faults: no partial pair write).
+                    self.image
+                        .memory
+                        .check_range(base, (2 * elem) as u64, crate::loader::guest_memory::PROT_W)
+                        .map_err(|f| self.fault_exec(cur, f.addr))?;
                     self.store_int(cur, base, elem, des.0)?;
                     self.store_int(cur, base.wrapping_add(elem as u64), elem, des.1)?;
                 }
@@ -852,6 +866,11 @@ impl Interpreter {
                     return Err(Self::unsupported(word, cur));
                 }
                 let access = 1usize << size;
+                // Cycle 21: LDAR/STLR require natural alignment
+                // (strict-alignment model for atomic accesses).
+                if !base.is_multiple_of(access as u64) {
+                    return Err(self.fault_exec(cur, base));
+                }
                 if load {
                     let v = self.load_int(cur, base, access)?;
                     self.set_reg_zr(rt, v);
@@ -872,7 +891,19 @@ impl Interpreter {
                 1usize << size
             };
             let granule = base & !0x7Fu64;
+            let footprint = if pair { access * 2 } else { access };
+            let misaligned = !base.is_multiple_of(footprint as u64);
+            // MonitorsPass: reservation exists and the whole
+            // footprint lies inside the reserved 128-byte granule.
+            let pass = self.excl_reservation == Some(granule)
+                && base
+                    .checked_add(footprint as u64)
+                    .is_some_and(|e| e <= granule + 128);
             if load {
+                // Cycle 21: load-exclusive requires alignment.
+                if misaligned {
+                    return Err(self.fault_exec(cur, base));
+                }
                 let v1 = self.load_int(cur, base, access)?;
                 let v2 = if pair {
                     self.load_int(cur, base.wrapping_add(access as u64), access)?
@@ -885,9 +916,22 @@ impl Interpreter {
                 }
                 self.set_reg_zr(rt, v1);
             } else {
-                let success = self.excl_reservation == Some(granule);
+                // Store-exclusive alignment (DDI0487 C6.2.450):
+                // fault only when MonitorsPass is TRUE; otherwise
+                // the attempt fails with status 1 (chosen latitude).
+                if misaligned && pass {
+                    return Err(self.fault_exec(cur, base));
+                }
+                // Local monitor -> Open on ANY attempt while
+                // reserved (B2.12.1): clear unconditionally.
+                self.excl_reservation = None;
+                let success = pass && !misaligned;
                 if success {
-                    self.excl_reservation = None;
+                    // Pre-validate pair footprint (no partial writes).
+                    self.image
+                        .memory
+                        .check_range(base, footprint as u64, crate::loader::guest_memory::PROT_W)
+                        .map_err(|f| self.fault_exec(cur, f.addr))?;
                     let v1 = self.reg_zr(rt);
                     self.store_int(cur, base, access, v1)?;
                     if pair {
@@ -6243,6 +6287,162 @@ mod tests {
             outcome.stop_reason,
             TraceStop::MemoryFault,
             "guard store faults"
+        );
+    }
+
+    #[test]
+    fn atomic_alignment_and_clear_on_attempt_cycle21() {
+        use crate::arm64::synth;
+        use crate::macho::MachO;
+        fn run_words(
+            w: Vec<u32>,
+            preset: &dyn Fn(&mut Interpreter),
+        ) -> (TraceOutcome, Interpreter) {
+            let macho =
+                MachO::parse(crate::translator::bench::synth_macho(&w), "synth").expect("synth");
+            let entry = macho.entry_point();
+            let image = crate::loader::load_images(&macho, "synth", &[]).expect("load synth");
+            let mut interp = Interpreter::new(image, entry, None);
+            preset(&mut interp);
+            let out = interp.run_trace(1000);
+            (out, interp)
+        }
+        let ldar_word = |rn: u32, rt: u32| -> u32 {
+            (3 << 30)
+                | (0x08 << 24)
+                | (1 << 23)
+                | (1 << 22)
+                | (31 << 16)
+                | (31 << 10)
+                | (rn << 5)
+                | rt
+        };
+        let ldxp_word = |rt: u32, rt2: u32, rn: u32| -> u32 {
+            (3 << 30)
+                | (0x08 << 24)
+                | (1 << 22)
+                | (1 << 21)
+                | (31 << 16)
+                | (rt2 << 10)
+                | (rn << 5)
+                | rt
+        };
+        let stxp_word = |rs: u32, rt: u32, rt2: u32, rn: u32| -> u32 {
+            (3 << 30) | (0x08 << 24) | (1 << 21) | (rs << 16) | (rt2 << 10) | (rn << 5) | rt
+        };
+        // Misaligned LDXR faults.
+        let (out, _) = run_words(
+            vec![ldxr_word_i(3, 0, 1), synth::ret()],
+            &|it: &mut Interpreter| {
+                let c = it.image.host_malloc(64);
+                it.x[1] = c + 4;
+            },
+        );
+        assert_eq!(out.stop_reason, TraceStop::MemoryFault, "misaligned ldxr");
+        // Misaligned LDAR and CAS fault.
+        let (out, _) = run_words(
+            vec![ldar_word(1, 0), synth::ret()],
+            &|it: &mut Interpreter| {
+                let c = it.image.host_malloc(64);
+                it.x[1] = c + 4;
+            },
+        );
+        assert_eq!(out.stop_reason, TraceStop::MemoryFault, "misaligned ldar");
+        let (out, _) = run_words(
+            vec![cas_word_i(3, 1, 2, 3), synth::ret()],
+            &|it: &mut Interpreter| {
+                let c = it.image.host_malloc(64);
+                it.x[3] = c + 4;
+            },
+        );
+        assert_eq!(out.stop_reason, TraceStop::MemoryFault, "misaligned cas");
+        // Failed STXR clears the reservation (DDI0487 B2.12.1):
+        // second STXR to the originally reserved address also fails.
+        let (out, interp) = run_words(
+            vec![
+                ldxr_word_i(3, 0, 1),
+                stxr_word_i(3, 2, 3, 4),
+                stxr_word_i(3, 5, 3, 1),
+                synth::ret(),
+            ],
+            &|it: &mut Interpreter| {
+                let c = it.image.host_malloc(4096);
+                it.x[1] = c;
+                it.x[4] = c + 0x1000;
+                it.x[3] = 0xBEEF;
+            },
+        );
+        assert_ne!(
+            out.stop_reason,
+            TraceStop::UnsupportedInstruction,
+            "sequence completes"
+        );
+        assert_eq!(
+            interp.x[2] & 0xFFFF_FFFF,
+            1,
+            "first stxr fails (wrong granule)"
+        );
+        assert_eq!(
+            interp.x[5] & 0xFFFF_FFFF,
+            1,
+            "second stxr fails (cleared on attempt)"
+        );
+        // Misaligned STXR with covering reservation faults;
+        // without reservation it fails quietly with status 1.
+        let (out, _) = run_words(
+            vec![ldxr_word_i(3, 0, 1), stxr_word_i(3, 2, 3, 4), synth::ret()],
+            &|it: &mut Interpreter| {
+                let c = it.image.host_malloc(4096);
+                it.x[1] = c;
+                it.x[4] = c + 4;
+                it.x[3] = 1;
+            },
+        );
+        assert_eq!(
+            out.stop_reason,
+            TraceStop::MemoryFault,
+            "misaligned stxr with pass"
+        );
+        let (_out, interp) = run_words(
+            vec![stxr_word_i(3, 2, 3, 4), synth::ret()],
+            &|it: &mut Interpreter| {
+                let c = it.image.host_malloc(4096);
+                it.x[4] = c + 4;
+                it.x[3] = 1;
+            },
+        );
+        // No fault at the STXR itself: status 1 was written (the
+        // trailing RET-to-0 stops the trace afterwards regardless).
+        assert_eq!(interp.x[2] & 0xFFFF_FFFF, 1, "status 1, no alignment fault");
+        // Pair straddling the granule boundary fails (range not
+        // covered), memory unchanged. (A 16-aligned pair can never
+        // straddle a 128-byte granule, so range-cover failure is
+        // unreachable for aligned pairs; the in-granule pair here
+        // must succeed.)
+        let (out, interp) = run_words(
+            vec![ldxp_word(0, 6, 1), stxp_word(2, 3, 7, 1), synth::ret()],
+            &|it: &mut Interpreter| {
+                let c = it.image.host_malloc(4096);
+                let g = c & !0x7Fu64;
+                it.x[1] = g + 112;
+                it.x[3] = 0xAAAA;
+                it.x[7] = 0xBBBB;
+            },
+        );
+        assert_ne!(
+            out.stop_reason,
+            TraceStop::UnsupportedInstruction,
+            "in-granule pair sequence completes"
+        );
+        assert_eq!(interp.x[2] & 0xFFFF_FFFF, 0, "in-granule stxp succeeds");
+        assert_eq!(
+            interp
+                .image
+                .memory
+                .read_u64(interp.x[1])
+                .expect("pair slot"),
+            0xAAAA,
+            "stxp stored first element"
         );
     }
 }
