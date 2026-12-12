@@ -358,6 +358,32 @@ pub(super) fn lower_block_inner(
     // on first entry, so that first capture merges zeros.
     emit_mxcsr_capture_and_sync(&mut buf);
     if mode == LowerMode::Engine {
+        // Cycle 21 code-write invalidation: if converted stores
+        // dirtied executable pages since the last dispatch, exit
+        // to the dispatcher (which flushes the block cache)
+        // instead of executing possibly-stale code here. This
+        // covers chained slot edges that bypass the dispatch loop.
+        // Residual limitation: a store followed by a forward
+        // intra-block branch to already-translated instructions in
+        // the SAME block still executes the stale translation
+        // until the block exits (bounded by one block).
+        let clean_label = ctx.fresh_label();
+        buf.mov_from(
+            Reg::Rcx,
+            Operand::Mem(Mem::new(STATE, DIRTY_HI_DISP)),
+            OpSize::Q,
+        );
+        buf.mov_from(
+            Reg::Rdx,
+            Operand::Mem(Mem::new(STATE, DIRTY_LO_DISP)),
+            OpSize::Q,
+        );
+        buf.alu_reg(AluOp::Cmp, Operand::Reg(Reg::Rcx), Reg::Rdx, OpSize::Q);
+        buf.jcc_label(Cc::Be, clean_label);
+        ctx.emit_exit_imm(&mut buf, EXIT_NEXT, instrs[0].0);
+        buf.mark_label(clean_label);
+    }
+    if mode == LowerMode::Engine {
         // Budget gate at the post-prologue entry: chained edges and
         // dispatcher entries both land here, so looping through
         // chained blocks still decrements. Block-granular: the gate
@@ -2308,7 +2334,14 @@ fn translate_instr(
             } else {
                 crate::loader::guest_memory::PROT_W
             };
-            emit_perm_check(buf, ctx, pc, footprint as u64, perm_need);
+            emit_perm_check(
+                buf,
+                ctx,
+                pc,
+                footprint as u64,
+                perm_need,
+                !load || cas || cas_pair,
+            );
             // Rax still holds the guest address here (transform below).
             if load && !cas && !cas_pair && !acq_rel {
                 buf.mov_reg(Reg::R10, Operand::Reg(Reg::Rax), OpSize::Q);

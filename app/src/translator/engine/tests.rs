@@ -2384,3 +2384,39 @@ fn engine_perm_faults_cycle21() {
         "no partial write on perm fault"
     );
 }
+
+#[test]
+fn engine_self_modifying_code_invalidation_cycle21() {
+    // Guest stores a RET over the movz at instr6, then branches
+    // there. The code page is made writable for the test (RWX
+    // segment analogue). Without invalidation the stale compiled
+    // movz would execute (x0=0x11); with it the block recompiles
+    // and RET executes (x0 keeps the RET bit pattern).
+    let movk_ret = 0xF280_0000u32 | (1 << 21) | (0xD65F << 5);
+    let words = [
+        synth::movz(true, 0x03C0, 0, 0),
+        movk_ret,
+        synth::adrp(1, 0),
+        synth::add_sub_imm(true, false, false, 24, false, 1, 1),
+        synth::ldst_unsigned(3, 0, 0, 1, 0), // str x0, [x1]
+        0xD61F_0020,                         // br x1 (indirect: exits block to dispatcher)
+        synth::movz(true, 0x11, 0, 0),       // overwritten by RET at runtime
+        synth::ret(),
+    ];
+    let (mut image, entry) = image_from_words(&words);
+    // Make the code page writable (test-only RWX analogue).
+    image.memory.set_range_prot(
+        entry & !0xFFF,
+        (entry & !0xFFF) + 0x1000,
+        crate::loader::guest_memory::PROT_W,
+        true,
+    );
+    let mut engine = DynEngine::new(image).expect("engine");
+    let mut st = GuestState::default();
+    let outcome = engine.run(entry, &mut st);
+    assert!(matches!(outcome, EngineOutcome::MainReturned), "{outcome}");
+    assert_eq!(
+        st.x[0], 0xD65F_03C0,
+        "recompiled RET executed, not stale movz"
+    );
+}

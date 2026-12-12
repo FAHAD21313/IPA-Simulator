@@ -1740,6 +1740,18 @@ impl DynEngine {
         state.pc = entry;
         let mut pc = entry;
         loop {
+            // Cycle 21: guest writes to executable pages dirty the
+            // compiled cache; flush (full arena reset at this
+            // dispatcher boundary) before dispatching again so
+            // self-modifying code recompiles instead of executing
+            // stale blocks. No-op when nothing was written.
+            if state.code_dirty_hi > state.code_dirty_lo {
+                state.code_dirty_lo = 0;
+                state.code_dirty_hi = 0;
+                if let Err(o) = self.flush_arena() {
+                    return o;
+                }
+            }
             if pc == GUEST_CALLBACK_SENTINEL {
                 match self.callback_stack.pop() {
                     Some((_ret_pc, ret_val)) if ret_val == THREAD_EXIT_MARKER => {

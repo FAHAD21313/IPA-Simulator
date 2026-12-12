@@ -11,11 +11,11 @@
 //! unchanged.
 
 use super::{
-    AluOp, Cc, CodeBuffer, EXIT_MEMORY_FAULT, LdStKind, LowerCtx, LowerMode, MEM_BASE, MEM_VA, Mem,
-    OpSize, Operand, PERM_BASE_DISP, Reg, STATE, ShiftOp, TranslateError, load_guest_c,
-    store_guest, v_disp,
+    AluOp, Cc, CodeBuffer, DIRTY_HI_DISP, DIRTY_LO_DISP, EXIT_MEMORY_FAULT, LdStKind, LowerCtx,
+    LowerMode, MEM_BASE, MEM_VA, Mem, OpSize, Operand, PERM_BASE_DISP, Reg, STATE, ShiftOp,
+    TranslateError, load_guest_c, store_guest, v_disp,
 };
-use crate::loader::guest_memory::{PROT_R, PROT_W};
+use crate::loader::guest_memory::{PROT_R, PROT_W, PROT_X};
 
 pub(super) fn mask_for(width: u32, sf: bool) -> u64 {
     let datasize: u32 = if sf { 64 } else { 32 };
@@ -95,6 +95,7 @@ pub(super) fn emit_perm_check(
     pc: u64,
     footprint: u64,
     need: u8,
+    is_store: bool,
 ) {
     if ctx.mem_len.is_none() {
         return;
@@ -125,6 +126,58 @@ pub(super) fn emit_perm_check(
         buf.jcc_label(Cc::E, ok_label);
         ctx.emit_exit_imm(buf, EXIT_MEMORY_FAULT, pc);
         buf.mark_label(ok_label);
+        if is_store && !last {
+            // Cycle 21 code-write tracking: a store into an
+            // executable page marks the dirty range so the
+            // dispatcher flushes stale compiled blocks before
+            // executing them again. Reload the raw perm byte
+            // (rdx currently holds bits&need; rcx still holds the
+            // page index) and test PROT_X.
+            let skip_dirty = ctx.fresh_label();
+            let skip_lo = ctx.fresh_label();
+            let skip_hi = ctx.fresh_label();
+            buf.mov_from(
+                Reg::Rdx,
+                Operand::Mem(Mem::new(STATE, PERM_BASE_DISP)),
+                OpSize::Q,
+            );
+            buf.movzx(
+                Reg::Rdx,
+                Operand::Mem(Mem::indexed(Reg::Rdx, Reg::Rcx, 1, 0)),
+                OpSize::B,
+            );
+            buf.test_imm(Reg::Rdx, i64::from(PROT_X), OpSize::D);
+            buf.jcc_label(Cc::E, skip_dirty);
+            buf.mov_from(
+                Reg::Rcx,
+                Operand::Mem(Mem::new(STATE, DIRTY_LO_DISP)),
+                OpSize::Q,
+            );
+            buf.alu_reg(AluOp::Cmp, Operand::Reg(Reg::Rcx), Reg::Rax, OpSize::Q);
+            buf.jcc_label(Cc::Be, skip_lo);
+            buf.mov_to(
+                Operand::Mem(Mem::new(STATE, DIRTY_LO_DISP)),
+                Reg::Rax,
+                OpSize::Q,
+            );
+            buf.mark_label(skip_lo);
+            buf.mov_reg(Reg::Rcx, Operand::Reg(Reg::Rax), OpSize::Q);
+            buf.alu_imm(AluOp::Add, Reg::Rcx, footprint as i64, OpSize::Q);
+            buf.mov_from(
+                Reg::Rdx,
+                Operand::Mem(Mem::new(STATE, DIRTY_HI_DISP)),
+                OpSize::Q,
+            );
+            buf.alu_reg(AluOp::Cmp, Operand::Reg(Reg::Rdx), Reg::Rcx, OpSize::Q);
+            buf.jcc_label(Cc::Ae, skip_hi);
+            buf.mov_to(
+                Operand::Mem(Mem::new(STATE, DIRTY_HI_DISP)),
+                Reg::Rcx,
+                OpSize::Q,
+            );
+            buf.mark_label(skip_hi);
+            buf.mark_label(skip_dirty);
+        }
     };
     check_page(buf, ctx, false);
     if footprint > 1 {
@@ -187,7 +240,14 @@ pub(super) fn lower_ldst_access(
     } else {
         PROT_R
     };
-    emit_perm_check(buf, ctx, pc, access as u64, need);
+    emit_perm_check(
+        buf,
+        ctx,
+        pc,
+        access as u64,
+        need,
+        matches!(kind, LdStKind::Store),
+    );
     buf.alu_reg(AluOp::Sub, Operand::Reg(Reg::Rax), MEM_VA, OpSize::Q);
     buf.alu_reg(AluOp::Add, Operand::Reg(Reg::Rax), MEM_BASE, OpSize::Q);
     ctx.cache.invalidate_host(Reg::Rax);
@@ -330,7 +390,14 @@ pub(super) fn lower_pair(
         }
     }
     emit_bounds_check(buf, ctx, pc, idx, footprint);
-    emit_perm_check(buf, ctx, pc, footprint, if load { PROT_R } else { PROT_W });
+    emit_perm_check(
+        buf,
+        ctx,
+        pc,
+        footprint,
+        if load { PROT_R } else { PROT_W },
+        !load,
+    );
     buf.alu_reg(AluOp::Sub, Operand::Reg(Reg::Rax), MEM_VA, OpSize::Q);
     buf.alu_reg(AluOp::Add, Operand::Reg(Reg::Rax), MEM_BASE, OpSize::Q);
     ctx.cache.invalidate_host(Reg::Rax);

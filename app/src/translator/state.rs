@@ -45,6 +45,13 @@ pub struct GuestState {
     pub perm_base: u64,
     /// Number of guest pages covered by `perm_base`.
     pub perm_pages: u64,
+    /// Cycle 21 code-write tracking: [lo, hi) guest range written
+    /// by translated stores into executable pages since the last
+    /// dispatcher check (0,0 = clean). The dispatcher flushes the
+    /// block cache when this is nonempty so self-modifying guest
+    /// code is recompiled instead of executing stale blocks.
+    pub code_dirty_lo: u64,
+    pub code_dirty_hi: u64,
 }
 
 pub(super) const SP_DISP: i32 = std::mem::offset_of!(GuestState, sp) as i32;
@@ -55,6 +62,8 @@ pub(super) const EXCL_DISP: i32 = std::mem::offset_of!(GuestState, excl_reservat
 pub(super) const FPCR_DISP: i32 = std::mem::offset_of!(GuestState, fpcr) as i32;
 pub(super) const FPSR_DISP: i32 = std::mem::offset_of!(GuestState, fpsr) as i32;
 pub(super) const PERM_BASE_DISP: i32 = std::mem::offset_of!(GuestState, perm_base) as i32;
+pub(super) const DIRTY_LO_DISP: i32 = std::mem::offset_of!(GuestState, code_dirty_lo) as i32;
+pub(super) const DIRTY_HI_DISP: i32 = std::mem::offset_of!(GuestState, code_dirty_hi) as i32;
 
 pub(super) fn x_disp(reg: u8) -> i32 {
     (u32::from(reg) * 8) as i32

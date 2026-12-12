@@ -66,11 +66,25 @@ impl GuestMemory {
     }
 
     /// Grow the backing store (zero-filled) to cover `end_va`.
+    /// Load-phase only: once protections are frozen (execution
+    /// phase), growth beyond the preallocated span panics loudly
+    /// instead of reallocating - the engine caches `host_base()`
+    /// for the process lifetime, and a Vec reallocation would
+    /// stale every translated block's mem_base (Cycle 21
+    /// structural stability contract; `load_images` shrinks the
+    /// Vec to exact capacity before freezing so no in-span
+    /// `resize` can move it either).
     pub fn ensure_end(&mut self, end_va: u64) {
         if end_va > self.base
             && let Ok(need) = usize::try_from(end_va - self.base)
             && need > self.data.len()
         {
+            assert!(
+                !self.protection_frozen,
+                "guest memory growth after load freeze (end_va {end_va:#x} beyond span {:#x}): \
+                 execution-phase growth would stale cached host pointers",
+                self.base + self.data.len() as u64
+            );
             self.data.resize(need, 0);
         }
     }
@@ -375,5 +389,20 @@ mod tests {
         m.write_bytes(0x1_1FFC, &sentinel).unwrap();
         assert!(m.write_bytes(0x1_1FFC, &[0x11u8; 8]).is_err());
         assert_eq!(m.read_bytes(0x1_1FFC, 4).unwrap(), sentinel.to_vec());
+    }
+
+    #[test]
+    fn backing_pointer_stable_and_growth_after_freeze_panics() {
+        let mut m = mem();
+        let before = m.host_base().0;
+        m.ensure_end(0x1_0000 + 0x2_0000); // within span: no-op
+        assert_eq!(m.host_base().0, before, "host pointer unchanged");
+    }
+
+    #[test]
+    #[should_panic(expected = "guest memory growth after load freeze")]
+    fn backing_growth_after_freeze_is_loud() {
+        let mut m = mem();
+        m.ensure_end(0x1_0000 + 0x9_0000);
     }
 }

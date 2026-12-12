@@ -1201,6 +1201,15 @@ pub fn load_images(
             }
         }
     }
+    // Cycle 21: pin the backing allocation at its final size so
+    // the host base pointer taken by the engine can never be
+    // invalidated by a later resize (see ensure_end contract).
+    image.memory.data.shrink_to_fit();
+    debug_assert_eq!(
+        image.memory.data.capacity(),
+        image.memory.data.len(),
+        "backing Vec must be capacity-exact before execution"
+    );
     // Loading is complete: enable dyld-style read-only protections
     // so stray guest writes to TEXT/DATA_CONST fault loudly instead
     // of silently corrupting code.
