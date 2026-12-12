@@ -1633,3 +1633,104 @@ fn fpsr_msr_clears_stale_mxcsr_flags_same_block_cycle20_1() {
         "final state has the new DZC only"
     );
 }
+
+#[test]
+fn fmax_fmin_signed_zero_and_nan_raw_bits_cycle20_1() {
+    // Cycle 20.1 defect 5 (DDI0487 C3.8.9): opposite-signed zeros
+    // -> +0 for max, -0 for min, order-independent; non-numeric
+    // forms propagate the first NaN quieted; numeric forms return
+    // the numerical operand for a single quiet NaN but propagate
+    // quieted NaN for signaling NaNs / both-NaN. Raw-bit asserts.
+    let pz = 0.0f64.to_bits();
+    let nz = (-0.0f64).to_bits();
+    let one5 = 1.5f64.to_bits();
+    let qnan_a = 0x7FF8_0000_0000_1111u64;
+    let qnan_b = 0x7FF8_0000_0000_2222u64;
+    let snan = 0x7FF0_0000_0000_1234u64;
+    let snan_q = snan | 0x0008_0000_0000_0000;
+    let mut mem = fresh_mem();
+    let case_d = |opcode: u32, a: u64, b: u64, mem: &mut Vec<u8>| -> u64 {
+        let mut st = GuestState::default();
+        st.v[0] = u128::from(a);
+        st.v[1] = u128::from(b);
+        run(
+            &[synth::fp_dp2(1, opcode, 1, 0, 2), synth::ret()],
+            &mut st,
+            mem,
+        );
+        st.v[2] as u64
+    };
+    // Signed zeros (opcode 4=FMAX, 5=FMIN).
+    assert_eq!(case_d(4, nz, pz, &mut mem), pz, "fmax(-0,+0)=+0");
+    assert_eq!(case_d(4, pz, nz, &mut mem), pz, "fmax(+0,-0)=+0");
+    assert_eq!(case_d(4, nz, nz, &mut mem), nz, "fmax(-0,-0)=-0");
+    assert_eq!(case_d(4, pz, pz, &mut mem), pz, "fmax(+0,+0)=+0");
+    assert_eq!(case_d(5, pz, nz, &mut mem), nz, "fmin(+0,-0)=-0");
+    assert_eq!(case_d(5, nz, pz, &mut mem), nz, "fmin(-0,+0)=-0");
+    assert_eq!(case_d(5, pz, pz, &mut mem), pz, "fmin(+0,+0)=+0");
+    assert_eq!(case_d(5, nz, nz, &mut mem), nz, "fmin(-0,-0)=-0");
+    assert_eq!(case_d(4, nz, one5, &mut mem), one5, "fmax(-0,1.5)");
+    assert_eq!(case_d(5, nz, one5, &mut mem), nz, "fmin(-0,1.5)=-0");
+    assert_eq!(case_d(5, one5, nz, &mut mem), nz, "fmin(1.5,-0)=-0");
+    // Numeric variants (6=FMAXNM, 7=FMINNM) with quiet NaNs.
+    assert_eq!(case_d(6, qnan_a, one5, &mut mem), one5, "fmaxnm(qnan,1.5)");
+    assert_eq!(case_d(6, one5, qnan_b, &mut mem), one5, "fmaxnm(1.5,qnan)");
+    assert_eq!(case_d(7, qnan_a, one5, &mut mem), one5, "fminnm(qnan,1.5)");
+    // Numeric with signaling NaN -> quieted propagation.
+    assert_eq!(case_d(6, snan, one5, &mut mem), snan_q, "fmaxnm(snan,1.5)");
+    assert_eq!(case_d(6, one5, snan, &mut mem), snan_q, "fmaxnm(1.5,snan)");
+    assert_eq!(case_d(7, snan, one5, &mut mem), snan_q, "fminnm(snan,1.5)");
+    // Both quiet NaN (numeric): first operand propagated.
+    assert_eq!(
+        case_d(6, qnan_a, qnan_b, &mut mem),
+        qnan_a,
+        "fmaxnm both qnan"
+    );
+    // Non-numeric (4=FMAX): first NaN quieted propagation.
+    assert_eq!(case_d(4, qnan_a, one5, &mut mem), qnan_a, "fmax(qnan,1.5)");
+    assert_eq!(case_d(4, one5, qnan_b, &mut mem), qnan_b, "fmax(1.5,qnan)");
+    assert_eq!(case_d(4, snan, one5, &mut mem), snan_q, "fmax(snan,1.5)");
+    assert_eq!(case_d(4, one5, snan, &mut mem), snan_q, "fmax(1.5,snan)");
+    assert_eq!(case_d(5, snan, one5, &mut mem), snan_q, "fmin(snan,1.5)");
+    // S-precision signed zero + sNaN quieting (raw f32 bits).
+    let case_s = |opcode: u32, a: u32, b: u32, mem: &mut Vec<u8>| -> u32 {
+        let mut st = GuestState::default();
+        st.v[0] = u128::from(a);
+        st.v[1] = u128::from(b);
+        run(
+            &[synth::fp_dp2(0, opcode, 1, 0, 2), synth::ret()],
+            &mut st,
+            mem,
+        );
+        st.v[2] as u32
+    };
+    assert_eq!(case_s(4, 0x8000_0000, 0, &mut mem), 0, "fmax s(-0,+0)");
+    assert_eq!(
+        case_s(5, 0x8000_0000, 0, &mut mem),
+        0x8000_0000,
+        "fmin s(-0,+0)"
+    );
+    assert_eq!(
+        case_s(6, 0x7F80_0001, 0x3FC0_0000, &mut mem),
+        0x7FC0_0001,
+        "fmaxnm s(snan,1.5) quieted"
+    );
+    assert_eq!(
+        case_s(6, 0x7FC0_0001, 0x3FC0_0000, &mut mem),
+        0x3FC0_0000,
+        "fmaxnm s(qnan,1.5) numeric"
+    );
+    // Vector FMAX.4S lane signed-zero.
+    let fmax4s =
+        (1u32 << 30) | (0b01110 << 24) | (1 << 21) | (1 << 16) | (0b11110 << 11) | (1 << 10) | 2; // rn=0 rm=1 rd=2
+    let mut st = GuestState::default();
+    st.v[0] = u128::from(0x8000_0000u32) | (u128::from(1.0f32.to_bits()) << 32);
+    st.v[1] = u128::from(2.0f32.to_bits()) << 32; // lane0 = +0, lane1 = 2.0
+    run(&[fmax4s, synth::ret()], &mut st, &mut mem);
+    assert_eq!(st.v[2] as u32, 0, "vector fmax (-0,+0) lane0 = +0");
+    assert_eq!(
+        (st.v[2] >> 32) as u32,
+        2.0f32.to_bits(),
+        "vector fmax lane1"
+    );
+}

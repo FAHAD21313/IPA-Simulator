@@ -195,40 +195,49 @@ fn fp_compare_flags(a: f64, b: f64) -> (bool, bool, bool, bool) {
     }
 }
 
-fn fp_max(a: f64, b: f64, numeric: bool) -> f64 {
+/// Quiet-bit OR for propagated NaNs (DDI0487 C3.8.9: FPMax/FPMin
+/// return a quiet NaN when either operand is NaN). In the f64
+/// domain; S/H operands arrive f32/f16-exact in f64, so the quiet
+/// bit maps correctly on the way back down.
+fn fp_quiet(x: f64) -> f64 {
+    f64::from_bits(x.to_bits() | 0x0008_0000_0000_0000)
+}
+
+fn fp_is_snan(x: f64) -> bool {
+    x.is_nan() && x.to_bits() & 0x0008_0000_0000_0000 == 0
+}
+
+/// Shared FMAX/FMIN selection (DDI0487 C3.8.9): numeric variants
+/// return the numerical operand for a single quiet NaN but
+/// propagate a quieted NaN for signaling NaNs or both-NaN;
+/// non-numeric variants always propagate the first NaN quieted.
+/// Opposite-signed zeros: max -> +0, min -> -0 (order-free);
+/// same-sign zeros keep their sign.
+fn fp_maxmin(a: f64, b: f64, numeric: bool, is_min: bool) -> f64 {
     if a.is_nan() || b.is_nan() {
         if numeric {
             if a.is_nan() && b.is_nan() {
-                a
-            } else if a.is_nan() {
-                b
-            } else {
-                a
+                return fp_quiet(a);
             }
-        } else {
-            f64::NAN
+            if a.is_nan() {
+                return if fp_is_snan(a) { fp_quiet(a) } else { b };
+            }
+            return if fp_is_snan(b) { fp_quiet(b) } else { a };
         }
-    } else {
-        a.max(b)
+        return fp_quiet(if a.is_nan() { a } else { b });
     }
+    if a == 0.0 && b == 0.0 && a.is_sign_negative() != b.is_sign_negative() {
+        return if is_min { -0.0 } else { 0.0 };
+    }
+    if is_min { a.min(b) } else { a.max(b) }
+}
+
+fn fp_max(a: f64, b: f64, numeric: bool) -> f64 {
+    fp_maxmin(a, b, numeric, false)
 }
 
 fn fp_min(a: f64, b: f64, numeric: bool) -> f64 {
-    if a.is_nan() || b.is_nan() {
-        if numeric {
-            if a.is_nan() && b.is_nan() {
-                a
-            } else if a.is_nan() {
-                b
-            } else {
-                a
-            }
-        } else {
-            f64::NAN
-        }
-    } else {
-        a.min(b)
-    }
+    fp_maxmin(a, b, numeric, true)
 }
 
 impl Interpreter {
@@ -6059,5 +6068,57 @@ mod tests {
             },
         );
         assert_eq!(i.vec_regs[0], p16(expect), "addp.16b Rd==Rn");
+    }
+
+    #[test]
+    fn fmax_fmin_signed_zero_and_nan_raw_bits_cycle20_1() {
+        use crate::arm64::synth;
+        use crate::macho::MachO;
+        fn run_words(w: Vec<u32>, preset: &dyn Fn(&mut Interpreter)) -> Interpreter {
+            let macho =
+                MachO::parse(crate::translator::bench::synth_macho(&w), "synth").expect("synth");
+            let entry = macho.entry_point();
+            let image = crate::loader::load_images(&macho, "synth", &[]).expect("load synth");
+            let mut interp = Interpreter::new(image, entry, None);
+            preset(&mut interp);
+            let _ = interp.run_trace(10000);
+            interp
+        }
+        let pz = 0.0f64.to_bits();
+        let nz = (-0.0f64).to_bits();
+        let one5 = 1.5f64.to_bits();
+        let qnan_a = 0x7FF8_0000_0000_1111u64;
+        let snan = 0x7FF0_0000_0000_1234u64;
+        let snan_q = snan | 0x0008_0000_0000_0000;
+        let case_d = |opcode: u32, a: u64, b: u64| -> u64 {
+            let i = run_words(
+                vec![synth::fp_dp2(1, opcode, 1, 0, 2), synth::ret()],
+                &|it: &mut Interpreter| {
+                    it.vec_regs[0] = u128::from(a);
+                    it.vec_regs[1] = u128::from(b);
+                },
+            );
+            i.vec_regs[2] as u64
+        };
+        assert_eq!(case_d(4, nz, pz), pz, "fmax(-0,+0)=+0");
+        assert_eq!(case_d(4, pz, nz), pz, "fmax(+0,-0)=+0");
+        assert_eq!(case_d(4, nz, nz), nz, "fmax(-0,-0)=-0");
+        assert_eq!(case_d(5, pz, nz), nz, "fmin(+0,-0)=-0");
+        assert_eq!(case_d(5, nz, pz), nz, "fmin(-0,+0)=-0");
+        assert_eq!(case_d(5, pz, pz), pz, "fmin(+0,+0)=+0");
+        assert_eq!(case_d(6, qnan_a, one5), one5, "fmaxnm(qnan,1.5)");
+        assert_eq!(case_d(6, snan, one5), snan_q, "fmaxnm(snan,1.5) quieted");
+        assert_eq!(case_d(6, one5, snan), snan_q, "fmaxnm(1.5,snan) quieted");
+        assert_eq!(case_d(4, snan, one5), snan_q, "fmax(snan,1.5) quieted");
+        assert_eq!(case_d(4, one5, snan), snan_q, "fmax(1.5,snan) quieted");
+        // S-precision: -0 vs +0 raw bits after the f64 round-trip.
+        let i = run_words(
+            vec![synth::fp_dp2(0, 5, 1, 0, 2), synth::ret()],
+            &|it: &mut Interpreter| {
+                it.vec_regs[0] = u128::from(0x8000_0000u32);
+                it.vec_regs[1] = u128::from(0u32);
+            },
+        );
+        assert_eq!(i.vec_regs[2] as u32, 0x8000_0000, "fmin s(-0,+0)=-0");
     }
 }

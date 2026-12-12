@@ -278,15 +278,16 @@ impl CodeBuffer {
         Ok(())
     }
 
-    fn emit_rex(&mut self, w: bool, size: OpSize, r: bool, x: bool, b: bool) {
+    fn emit_rex(&mut self, w: bool, size: OpSize, r: bool, x: bool, b: bool, force: bool) {
         if size == OpSize::W {
             self.emit_u8(0x66);
         }
         let rex = 0x40 | u8::from(w) << 3 | u8::from(r) << 2 | u8::from(x) << 1 | u8::from(b);
         // Emit whenever any bit is set. A bare REX is also required to
-        // address SPL/BPL/SIL/DIL and r8b-r15b in 8-bit forms; callers pass
-        // extended=true for those registers, which sets a bit above.
-        if rex != 0x40 {
+        // address SPL/BPL/SIL/DIL (regs 4..7) in 8-bit forms: without
+        // it those encodings mean the legacy high-byte registers
+        // AH/CH/DH/BH (Cycle 20.1: setcc sil encoded as setcc dh).
+        if rex != 0x40 || force {
             self.emit_u8(rex);
         }
     }
@@ -296,7 +297,10 @@ impl CodeBuffer {
     fn emit_rm(&mut self, opcode: &[u8], reg_field: u32, rm: Operand, size: OpSize) {
         let info = rm_info(reg_field, &rm);
         let w = size == OpSize::Q;
-        self.emit_rex(w, size, info.rex_r, info.rex_x, info.rex_b);
+        let force_rex = size == OpSize::B
+            && ((reg_field < 8 && (4..=7).contains(&reg_field))
+                || matches!(rm, Operand::Reg(r) if (4..=7).contains(&r.idx())));
+        self.emit_rex(w, size, info.rex_r, info.rex_x, info.rex_b, force_rex);
         self.emit(opcode);
         self.emit(&info.bytes);
     }
@@ -509,7 +513,7 @@ impl CodeBuffer {
         if prefix != 0 {
             self.emit_u8(prefix);
         }
-        self.emit_rex(w, OpSize::D, info.rex_r, info.rex_x, info.rex_b);
+        self.emit_rex(w, OpSize::D, info.rex_r, info.rex_x, info.rex_b, false);
         self.emit(&[0x0F, opcode]);
         self.emit(&info.bytes);
     }
@@ -621,7 +625,7 @@ impl CodeBuffer {
     pub fn roundss(&mut self, dst: Reg, src: Operand, imm8: u8) {
         let info = rm_info(dst.idx(), &src);
         self.emit_u8(0x66);
-        self.emit_rex(false, OpSize::D, info.rex_r, info.rex_x, info.rex_b);
+        self.emit_rex(false, OpSize::D, info.rex_r, info.rex_x, info.rex_b, false);
         self.emit(&[0x0F, 0x3A, 0x0A]);
         self.emit(&info.bytes);
         self.emit_u8(imm8);
@@ -629,7 +633,7 @@ impl CodeBuffer {
     pub fn roundsd(&mut self, dst: Reg, src: Operand, imm8: u8) {
         let info = rm_info(dst.idx(), &src);
         self.emit_u8(0x66);
-        self.emit_rex(false, OpSize::D, info.rex_r, info.rex_x, info.rex_b);
+        self.emit_rex(false, OpSize::D, info.rex_r, info.rex_x, info.rex_b, false);
         self.emit(&[0x0F, 0x3A, 0x0B]);
         self.emit(&info.bytes);
         self.emit_u8(imm8);
@@ -785,6 +789,22 @@ mod tests {
         let mut c = CodeBuffer::new();
         c.stmxcsr(Operand::Mem(Mem::new(Reg::Rsp, 164)));
         assert_eq!(hex(&c), "0f ae 9c 24 a4 00 00 00");
+    }
+
+    #[test]
+    fn setcc_low_byte_rex_canonical_bytes() {
+        // Cycle 20.1: 8-bit forms on SPL/BPL/SIL/DIL require a
+        // bare REX; without it sil encodes as legacy dh.
+        let mut c = CodeBuffer::new();
+        c.setcc(Cc::E, Reg::Rsi);
+        assert_eq!(hex(&c), "40 0f 94 c6");
+        let mut c = CodeBuffer::new();
+        c.setcc(Cc::Ne, Reg::Rdi);
+        assert_eq!(hex(&c), "40 0f 95 c7");
+        // Extended regs already carried REX.B: unchanged.
+        let mut c = CodeBuffer::new();
+        c.setcc(Cc::E, Reg::R10);
+        assert_eq!(hex(&c), "41 0f 94 c2");
     }
 
     #[test]

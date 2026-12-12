@@ -51,9 +51,56 @@ pub(super) fn emit_load_fp_const(
     }
 }
 
-/// FMAX/FMIN (numeric=false: NaN propagates; numeric=true: MAXNM/MINNM
-/// returns the non-NaN operand). Operands in xmm0 (a) and xmm1 (b);
-/// result in xmm0.
+/// Emit into `out` (0/1) whether the FP bit pattern in `bits_reg`
+/// is a NaN (`signaling=false`: any NaN; `signaling=true`: signaling
+/// NaN only). Uses r11/rsi scratch; preserves r8/r9 sources when
+/// `bits_reg` is one of them by reading into `out` first.
+#[allow(clippy::too_many_arguments)]
+fn emit_fp_nan_flag(buf: &mut CodeBuffer, bits_reg: Reg, out: Reg, is_d: bool, signaling: bool) {
+    let size = if is_d { OpSize::Q } else { OpSize::D };
+    let (expmask, mantmask, quietbit): (i64, i64, i64) = if is_d {
+        (
+            0x7FF0_0000_0000_0000u64 as i64,
+            0x000F_FFFF_FFFF_FFFF,
+            0x0008_0000_0000_0000,
+        )
+    } else {
+        (0x7F80_0000, 0x007F_FFFF, 0x0040_0000)
+    };
+    // out = (exp == all-ones) && (mantissa != 0)
+    buf.mov_imm(Reg::R11, expmask, size);
+    buf.mov_reg(out, Operand::Reg(bits_reg), size);
+    buf.alu_reg(AluOp::And, Operand::Reg(out), Reg::R11, size);
+    buf.alu_reg(AluOp::Cmp, Operand::Reg(out), Reg::R11, size);
+    buf.setcc(Cc::E, out);
+    buf.movzx(out, Operand::Reg(out), OpSize::B);
+    buf.mov_imm(Reg::R11, mantmask, size);
+    buf.mov_reg(Reg::Rsi, Operand::Reg(bits_reg), size);
+    buf.alu_reg(AluOp::And, Operand::Reg(Reg::Rsi), Reg::R11, size);
+    buf.alu_imm(AluOp::Cmp, Reg::Rsi, 0, size);
+    buf.setcc(Cc::Ne, Reg::Rsi);
+    buf.movzx(Reg::Rsi, Operand::Reg(Reg::Rsi), OpSize::B);
+    buf.alu_reg(AluOp::And, Operand::Reg(out), Reg::Rsi, size);
+    if signaling {
+        // ... && quiet bit clear
+        buf.mov_imm(Reg::R11, quietbit, size);
+        buf.mov_reg(Reg::Rsi, Operand::Reg(bits_reg), size);
+        buf.alu_reg(AluOp::And, Operand::Reg(Reg::Rsi), Reg::R11, size);
+        buf.alu_imm(AluOp::Cmp, Reg::Rsi, 0, size);
+        buf.setcc(Cc::E, Reg::Rsi);
+        buf.movzx(Reg::Rsi, Operand::Reg(Reg::Rsi), OpSize::B);
+        buf.alu_reg(AluOp::And, Operand::Reg(out), Reg::Rsi, size);
+    }
+}
+
+/// FMAX/FMIN (numeric=false: NaN propagates quieted; numeric=true:
+/// MAXNM/MINNM returns the numerical operand for a single quiet
+/// NaN, also propagates quieted for signaling/both NaN - DDI0487
+/// C3.8.9). Signed zeros: opposite-signed zeros give +0 for max and
+/// -0 for min regardless of order (raw SSE MAXSD/MINSD would keep
+/// the destination sign, so both-zero operands are special-cased).
+/// Operands in xmm0 (a) and xmm1 (b); result in xmm0. Clobbers
+/// r8/r9/r10/r11/rsi GPR scratch.
 pub(super) fn emit_fp_maxmin(
     buf: &mut CodeBuffer,
     ctx: &mut LowerCtx,
@@ -63,10 +110,59 @@ pub(super) fn emit_fp_maxmin(
 ) {
     let is_d = ftype == 1;
     let p = if is_d { 0xF2 } else { 0xF3 };
+    let size = if is_d { OpSize::Q } else { OpSize::D };
+    let (absmask, signbit, quietbit): (i64, i64, i64) = if is_d {
+        (
+            0x7FFF_FFFF_FFFF_FFFFu64 as i64,
+            0x8000_0000_0000_0000u64 as i64,
+            0x0008_0000_0000_0000,
+        )
+    } else {
+        (0x7FFF_FFFF, 0x8000_0000u32 as i32 as i64, 0x0040_0000)
+    };
+    let sse_label = ctx.fresh_label();
     let nan_label = ctx.fresh_label();
     let done_label = ctx.fresh_label();
+    let res_a_quiet = ctx.fresh_label();
+    let res_b_quiet = ctx.fresh_label();
+    let res_a = ctx.fresh_label();
+    let res_b = ctx.fresh_label();
+    let a_not_nan = ctx.fresh_label();
+    let a_only_nan = ctx.fresh_label();
+    // Snapshot operand bits: r8 = a, r9 = b (zero-extended for S).
+    buf.movq_gpr_xmm(Reg::R8, Reg::Rax, is_d);
+    buf.movq_gpr_xmm(Reg::R9, Reg::Rcx, is_d);
     buf.ucomiss(Reg::Rax, Operand::Reg(Reg::Rcx), is_d);
     buf.jcc_label(Cc::P, nan_label);
+    // Both-zero with different signs -> ARM result sign (max +0,
+    // min -0); same-sign zeros fall through to SSE (dest sign is
+    // already the ARM sign), as does any nonzero operand.
+    buf.mov_imm(Reg::R11, absmask, size);
+    buf.mov_reg(Reg::R10, Operand::Reg(Reg::R8), size);
+    buf.alu_reg(AluOp::And, Operand::Reg(Reg::R10), Reg::R11, size);
+    buf.test_reg(Operand::Reg(Reg::R10), Reg::R10, size);
+    buf.jcc_label(Cc::Ne, sse_label);
+    buf.mov_reg(Reg::R10, Operand::Reg(Reg::R9), size);
+    buf.alu_reg(AluOp::And, Operand::Reg(Reg::R10), Reg::R11, size);
+    buf.test_reg(Operand::Reg(Reg::R10), Reg::R10, size);
+    buf.jcc_label(Cc::Ne, sse_label);
+    buf.mov_reg(Reg::R10, Operand::Reg(Reg::R8), size);
+    buf.alu_reg(AluOp::Xor, Operand::Reg(Reg::R10), Reg::R9, size);
+    buf.mov_imm(Reg::R11, signbit, size);
+    buf.test_reg(Operand::Reg(Reg::R10), Reg::R11, size);
+    buf.jcc_label(Cc::E, sse_label);
+    let zero_bits: u64 = if is_min {
+        if is_d {
+            0x8000_0000_0000_0000
+        } else {
+            0x8000_0000
+        }
+    } else {
+        0
+    };
+    emit_load_fp_const(buf, Reg::Rax, Reg::Rsi, zero_bits, is_d);
+    buf.jmp_label(done_label);
+    buf.mark_label(sse_label);
     buf.fp_arith(
         p,
         if is_min { 0x5D } else { 0x5F },
@@ -74,26 +170,53 @@ pub(super) fn emit_fp_maxmin(
         Operand::Reg(Reg::Rcx),
     );
     buf.jmp_label(done_label);
+    // NaN selection (DDI0487 C3.8.9): first-NaN propagation quieted
+    // for non-numeric; numeric forms return the numerical operand
+    // for a single quiet NaN but propagate quieted NaN when the
+    // NaN is signaling or both operands are NaN.
     buf.mark_label(nan_label);
+    emit_fp_nan_flag(buf, Reg::R8, Reg::R10, is_d, false);
+    buf.test_reg(Operand::Reg(Reg::R10), Reg::R10, size);
+    buf.jcc_label(Cc::E, a_not_nan);
     if numeric {
-        // If b is NaN (or both), keep a; else a is NaN, result is b.
-        buf.ucomiss(Reg::Rcx, Operand::Reg(Reg::Rcx), is_d);
-        buf.jcc_label(Cc::P, done_label);
-        if is_d {
-            buf.movsd_load(Reg::Rax, Operand::Reg(Reg::Rcx));
-        } else {
-            buf.movss_load(Reg::Rax, Operand::Reg(Reg::Rcx));
-        }
+        emit_fp_nan_flag(buf, Reg::R9, Reg::R10, is_d, false);
+        buf.test_reg(Operand::Reg(Reg::R10), Reg::R10, size);
+        buf.jcc_label(Cc::E, a_only_nan);
+        buf.jmp_label(res_a_quiet); // both NaN
+        buf.mark_label(a_only_nan);
+        emit_fp_nan_flag(buf, Reg::R8, Reg::R10, is_d, true);
+        buf.test_reg(Operand::Reg(Reg::R10), Reg::R10, size);
+        buf.jcc_label(Cc::Ne, res_a_quiet); // a signaling -> propagate
+        buf.jmp_label(res_b); // a quiet -> numerical b
     } else {
-        // Non-numeric: result must be NaN. Keep a if it is NaN, else copy b.
-        buf.ucomiss(Reg::Rax, Operand::Reg(Reg::Rax), is_d);
-        buf.jcc_label(Cc::P, done_label);
-        if is_d {
-            buf.movsd_load(Reg::Rax, Operand::Reg(Reg::Rcx));
-        } else {
-            buf.movss_load(Reg::Rax, Operand::Reg(Reg::Rcx));
-        }
+        buf.jmp_label(res_a_quiet);
     }
+    buf.mark_label(a_not_nan);
+    if numeric {
+        emit_fp_nan_flag(buf, Reg::R9, Reg::R10, is_d, true);
+        buf.test_reg(Operand::Reg(Reg::R10), Reg::R10, size);
+        buf.jcc_label(Cc::Ne, res_b_quiet); // b signaling -> propagate
+        buf.jmp_label(res_a); // b quiet -> numerical a
+    } else {
+        buf.jmp_label(res_b_quiet);
+    }
+    buf.mark_label(res_a_quiet);
+    buf.mov_reg(Reg::R10, Operand::Reg(Reg::R8), size);
+    buf.mov_imm(Reg::R11, quietbit, size);
+    buf.alu_reg(AluOp::Or, Operand::Reg(Reg::R10), Reg::R11, size);
+    buf.movq_xmm_gpr(Reg::Rax, Reg::R10, is_d);
+    buf.jmp_label(done_label);
+    buf.mark_label(res_b_quiet);
+    buf.mov_reg(Reg::R10, Operand::Reg(Reg::R9), size);
+    buf.mov_imm(Reg::R11, quietbit, size);
+    buf.alu_reg(AluOp::Or, Operand::Reg(Reg::R10), Reg::R11, size);
+    buf.movq_xmm_gpr(Reg::Rax, Reg::R10, is_d);
+    buf.jmp_label(done_label);
+    buf.mark_label(res_a);
+    buf.movq_xmm_gpr(Reg::Rax, Reg::R8, is_d);
+    buf.jmp_label(done_label);
+    buf.mark_label(res_b);
+    buf.movq_xmm_gpr(Reg::Rax, Reg::R9, is_d);
     buf.mark_label(done_label);
 }
 
