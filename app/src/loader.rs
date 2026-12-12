@@ -889,7 +889,10 @@ pub fn load_images(
         data_bindings: BTreeMap::new(),
         swift: swift_meta::SwiftState::default(),
         dyld_images: Vec::new(),
-        threading: threads::ThreadState::new(stack_top - (64 << 20)),
+        // Next-thread-stack cursor starts one guard page below
+        // the main stack's 64 MiB region (Cycle 21 guard page
+        // cleared in the bitmap below).
+        threading: threads::ThreadState::new(stack_top - (64 << 20) - guest_memory::GUEST_PAGE),
         profile: crate::profile::DeviceProfile::iphone_18_pro_max(),
         ui: uikit::UiState::default(),
         foundation: foundation::FoundationState::default(),
@@ -1188,6 +1191,17 @@ pub fn load_images(
             stack_top + STACK_HEADROOM_BYTES,
             PROT_R | PROT_W,
             true,
+        );
+        // Main-stack bottom guard page (Cycle 21): the 4 KiB page
+        // directly below the main thread's 64 MiB stack region is
+        // unmapped so main-stack overflow faults instead of
+        // entering the first spawned thread's stack.
+        let main_bottom = stack_top - (64 << 20);
+        image.memory.set_range_prot(
+            main_bottom - guest_memory::GUEST_PAGE,
+            main_bottom,
+            PROT_R | PROT_W | PROT_X,
+            false,
         );
         // dyld post-relocation DATA_CONST is read-only.
         for seg in &macho.segments {

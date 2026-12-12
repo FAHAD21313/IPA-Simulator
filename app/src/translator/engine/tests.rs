@@ -2420,3 +2420,50 @@ fn engine_self_modifying_code_invalidation_cycle21() {
         "recompiled RET executed, not stale movz"
     );
 }
+
+#[test]
+fn thread_stack_guards_cycle21() {
+    // Each spawned thread stack has a permission-cleared guard
+    // page below its base; the main stack bottom has one too.
+    // A store into a guard faults in the engine at the exact pc.
+    let words = [synth::ldst_unsigned(3, 0, 0, 1, 0), synth::ret()]; // str x0,[x1]
+    let (mut image, entry) = image_from_words(&words);
+    let out1 = image.host_malloc(8);
+    let out2 = image.host_malloc(8);
+    assert_eq!(image.pthread_create(out1, 0, entry, 0), 0);
+    assert_eq!(image.pthread_create(out2, 0, entry, 0), 0);
+    let h1 = image.memory.read_u64(out1).expect("handle1");
+    let h2 = image.memory.read_u64(out2).expect("handle2");
+    let t1 = image.thread_info(h1).expect("thread1").stack_top;
+    let t2 = image.thread_info(h2).expect("thread2").stack_top;
+    assert!(t1 > t2, "stacks carve downward");
+    assert!(t1 - t2 >= (1 << 20) + 0x1000, "guard page between stacks");
+    let mem = &image.memory;
+    assert_eq!(
+        mem.prot_at(t1 - (1 << 20) - 1),
+        0,
+        "guard below thread1 stack"
+    );
+    assert_ne!(
+        mem.prot_at(t1 - (1 << 20)),
+        0,
+        "thread1 stack bottom mapped"
+    );
+    assert_eq!(
+        mem.prot_at(t2 - (1 << 20) - 1),
+        0,
+        "guard below thread2 stack"
+    );
+    let main_bottom = mem.stack_top() - (64 << 20);
+    assert_eq!(mem.prot_at(main_bottom - 1), 0, "guard below main stack");
+    assert_ne!(mem.prot_at(main_bottom), 0, "main stack bottom mapped");
+    // Store into thread1's guard faults in the engine.
+    let mut engine = DynEngine::new(image).expect("engine");
+    let mut st = GuestState::default();
+    st.x[0] = 0xAA;
+    st.x[1] = t1 - (1 << 20) - 8;
+    match engine.run(entry, &mut st) {
+        EngineOutcome::MemoryFault { pc } => assert_eq!(pc, entry),
+        other => panic!("expected MemoryFault, got {other}"),
+    }
+}

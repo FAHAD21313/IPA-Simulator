@@ -6215,4 +6215,34 @@ mod tests {
             "fault pc is the heap target"
         );
     }
+
+    #[test]
+    fn thread_stack_guard_faults_interpreter_cycle21() {
+        use crate::arm64::synth;
+        use crate::macho::MachO;
+        let words = vec![synth::ldst_unsigned(3, 0, 0, 0, 1), synth::ret()]; // str x1,[x0]
+        let macho =
+            MachO::parse(crate::translator::bench::synth_macho(&words), "synth").expect("synth");
+        let entry = macho.entry_point();
+        let image = crate::loader::load_images(&macho, "synth", &[]).expect("load synth");
+        let mut interp = Interpreter::new(image, entry, None);
+        let out = interp.image.host_malloc(8);
+        assert_eq!(interp.image.pthread_create(out, 0, entry, 0), 0);
+        let h = interp.image.memory.read_u64(out).expect("handle");
+        let top = interp.image.thread_info(h).expect("thread").stack_top;
+        let bottom = top - (1 << 20);
+        assert_eq!(
+            interp.image.memory.prot_at(bottom - 1),
+            0,
+            "guard page below stack"
+        );
+        interp.x[0] = bottom - 8;
+        interp.x[1] = 0xAA;
+        let outcome = interp.run_trace(1000);
+        assert_eq!(
+            outcome.stop_reason,
+            TraceStop::MemoryFault,
+            "guard store faults"
+        );
+    }
 }

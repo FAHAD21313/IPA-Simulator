@@ -179,14 +179,28 @@ impl LoadedImage {
     /// pointer aligned to 16 bytes for AAPCS64) carved downward
     /// from below the main thread's 64 MiB reserve under
     /// `stack_top`, staying inside [stack_floor, stack_top).
+    /// Cycle 21: each allocation unit includes a 4 KiB guard page
+    /// BELOW the stack ([base-4096, base) permission-cleared), so
+    /// stack overflow faults instead of corrupting the next
+    /// region/thread stack; the main stack's bottom guard is
+    /// cleared in the load-time bitmap (see loader.rs).
     pub fn thread_stack_alloc(&mut self) -> Option<u64> {
         const STACK_SIZE: u64 = 1 << 20;
         let top = self.threading.next_thread_stack_top & !0xF;
         let base = top.checked_sub(STACK_SIZE)?;
-        if base < self.memory.stack_floor() {
+        let guard_lo = base.checked_sub(crate::loader::guest_memory::GUEST_PAGE)?;
+        if guard_lo < self.memory.stack_floor() {
             return None;
         }
-        self.threading.next_thread_stack_top = base;
+        self.memory.set_range_prot(
+            guard_lo,
+            base,
+            crate::loader::guest_memory::PROT_R
+                | crate::loader::guest_memory::PROT_W
+                | crate::loader::guest_memory::PROT_X,
+            false,
+        );
+        self.threading.next_thread_stack_top = guard_lo;
         Some(top)
     }
 
