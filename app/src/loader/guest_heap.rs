@@ -30,10 +30,6 @@ const HEADER_BYTES: u64 = 16;
 const MIN_BLOCK: u64 = 32;
 const ALLOC_BIT: u64 = 1;
 
-fn align16(x: u64) -> u64 {
-    x.div_ceil(16) * 16
-}
-
 /// Checked 16-byte alignment for guest sizes (Cycle 23 MEM-05):
 /// guest-controlled sizes near u64::MAX must fail as NULL, never
 /// wrap to a small allocation or panic the host.

@@ -14,7 +14,11 @@ fn run(words: &[u32], state: &mut GuestState, mem: &mut [u8]) -> u64 {
         })
         .collect();
     let block = translate_block(&instrs, MEM_VA).expect("translate");
-    block.execute(state, mem.as_mut_ptr())
+    // SAFETY: test helper - callers pass `mem` buffers covering every
+    // access the test words make (all test words here are register-only
+    // or access within the freshly allocated buffers at MEM_VA-relative
+    // offsets they were written against).
+    unsafe { block.execute(state, mem.as_mut_ptr()) }
 }
 
 fn fresh_mem() -> Vec<u8> {
@@ -1017,7 +1021,9 @@ fn simd_modimm_does_not_stale_register_cache() {
     let mut st = GuestState::default();
     let mut mem = fresh_mem();
     mem[0x40..0x48].copy_from_slice(&0x77u64.to_le_bytes());
-    blk.execute(&mut st, mem.as_mut_ptr());
+    // SAFETY: the only access is the ldr at BASE+0x40, inside the
+    // 0x1000-byte buffer based at BASE (mem_va == BASE above).
+    unsafe { blk.execute(&mut st, mem.as_mut_ptr()) };
     assert_eq!(st.x[0], 0x77);
 }
 

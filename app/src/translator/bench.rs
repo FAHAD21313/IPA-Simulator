@@ -126,7 +126,9 @@ pub fn run_bench_native() -> Result<String, String> {
     let t = Instant::now();
     for _ in 0..native_calls {
         state = GuestState::default();
-        let r = block.execute(&mut state, mem.as_mut_ptr());
+        // SAFETY: the loop-sum block contains no load/store instructions
+        // (by construction in loop_words), so mem_base is never dereferenced.
+        let r = unsafe { block.execute(&mut state, mem.as_mut_ptr()) };
         if r != expected || state.x[0] != expected || state.x[1] != 0 {
             return Err(format!(
                 "native result mismatch: got x0={} x1={} ret={} expected {expected}",

@@ -89,7 +89,13 @@ fn run_translator(w: u32, s: &ArchIn) -> Option<ArchOut> {
         ..GuestState::default()
     };
     let mut mem = vec![0u8; 0x1000];
-    b.execute(&mut st, mem.as_mut_ptr());
+    // SAFETY: golden/divergence corpora words are register-only
+    // data-processing/SIMD instructions (no load/store forms in
+    // golden_cases.json; divergence words are DP words with the
+    // synthetic stack VA inside this buffer). The dedicated legacy
+    // crash probes deliberately violate this contract inside
+    // subprocesses only (JIT-01 unsafe-contract demonstration).
+    unsafe { b.execute(&mut st, mem.as_mut_ptr()) };
     Some(ArchOut {
         x: st.x,
         sp: st.sp,
