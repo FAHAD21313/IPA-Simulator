@@ -2053,4 +2053,36 @@ mod tests {
         assert!(decode(0xD53B_4440).is_err(), "op2=2 in FPCR slot");
         assert!(decode(0xD53B_4500).is_err(), "CRm=5 in FPCR slot");
     }
+
+    /// Cycle 23 Phase A (ISA-08): every word the independent oracle
+    /// (LLVM 18 + Arm MRS tables) calls unallocated must be rejected
+    /// by `decode`. The accepted set must match the tracked baseline
+    /// list exactly - improvements shrink it via registry updates,
+    /// regressions grow it and fail here.
+    #[test]
+    fn conformance_decode_rejects_unallocated() {
+        let all = include_str!("../../tests/conformance/unallocated_all.txt");
+        let accepted_tsv =
+            include_str!("../../tests/conformance/unallocated_accepted_by_decoder.tsv");
+        let baseline: std::collections::HashSet<u32> = accepted_tsv
+            .lines()
+            .skip(1)
+            .filter(|l| !l.trim().is_empty())
+            .map(|l| u32::from_str_radix(l.split('\t').next().unwrap().trim(), 16).unwrap())
+            .collect();
+        let mut accepted: std::collections::HashSet<u32> = std::collections::HashSet::new();
+        for line in all.lines().filter(|l| !l.trim().is_empty()) {
+            let w = u32::from_str_radix(line.trim(), 16).unwrap();
+            if decode(w).is_ok() {
+                accepted.insert(w);
+            }
+        }
+        assert_eq!(
+            accepted,
+            baseline,
+            "ISA-08 accepted-set drift: newly accepted={:?} newly rejected={:?} — update expected_failures.json",
+            accepted.difference(&baseline).take(10).collect::<Vec<_>>(),
+            baseline.difference(&accepted).take(10).collect::<Vec<_>>()
+        );
+    }
 }

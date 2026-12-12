@@ -1,0 +1,7 @@
+[
+ {"id":"string_erase_npos","finding":"LIBC-04","expect":"no panic; string becomes \"hello\""},
+ {"id":"malloc_size_overflow","finding":"MEM-05","expect":"returns 0x0 (NULL)"},
+ {"id":"realloc_size_overflow","finding":"MEM-05","expect":"returns 0x0 (NULL), original block untouched"},
+ {"id":"legacy_block_*","finding":"JIT-01","expect":"no host SIGSEGV from a safe API (execute must be unsafe or bounds-checked)"},
+ {"id":"interp_panic_*","finding":"INT-03","expect":"no host panic (replay of INTERP-PANIC records in divergences_corpus.jsonl)"}
+]

@@ -1,0 +1,133 @@
+[
+ {
+  "id": "printf_e",
+  "finding": "LIBC-01",
+  "expect": "1.500000e+00",
+  "note": "C/Darwin: exponent has sign and >=2 digits"
+ },
+ {
+  "id": "printf_g_small",
+  "finding": "LIBC-01",
+  "expect": "1e-05"
+ },
+ {
+  "id": "printf_g_nan",
+  "finding": "LIBC-01",
+  "expect": "nan"
+ },
+ {
+  "id": "printf_p_null",
+  "finding": "LIBC-01",
+  "expect": "0x0",
+  "note": "Darwin libc prints 0x0, glibc prints (nil)"
+ },
+ {
+  "id": "printf_n_consumes",
+  "finding": "LIBC-01",
+  "expect": "|77",
+  "note": "%n prints nothing and consumes its argument"
+ },
+ {
+  "id": "utf8_repair_truncated",
+  "finding": "LIBC-08",
+  "expect": "[ef, bf, bd]",
+  "note": "one U+FFFD per maximal subpart (Unicode 3.9)"
+ },
+ {
+  "id": "sscanf_hd_width",
+  "finding": "LIBC-03",
+  "expect": "[07, 00, 11, 11, 11, 11, 11, 11, 11, 11]",
+  "note": "%hd stores 2 bytes only"
+ },
+ {
+  "id": "strerror_35",
+  "finding": "LIBC-06",
+  "expect": "Resource temporarily unavailable"
+ },
+ {
+  "id": "strerror_11",
+  "finding": "LIBC-06",
+  "expect": "Resource deadlock avoided"
+ },
+ {
+  "id": "strerror_62",
+  "finding": "LIBC-06",
+  "expect": "Too many levels of symbolic links"
+ },
+ {
+  "id": "strerror_66",
+  "finding": "LIBC-06",
+  "expect": "Directory not empty"
+ },
+ {
+  "id": "strerror_unknown_ret",
+  "finding": "LIBC-06",
+  "expect": 22,
+  "note": "EINVAL for unknown errnum"
+ },
+ {
+  "id": "posix_memalign_realloc_preserves",
+  "finding": "MEM-08",
+  "expect": true
+ },
+ {
+  "id": "posix_memalign_malloc_size",
+  "finding": "MEM-08",
+  "expect_min": 32
+ },
+ {
+  "id": "half_to_f64_0001",
+  "finding": "ISA-07",
+  "expect": "5.960464477539063e-8"
+ },
+ {
+  "id": "half_to_f64_0200",
+  "finding": "ISA-07",
+  "expect": "3.0517578125e-5"
+ },
+ {
+  "id": "half_to_f64_03ff",
+  "finding": "ISA-07",
+  "expect": "6.097555160522461e-5"
+ },
+ {
+  "id": "half_to_f64_0400",
+  "finding": "ISA-07",
+  "expect": "6.103515625e-5"
+ },
+ {
+  "id": "half_to_f64_3c00",
+  "finding": "ISA-07",
+  "expect": "1e0"
+ },
+ {
+  "id": "half_to_f64_8001",
+  "finding": "ISA-07",
+  "expect": "-5.960464477539063e-8"
+ },
+ {
+  "id": "f64_to_half_5.960464477539063e-8",
+  "finding": "ISA-07",
+  "expect": "0x0001"
+ },
+ {
+  "id": "f64_to_half_3.0517578125e-5",
+  "finding": "ISA-07",
+  "expect": "0x0200"
+ },
+ {
+  "id": "mem_read_across_guard_faults",
+  "finding": "MEM-03",
+  "expect": true
+ },
+ {
+  "id": "mmap_occupied_hint_falls_back",
+  "finding": "MEM-04",
+  "expect": true
+ },
+ {
+  "id": "mmap_out_of_window_hint_falls_back",
+  "finding": "MEM-04",
+  "expect": true
+ }
+]

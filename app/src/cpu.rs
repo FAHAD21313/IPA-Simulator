@@ -15,6 +15,8 @@ pub const INSTRUCTION_LIMIT: u64 = 10_000_000;
 /// (which counts only executed instructions) never fires.
 pub const MAX_ZERO_PROGRESS_STUBS: usize = 4096;
 
+#[cfg(test)]
+mod conformance;
 pub mod policy;
 mod scheduler;
 mod ui_launch;

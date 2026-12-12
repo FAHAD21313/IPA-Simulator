@@ -84,15 +84,19 @@ fn dp1_source_ops_translate() {
     assert_eq!(st.x[0], 0xBBAA_DDCC, "rev16");
 }
 
-/// Regression (Win64 callee-saved GPRs): translated blocks must preserve
-/// RSI/RDI across execution. FP compare lowering uses RSI as a GPR
-/// scratch register for absolute-value masks (`mov_imm rsi, ...` +
-/// `movq_gpr_xmm rsi, ...`); without prologue saves the dispatcher
-/// resumes with a corrupted RSI (observed as 0x8000.. from an FP
-/// bit pattern) and faults on its next indirect load.
+/// Regression (QA-04 corrected): translated blocks must preserve
+/// callee-saved GPRs across execution. R12/R13 are callee-saved on
+/// BOTH SysV and Win64, so they survive the `run()` call boundary
+/// by ABI and the block prologue's save/restore of them (STATE /
+/// MEM_BASE) is what is actually under test. (The previous RSI/RDI
+/// version was invalid on both ABIs: SysV passes arguments in
+/// RDI/RSI so the call itself overwrites them, and Win64 treats
+/// RSI/RDI as volatile scratch the compiler may reuse freely.
+/// The block prologue still saves RSI/RDI as defence in depth for
+/// the FP-comparison scratch use.)
 #[cfg(target_arch = "x86_64")]
 #[test]
-fn translated_block_preserves_callee_saved_rsi_rdi() {
+fn translated_block_preserves_callee_saved_r12_r13() {
     use std::arch::asm;
     // FCMP from the MobileVLCKit trig body (FpCompare lowering path).
     let words = [0x9e67_0190, synth::ret()];
@@ -100,30 +104,33 @@ fn translated_block_preserves_callee_saved_rsi_rdi() {
     st.v[2] = 0x3FF0_0000_0000_0000u128;
     let mut mem = fresh_mem();
     let mut out = [0u64; 2];
-    // SAFETY: asm only moves immediates into rsi/rdi and stores them back.
+    // SAFETY: asm only moves immediates into r12/r13 and stores them
+    // back. (RBX is reserved by LLVM for inline asm, so the test
+    // uses R12/R13 - callee-saved on both ABIs, and the very
+    // registers the block prologue pushes as MEM_BASE/MEM_VA.)
     unsafe {
         asm!(
-            "mov rsi, {v}",
-            "mov rdi, {w}",
+            "mov r12, {v}",
+            "mov r13, {w}",
             v = in(reg) 0x1122_3344_5566_7788u64,
             w = in(reg) 0x99AA_BBCC_DDEE_FF00u64,
-            out("rsi") _,
-            out("rdi") _
+            out("r12") _,
+            out("r13") _
         );
     }
     run(&words, &mut st, &mut mem);
-    // SAFETY: asm only reads rsi/rdi into the out array.
+    // SAFETY: asm only reads r12/r13 into the out array.
     unsafe {
         asm!(
-            "mov [{p}], rsi",
-            "mov [{p} + 8], rdi",
+            "mov [{p}], r12",
+            "mov [{p} + 8], r13",
             p = in(reg) out.as_mut_ptr(),
-            out("rsi") _,
-            out("rdi") _
+            out("r12") _,
+            out("r13") _
         );
     }
-    assert_eq!(out[0], 0x1122_3344_5566_7788, "rsi preserved");
-    assert_eq!(out[1], 0x99AA_BBCC_DDEE_FF00, "rdi preserved");
+    assert_eq!(out[0], 0x1122_3344_5566_7788, "r12 preserved");
+    assert_eq!(out[1], 0x99AA_BBCC_DDEE_FF00, "r13 preserved");
 }
 
 #[test]

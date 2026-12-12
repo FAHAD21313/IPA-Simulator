@@ -1,0 +1,1104 @@
+{
+ "base_commit": "756922915005f2af0e1ce49f1d4570d8c61f212b",
+ "head_commit": "c26e9cfaa4e2202196a0bb031b5a67de8bb1d41a",
+ "findings": [
+  {
+   "id": "ISA-01",
+   "severity": "Critical",
+   "title": "Shift-by-imm and by-element SIMD decoded as modified immediate",
+   "status_at_head": "OPEN",
+   "evidence_at_head": "re-verified",
+   "checks_or_pointer": "decode/simd_shift_and_by_element_classes; golden G01-G09",
+   "note": ""
+  },
+  {
+   "id": "ISA-02",
+   "severity": "High",
+   "title": "ORR/BIC (vector imm) ignore destination",
+   "status_at_head": "OPEN",
+   "evidence_at_head": "re-verified",
+   "checks_or_pointer": "golden G11, G12",
+   "note": ""
+  },
+  {
+   "id": "ISA-03",
+   "severity": "High",
+   "title": "AdvSIMDExpandImm wrong for MSL and 16-bit ORR/BIC",
+   "status_at_head": "OPEN",
+   "evidence_at_head": "re-verified",
+   "checks_or_pointer": "golden G12, G13",
+   "note": ""
+  },
+  {
+   "id": "ISA-04",
+   "severity": "High",
+   "title": "Interpreter reads modimm op from bit 23",
+   "status_at_head": "OPEN",
+   "evidence_at_head": "re-verified",
+   "checks_or_pointer": "golden G10/interpreter",
+   "note": ""
+  },
+  {
+   "id": "ISA-05",
+   "severity": "Critical",
+   "title": "Translator leaves upper 64 bits for Q=0 results",
+   "status_at_head": "OPEN",
+   "evidence_at_head": "re-verified",
+   "checks_or_pointer": "golden G04, G11, G15, G16 (translator+engine)",
+   "note": ""
+  },
+  {
+   "id": "ISA-06",
+   "severity": "High",
+   "title": "Translator INS (element) no-op for byte lanes",
+   "status_at_head": "OPEN",
+   "evidence_at_head": "re-verified",
+   "checks_or_pointer": "golden G14 (translator+engine)",
+   "note": ""
+  },
+  {
+   "id": "ISA-07",
+   "severity": "High",
+   "title": "Half-precision subnormal x1/2; f64_to_half debug panic",
+   "status_at_head": "OPEN",
+   "evidence_at_head": "re-verified",
+   "checks_or_pointer": "shim/half_to_f64_*; shim/f64_to_half_*; golden G18/interpreter",
+   "note": "Engine rejects G18 as unsupported half-precision DP1 (coverage, ISA-09)."
+  },
+  {
+   "id": "ISA-08",
+   "severity": "High",
+   "title": "Decoder accepts unallocated encodings",
+   "status_at_head": "OPEN",
+   "evidence_at_head": "re-verified",
+   "checks_or_pointer": "decode/unallocated_rejected (2257/34033)",
+   "note": "conformance/unallocated_accepted_by_decoder.tsv"
+  },
+  {
+   "id": "ISA-09",
+   "severity": "Medium",
+   "title": "Engine decoder coverage gaps",
+   "status_at_head": "OPEN",
+   "evidence_at_head": "re-verified",
+   "checks_or_pointer": "results/*/decode_canonical1.tsv identical at both commits",
+   "note": ""
+  },
+  {
+   "id": "ISA-10",
+   "severity": "Low",
+   "title": "decode_bit_masks restriction undocumented",
+   "status_at_head": "OPEN",
+   "evidence_at_head": "code-identical",
+   "checks_or_pointer": "app/src/isa.rs unchanged",
+   "note": ""
+  },
+  {
+   "id": "ISA-11",
+   "severity": "Info",
+   "title": "Primality helpers in isa.rs",
+   "status_at_head": "OPEN",
+   "evidence_at_head": "code-identical",
+   "checks_or_pointer": "app/src/isa.rs unchanged",
+   "note": ""
+  },
+  {
+   "id": "INT-01",
+   "severity": "Critical",
+   "title": "Unknown imports silently return 0 (interpreter)",
+   "status_at_head": "OPEN",
+   "evidence_at_head": "code-reviewed",
+   "checks_or_pointer": "cpu/policy.rs:return_policy_for default still Zero",
+   "note": "Only 3 symbols added to IMPLEMENTED_SYMBOLS."
+  },
+  {
+   "id": "INT-02",
+   "severity": "High",
+   "title": "Interpreter executes unallocated encodings",
+   "status_at_head": "OPEN",
+   "evidence_at_head": "re-verified",
+   "checks_or_pointer": "interp/unallocated_rejected (1256/34033)",
+   "note": ""
+  },
+  {
+   "id": "INT-03",
+   "severity": "High",
+   "title": "SSHL/USHL lane semantics; host panic",
+   "status_at_head": "OPEN",
+   "evidence_at_head": "re-verified",
+   "checks_or_pointer": "corpus/interp_panics (4); golden G17",
+   "note": "Scope extension: G17 shows the translator and engine use the whole element (not its low byte) as the shift amount too."
+  },
+  {
+   "id": "INT-04",
+   "severity": "Medium",
+   "title": "Hot-path allocation and map look-ups per access",
+   "status_at_head": "OPEN",
+   "evidence_at_head": "code-identical",
+   "checks_or_pointer": "cpu.rs load_int/scalar_io_fp hunks unchanged",
+   "note": ""
+  },
+  {
+   "id": "INT-05",
+   "severity": "Medium",
+   "title": "Redundant data-bind load interception",
+   "status_at_head": "OPEN",
+   "evidence_at_head": "code-identical",
+   "checks_or_pointer": "cpu.rs:431-436 unchanged",
+   "note": ""
+  },
+  {
+   "id": "INT-06",
+   "severity": "Medium",
+   "title": "NULL call returns from host frame",
+   "status_at_head": "DUPLICATE",
+   "evidence_at_head": "code-identical",
+   "checks_or_pointer": "dup_of=ARCH-05",
+   "note": ""
+  },
+  {
+   "id": "INT-07",
+   "severity": "Low",
+   "title": "FP exception flags approximate",
+   "status_at_head": "OPEN",
+   "evidence_at_head": "code-identical",
+   "checks_or_pointer": "cpu.rs fp_flags_binary unchanged",
+   "note": ""
+  },
+  {
+   "id": "INT-08",
+   "severity": "Low",
+   "title": "Duplicated state structs",
+   "status_at_head": "OPEN",
+   "evidence_at_head": "code-identical",
+   "checks_or_pointer": "",
+   "note": ""
+  },
+  {
+   "id": "JIT-01",
+   "severity": "High",
+   "title": "Safe API executes unchecked code (SIGSEGV)",
+   "status_at_head": "OPEN",
+   "evidence_at_head": "re-verified",
+   "checks_or_pointer": "crash/legacy_block_* (9/9 SIGSEGV)",
+   "note": ""
+  },
+  {
+   "id": "JIT-02",
+   "severity": "Medium",
+   "title": "Every return/indirect exits to dispatcher",
+   "status_at_head": "OPEN",
+   "evidence_at_head": "code-reviewed",
+   "checks_or_pointer": "engine.rs run loop: exit handling unchanged",
+   "note": ""
+  },
+  {
+   "id": "JIT-03",
+   "severity": "Medium",
+   "title": "Whole-arena mprotect per compiled block",
+   "status_at_head": "OPEN",
+   "evidence_at_head": "code-identical",
+   "checks_or_pointer": "exec_mem.rs unchanged; compile_at unchanged",
+   "note": ""
+  },
+  {
+   "id": "JIT-04",
+   "severity": "Low",
+   "title": "Coarse/late SMC invalidation",
+   "status_at_head": "NEEDS REPRODUCTION",
+   "evidence_at_head": "code-reviewed",
+   "checks_or_pointer": "ldst.rs dirty tracking now checks first AND last page (cycle 21.1)",
+   "note": "Chained-block staleness needs a dedicated SMC fixture."
+  },
+  {
+   "id": "JIT-05",
+   "severity": "Low",
+   "title": "Fixed label ranges, silent overwrite",
+   "status_at_head": "OPEN",
+   "evidence_at_head": "code-identical",
+   "checks_or_pointer": "x86_64/mod.rs mark_label unchanged",
+   "note": ""
+  },
+  {
+   "id": "JIT-06",
+   "severity": "Low",
+   "title": "XMM modelled with GPR enum",
+   "status_at_head": "OPEN",
+   "evidence_at_head": "code-identical",
+   "checks_or_pointer": "",
+   "note": ""
+  },
+  {
+   "id": "JIT-07",
+   "severity": "Info",
+   "title": "RW linkage slots",
+   "status_at_head": "OPEN",
+   "evidence_at_head": "code-identical",
+   "checks_or_pointer": "",
+   "note": ""
+  },
+  {
+   "id": "JIT-08",
+   "severity": "Low",
+   "title": "ptr_at unchecked add",
+   "status_at_head": "OPEN",
+   "evidence_at_head": "code-identical",
+   "checks_or_pointer": "",
+   "note": ""
+  },
+  {
+   "id": "JIT-09",
+   "severity": "Low",
+   "title": "Engine comment drift",
+   "status_at_head": "DUPLICATE",
+   "evidence_at_head": "code-identical",
+   "checks_or_pointer": "dup_of=DOC-04/DOC-05",
+   "note": ""
+  },
+  {
+   "id": "ARCH-01",
+   "severity": "High",
+   "title": "Host ABI duplicated across backends",
+   "status_at_head": "OPEN",
+   "evidence_at_head": "code-reviewed",
+   "checks_or_pointer": "cycle 21.1 Mach VM shims (vm_allocate/vm_deallocate/vm_protect/mach_task_self) added separately to cpu.rs and engine.rs",
+   "note": "Worsened: new parallel code in both backends."
+  },
+  {
+   "id": "ARCH-02",
+   "severity": "High",
+   "title": "Fixed flat guest address space",
+   "status_at_head": "OPEN",
+   "evidence_at_head": "code-reviewed",
+   "checks_or_pointer": "guest_memory.rs: span/ensure_end contract unchanged",
+   "note": ""
+  },
+  {
+   "id": "ARCH-03",
+   "severity": "Medium",
+   "title": "JIT memory aliasing model",
+   "status_at_head": "OPEN",
+   "evidence_at_head": "code-identical",
+   "checks_or_pointer": "engine.rs:116 mem_base: *const u8",
+   "note": ""
+  },
+  {
+   "id": "ARCH-04",
+   "severity": "Medium",
+   "title": "God functions / string dispatch",
+   "status_at_head": "OPEN",
+   "evidence_at_head": "code-reviewed",
+   "checks_or_pointer": "cpu.rs grew by 387 lines; run_trace dispatch extended",
+   "note": ""
+  },
+  {
+   "id": "ARCH-05",
+   "severity": "Medium",
+   "title": "In-band sentinels",
+   "status_at_head": "OPEN",
+   "evidence_at_head": "code-identical",
+   "checks_or_pointer": "engine.rs:49-67 markers unchanged",
+   "note": ""
+  },
+  {
+   "id": "ARCH-06",
+   "severity": "Low",
+   "title": "Process-global window singletons",
+   "status_at_head": "OPEN",
+   "evidence_at_head": "code-identical",
+   "checks_or_pointer": "",
+   "note": ""
+  },
+  {
+   "id": "ARCH-07",
+   "severity": "High",
+   "title": "Fail-open design vs contract",
+   "status_at_head": "OPEN",
+   "evidence_at_head": "re-verified",
+   "checks_or_pointer": "shim/* failures; INT-01; LDR-09",
+   "note": ""
+  },
+  {
+   "id": "ARCH-08",
+   "severity": "High",
+   "title": "DWARF-only unwinding",
+   "status_at_head": "DUPLICATE",
+   "evidence_at_head": "code-identical",
+   "checks_or_pointer": "dup_of=RT-01",
+   "note": ""
+  },
+  {
+   "id": "ARCH-09",
+   "severity": "Low",
+   "title": "Dead legacy protection list",
+   "status_at_head": "OPEN",
+   "evidence_at_head": "code-reviewed",
+   "checks_or_pointer": "guest_memory.rs:71 protected Vec and protect_range still present",
+   "note": ""
+  },
+  {
+   "id": "PKG-01",
+   "severity": "Medium",
+   "title": "ZIP size trusted for allocation",
+   "status_at_head": "OPEN",
+   "evidence_at_head": "code-identical",
+   "checks_or_pointer": "app/src/package.rs unchanged",
+   "note": ""
+  },
+  {
+   "id": "PKG-02",
+   "severity": "Low",
+   "title": "Frameworks not tied to app bundle",
+   "status_at_head": "OPEN",
+   "evidence_at_head": "code-identical",
+   "checks_or_pointer": "",
+   "note": ""
+  },
+  {
+   "id": "PKG-03",
+   "severity": "Low",
+   "title": "Errors swallowed/mislabelled",
+   "status_at_head": "OPEN",
+   "evidence_at_head": "code-identical",
+   "checks_or_pointer": "",
+   "note": ""
+  },
+  {
+   "id": "PKG-04",
+   "severity": "Low",
+   "title": "Redundant binary copies",
+   "status_at_head": "OPEN",
+   "evidence_at_head": "code-identical",
+   "checks_or_pointer": "main.rs/package.rs unchanged",
+   "note": ""
+  },
+  {
+   "id": "MACHO-01",
+   "severity": "Low",
+   "title": "Fat offset overflow",
+   "status_at_head": "OPEN",
+   "evidence_at_head": "code-reviewed",
+   "checks_or_pointer": "macho.rs only gained maxprot parsing",
+   "note": ""
+  },
+  {
+   "id": "MACHO-02",
+   "severity": "Medium",
+   "title": "Missing LC_MAIN -> entry at header",
+   "status_at_head": "OPEN",
+   "evidence_at_head": "code-reviewed",
+   "checks_or_pointer": "",
+   "note": ""
+  },
+  {
+   "id": "MACHO-03",
+   "severity": "High",
+   "title": "Local/debug symbols satisfy binds",
+   "status_at_head": "OPEN",
+   "evidence_at_head": "code-reviewed",
+   "checks_or_pointer": "macho.rs:343 filter unchanged",
+   "note": ""
+  },
+  {
+   "id": "MACHO-04",
+   "severity": "Medium",
+   "title": "No __auth_stubs",
+   "status_at_head": "OPEN",
+   "evidence_at_head": "code-reviewed",
+   "checks_or_pointer": "",
+   "note": ""
+  },
+  {
+   "id": "MACHO-05",
+   "severity": "Low",
+   "title": "Section identity, dead cryptid",
+   "status_at_head": "OPEN",
+   "evidence_at_head": "code-reviewed",
+   "checks_or_pointer": "",
+   "note": ""
+  },
+  {
+   "id": "LDR-01",
+   "severity": "High",
+   "title": "Chained-fixup high8 wrong bit",
+   "status_at_head": "OPEN",
+   "evidence_at_head": "code-identical",
+   "checks_or_pointer": "loader.rs apply_chained_fixups unchanged",
+   "note": "Code-read finding; synthetic Mach-O fixture is the next step (see ROADMAP)."
+  },
+  {
+   "id": "LDR-02",
+   "severity": "High",
+   "title": "Bind addends discarded",
+   "status_at_head": "OPEN",
+   "evidence_at_head": "code-identical",
+   "checks_or_pointer": "",
+   "note": ""
+  },
+  {
+   "id": "LDR-03",
+   "severity": "High",
+   "title": "SET_DYLIB_SPECIAL_IMM parsed with operand",
+   "status_at_head": "OPEN",
+   "evidence_at_head": "code-identical",
+   "checks_or_pointer": "",
+   "note": ""
+  },
+  {
+   "id": "LDR-04",
+   "severity": "High",
+   "title": "DO_REBASE_ADD_ADDR_ULEB stride",
+   "status_at_head": "OPEN",
+   "evidence_at_head": "code-identical",
+   "checks_or_pointer": "",
+   "note": ""
+  },
+  {
+   "id": "LDR-05",
+   "severity": "Medium",
+   "title": "arm64e userland pointer formats",
+   "status_at_head": "OPEN",
+   "evidence_at_head": "code-identical",
+   "checks_or_pointer": "",
+   "note": ""
+  },
+  {
+   "id": "LDR-06",
+   "severity": "Low",
+   "title": "Chained-fixup validation gaps",
+   "status_at_head": "OPEN",
+   "evidence_at_head": "code-identical",
+   "checks_or_pointer": "",
+   "note": ""
+  },
+  {
+   "id": "LDR-07",
+   "severity": "Low",
+   "title": "Unbounded opcode loops",
+   "status_at_head": "OPEN",
+   "evidence_at_head": "code-identical",
+   "checks_or_pointer": "",
+   "note": ""
+  },
+  {
+   "id": "LDR-08",
+   "severity": "Low",
+   "title": "Island capacity check too early",
+   "status_at_head": "OPEN",
+   "evidence_at_head": "code-identical",
+   "checks_or_pointer": "",
+   "note": ""
+  },
+  {
+   "id": "LDR-09",
+   "severity": "High",
+   "title": "Unknown data imports fabricated as 64-byte blobs",
+   "status_at_head": "OPEN",
+   "evidence_at_head": "code-identical",
+   "checks_or_pointer": "loader.rs bind_load_value unchanged",
+   "note": ""
+  },
+  {
+   "id": "LDR-10",
+   "severity": "Medium",
+   "title": "_OBJC_IVAR_$_ -> 0",
+   "status_at_head": "OPEN",
+   "evidence_at_head": "code-identical",
+   "checks_or_pointer": "",
+   "note": ""
+  },
+  {
+   "id": "LDR-11",
+   "severity": "Low",
+   "title": "dlsym returns GOT slot",
+   "status_at_head": "OPEN",
+   "evidence_at_head": "code-identical",
+   "checks_or_pointer": "",
+   "note": ""
+  },
+  {
+   "id": "LDR-12",
+   "severity": "Medium",
+   "title": "Initializer order ignores dependencies",
+   "status_at_head": "OPEN",
+   "evidence_at_head": "code-identical",
+   "checks_or_pointer": "",
+   "note": ""
+  },
+  {
+   "id": "LDR-13",
+   "severity": "Medium",
+   "title": "Swift function/data heuristic",
+   "status_at_head": "OPEN",
+   "evidence_at_head": "code-identical",
+   "checks_or_pointer": "",
+   "note": ""
+  },
+  {
+   "id": "LDR-14",
+   "severity": "Low",
+   "title": "Duplicate/contradictory loader docs",
+   "status_at_head": "DUPLICATE",
+   "evidence_at_head": "code-identical",
+   "checks_or_pointer": "dup_of=DOC-02/DOC-07",
+   "note": ""
+  },
+  {
+   "id": "MEM-01",
+   "severity": "High",
+   "title": "12 MiB guest heap",
+   "status_at_head": "OPEN",
+   "evidence_at_head": "code-reviewed",
+   "checks_or_pointer": "guest_memory.rs:847-849 HEAP_CAPACITY/INTERNAL_HEAP_BYTES unchanged",
+   "note": "Upstream now records this as 'SD-15 capacity residual'."
+  },
+  {
+   "id": "MEM-02",
+   "severity": "High",
+   "title": "Fixed address space",
+   "status_at_head": "DUPLICATE",
+   "evidence_at_head": "code-reviewed",
+   "checks_or_pointer": "dup_of=ARCH-02",
+   "note": ""
+  },
+  {
+   "id": "MEM-03",
+   "severity": "Medium",
+   "title": "Reads checked on first page only",
+   "status_at_head": "FIXED",
+   "evidence_at_head": "re-verified",
+   "checks_or_pointer": "shim/mem_read_across_guard_faults (False at 7569229, True at c26e9cf)",
+   "note": "Fixed by 743e754 (check_range in read_u32/read_u64/read_bytes; page-aware read_cstring)."
+  },
+  {
+   "id": "MEM-04",
+   "severity": "Medium",
+   "title": "mmap hint semantics, overflow",
+   "status_at_head": "PARTIALLY FIXED",
+   "evidence_at_head": "re-verified",
+   "checks_or_pointer": "shim/mmap_occupied_hint_falls_back (fixed); shim/mmap_out_of_window_hint_falls_back (still ENOMEM)",
+   "note": "Overflow now checked (checked_add). Out-of-window hints and first-fit linear scan remain."
+  },
+  {
+   "id": "MEM-05",
+   "severity": "High",
+   "title": "malloc/realloc size overflow",
+   "status_at_head": "OPEN",
+   "evidence_at_head": "re-verified",
+   "checks_or_pointer": "crash/malloc_size_overflow/*, crash/realloc_size_overflow/*",
+   "note": "Realloc variant now runtime-verified (was code-read)."
+  },
+  {
+   "id": "MEM-06",
+   "severity": "Medium",
+   "title": "O(n) allocator",
+   "status_at_head": "OPEN",
+   "evidence_at_head": "code-identical",
+   "checks_or_pointer": "app/src/loader/guest_heap.rs unchanged",
+   "note": ""
+  },
+  {
+   "id": "MEM-07",
+   "severity": "Low",
+   "title": "In-band allocator metadata",
+   "status_at_head": "OPEN",
+   "evidence_at_head": "code-identical",
+   "checks_or_pointer": "",
+   "note": ""
+  },
+  {
+   "id": "MEM-08",
+   "severity": "Medium",
+   "title": "Allocation families not unified",
+   "status_at_head": "OPEN",
+   "evidence_at_head": "re-verified",
+   "checks_or_pointer": "shim/posix_memalign_realloc_preserves; shim/posix_memalign_malloc_size",
+   "note": ""
+  },
+  {
+   "id": "MEM-09",
+   "severity": "Low",
+   "title": "Misleading test name",
+   "status_at_head": "OPEN",
+   "evidence_at_head": "code-reviewed",
+   "checks_or_pointer": "guest_memory.rs:956",
+   "note": ""
+  },
+  {
+   "id": "LIBC-01",
+   "severity": "High",
+   "title": "printf diverges from Darwin",
+   "status_at_head": "OPEN",
+   "evidence_at_head": "re-verified",
+   "checks_or_pointer": "shim/printf_*",
+   "note": ""
+  },
+  {
+   "id": "LIBC-02",
+   "severity": "Medium",
+   "title": "Guest width/precision can abort host",
+   "status_at_head": "OPEN",
+   "evidence_at_head": "code-identical",
+   "checks_or_pointer": "loader.rs format_guest_printf unchanged",
+   "note": "Bounded probe case 'printf_huge_width' kept in harness but not run by default (allocates)."
+  },
+  {
+   "id": "LIBC-03",
+   "severity": "High",
+   "title": "sscanf writes past destinations",
+   "status_at_head": "OPEN",
+   "evidence_at_head": "re-verified",
+   "checks_or_pointer": "shim/sscanf_hd_width",
+   "note": ""
+  },
+  {
+   "id": "LIBC-04",
+   "severity": "Critical",
+   "title": "std::string::erase(pos,npos) panics host",
+   "status_at_head": "OPEN",
+   "evidence_at_head": "re-verified",
+   "checks_or_pointer": "crash/string_erase_npos/{debug,release}",
+   "note": ""
+  },
+  {
+   "id": "LIBC-05",
+   "severity": "High",
+   "title": "libc++ string model wrong in several members",
+   "status_at_head": "OPEN",
+   "evidence_at_head": "code-identical",
+   "checks_or_pointer": "loader.rs cpp_string_call unchanged",
+   "note": ""
+  },
+  {
+   "id": "LIBC-06",
+   "severity": "Medium",
+   "title": "strerror_r uses Linux errno numbers",
+   "status_at_head": "OPEN",
+   "evidence_at_head": "re-verified",
+   "checks_or_pointer": "shim/strerror_*",
+   "note": ""
+  },
+  {
+   "id": "LIBC-07",
+   "severity": "Medium",
+   "title": "write() to other fds silently succeeds",
+   "status_at_head": "OPEN",
+   "evidence_at_head": "code-identical",
+   "checks_or_pointer": "",
+   "note": ""
+  },
+  {
+   "id": "LIBC-08",
+   "severity": "Low",
+   "title": "UTF-8 repair not maximal-subpart",
+   "status_at_head": "OPEN",
+   "evidence_at_head": "re-verified",
+   "checks_or_pointer": "shim/utf8_repair_truncated",
+   "note": ""
+  },
+  {
+   "id": "LIBC-09",
+   "severity": "Info",
+   "title": "Deterministic CCRandomGenerateBytes",
+   "status_at_head": "OPEN",
+   "evidence_at_head": "code-identical",
+   "checks_or_pointer": "",
+   "note": ""
+  },
+  {
+   "id": "LIBC-10",
+   "severity": "Low",
+   "title": "Timer precondition, 60 Hz",
+   "status_at_head": "OPEN",
+   "evidence_at_head": "code-identical",
+   "checks_or_pointer": "",
+   "note": ""
+  },
+  {
+   "id": "RT-01",
+   "severity": "High",
+   "title": "No compact-unwind (__unwind_info) support",
+   "status_at_head": "OPEN",
+   "evidence_at_head": "code-reviewed",
+   "checks_or_pointer": "unwind.rs: no __unwind_info parsing after +844 lines",
+   "note": "Impact refined: upstream real-binary test reports 9,105 FDEs/208 CIEs in the Stremio main binary, and SD-25 attributes the current stop to guest-defined personalities. Frames covered only by compact unwind remain unwalkable; quantifying their share needs the LFS sample."
+  },
+  {
+   "id": "RT-02",
+   "severity": "High",
+   "title": "unwind.rs untested",
+   "status_at_head": "DUPLICATE",
+   "evidence_at_head": "code-reviewed",
+   "checks_or_pointer": "dup_of=QA-05",
+   "note": ""
+  },
+  {
+   "id": "RT-03",
+   "severity": "Medium",
+   "title": "ObjC categories unsupported; no cache",
+   "status_at_head": "OPEN",
+   "evidence_at_head": "code-identical",
+   "checks_or_pointer": "app/src/loader/objc.rs unchanged",
+   "note": ""
+  },
+  {
+   "id": "RT-04",
+   "severity": "High",
+   "title": "No Swift conformance tables / dynamic cast",
+   "status_at_head": "OPEN",
+   "evidence_at_head": "code-identical",
+   "checks_or_pointer": "",
+   "note": ""
+  },
+  {
+   "id": "RT-05",
+   "severity": "Medium",
+   "title": "TSD keys not modelled",
+   "status_at_head": "OPEN",
+   "evidence_at_head": "code-reviewed",
+   "checks_or_pointer": "engine.rs:701 stale comment; _pthread_getspecific still 0",
+   "note": ""
+  },
+  {
+   "id": "RT-06",
+   "severity": "Medium",
+   "title": "Mutex kinds/static initialisers ignored",
+   "status_at_head": "OPEN",
+   "evidence_at_head": "code-reviewed",
+   "checks_or_pointer": "threads.rs change limited to guard pages",
+   "note": ""
+  },
+  {
+   "id": "RT-07",
+   "severity": "Low",
+   "title": "Swift String growth inconsistency",
+   "status_at_head": "OPEN",
+   "evidence_at_head": "code-identical",
+   "checks_or_pointer": "",
+   "note": ""
+  },
+  {
+   "id": "RT-08",
+   "severity": "Low",
+   "title": "Bridging by unqualified name",
+   "status_at_head": "OPEN",
+   "evidence_at_head": "code-identical",
+   "checks_or_pointer": "",
+   "note": ""
+  },
+  {
+   "id": "HOST-01",
+   "severity": "Medium",
+   "title": "Hard libX11 link dependency",
+   "status_at_head": "OPEN",
+   "evidence_at_head": "code-identical",
+   "checks_or_pointer": "window_x11.rs:46",
+   "note": ""
+  },
+  {
+   "id": "HOST-02",
+   "severity": "Medium",
+   "title": "Embedded font; CWD-relative discovery",
+   "status_at_head": "NEEDS REPRODUCTION",
+   "evidence_at_head": "code-identical",
+   "checks_or_pointer": "font.rs unchanged",
+   "note": "Runtime behaviour is Windows-only (Win32 paint path) and needs LFS fonts; not executable in this environment. Legal aspect tracked in LEGAL-01."
+  },
+  {
+   "id": "HOST-03",
+   "severity": "Low",
+   "title": "Font parser limitations",
+   "status_at_head": "OPEN",
+   "evidence_at_head": "code-identical",
+   "checks_or_pointer": "",
+   "note": ""
+  },
+  {
+   "id": "HOST-04",
+   "severity": "Low",
+   "title": "CLI usability/validation",
+   "status_at_head": "OPEN",
+   "evidence_at_head": "code-identical",
+   "checks_or_pointer": "error.rs:43 usage string unchanged",
+   "note": ""
+  },
+  {
+   "id": "HOST-05",
+   "severity": "Low",
+   "title": "Silent JSON failure",
+   "status_at_head": "OPEN",
+   "evidence_at_head": "code-identical",
+   "checks_or_pointer": "",
+   "note": ""
+  },
+  {
+   "id": "HOST-06",
+   "severity": "Info",
+   "title": "Undocumented env vars",
+   "status_at_head": "OPEN",
+   "evidence_at_head": "code-identical",
+   "checks_or_pointer": "",
+   "note": ""
+  },
+  {
+   "id": "QA-01",
+   "severity": "Critical",
+   "title": "No independent oracle",
+   "status_at_head": "OPEN",
+   "evidence_at_head": "re-verified",
+   "checks_or_pointer": "golden G02, G03, G12, G13, G17: all three paths agree on a wrong value",
+   "note": ""
+  },
+  {
+   "id": "QA-02",
+   "severity": "High",
+   "title": "193 divergences, 4 panics",
+   "status_at_head": "OPEN",
+   "evidence_at_head": "re-verified",
+   "checks_or_pointer": "corpus replay: DIFF 193, INTERP-PANIC 4 (identical)",
+   "note": ""
+  },
+  {
+   "id": "QA-03",
+   "severity": "High",
+   "title": "Golden cases not in cargo test; no CI",
+   "status_at_head": "OPEN",
+   "evidence_at_head": "code-reviewed",
+   "checks_or_pointer": "no .github/ at c26e9cf",
+   "note": ""
+  },
+  {
+   "id": "QA-04",
+   "severity": "Medium",
+   "title": "Broken callee-saved register test",
+   "status_at_head": "OPEN",
+   "evidence_at_head": "re-verified",
+   "checks_or_pointer": "unit/translated_block_preserves_callee_saved_rsi_rdi",
+   "note": ""
+  },
+  {
+   "id": "QA-05",
+   "severity": "High",
+   "title": "Large untested modules",
+   "status_at_head": "PARTIALLY FIXED",
+   "evidence_at_head": "code-reviewed",
+   "checks_or_pointer": "unwind.rs 0->10 tests, guest_memory.rs 5->9; swift_meta/threads/darwin/uikit/foundation/package/report still 0",
+   "note": ""
+  },
+  {
+   "id": "QA-06",
+   "severity": "Medium",
+   "title": "Swallowed write results",
+   "status_at_head": "OPEN",
+   "evidence_at_head": "code-reviewed",
+   "checks_or_pointer": "182 '.ok();' in non-test code (was 181)",
+   "note": ""
+  },
+  {
+   "id": "QA-07",
+   "severity": "Medium",
+   "title": "Debug/release behaviour differs",
+   "status_at_head": "OPEN",
+   "evidence_at_head": "re-verified",
+   "checks_or_pointer": "crash/malloc_size_overflow debug=panic, release=non-NULL",
+   "note": ""
+  },
+  {
+   "id": "QA-08",
+   "severity": "Medium",
+   "title": "No parser fuzzing",
+   "status_at_head": "OPEN",
+   "evidence_at_head": "code-reviewed",
+   "checks_or_pointer": "",
+   "note": ""
+  },
+  {
+   "id": "DOC-01",
+   "severity": "Medium",
+   "title": "README/status stale",
+   "status_at_head": "OPEN",
+   "evidence_at_head": "code-reviewed",
+   "checks_or_pointer": "README.md:38,49; PROJECT_STATUS.md:3,47,67 still cite HEAD 8322971, 113 tests, CUDA",
+   "note": "PROJECT_STATUS.md was edited in cycle 22 but its header was not updated."
+  },
+  {
+   "id": "DOC-02",
+   "severity": "Low",
+   "title": "Merged doc comments (load_images)",
+   "status_at_head": "OPEN",
+   "evidence_at_head": "code-identical",
+   "checks_or_pointer": "",
+   "note": ""
+  },
+  {
+   "id": "DOC-03",
+   "severity": "Low",
+   "title": "Doc comments on wrong items",
+   "status_at_head": "OPEN",
+   "evidence_at_head": "code-identical",
+   "checks_or_pointer": "",
+   "note": ""
+  },
+  {
+   "id": "DOC-04",
+   "severity": "Low",
+   "title": "Module docs no longer true",
+   "status_at_head": "OPEN",
+   "evidence_at_head": "code-identical",
+   "checks_or_pointer": "",
+   "note": ""
+  },
+  {
+   "id": "DOC-05",
+   "severity": "Low",
+   "title": "Stale implementation comments",
+   "status_at_head": "OPEN",
+   "evidence_at_head": "code-reviewed",
+   "checks_or_pointer": "engine.rs:701",
+   "note": ""
+  },
+  {
+   "id": "DOC-06",
+   "severity": "Low",
+   "title": "REBASE_TYPE_TEXT64_OFFSET",
+   "status_at_head": "OPEN",
+   "evidence_at_head": "code-identical",
+   "checks_or_pointer": "",
+   "note": ""
+  },
+  {
+   "id": "DOC-07",
+   "severity": "Low",
+   "title": "Contradictory __DATA_CONST comments",
+   "status_at_head": "OPEN",
+   "evidence_at_head": "code-reviewed",
+   "checks_or_pointer": "loader.rs load_images comments unchanged",
+   "note": ""
+  },
+  {
+   "id": "DOC-08",
+   "severity": "Low",
+   "title": "Test documentation mismatch",
+   "status_at_head": "OPEN",
+   "evidence_at_head": "code-identical",
+   "checks_or_pointer": "",
+   "note": ""
+  },
+  {
+   "id": "DOC-09",
+   "severity": "Low",
+   "title": "Windows paths in manifests",
+   "status_at_head": "OPEN",
+   "evidence_at_head": "code-identical",
+   "checks_or_pointer": "",
+   "note": ""
+  },
+  {
+   "id": "DOC-10",
+   "severity": "Low",
+   "title": "Duplicated ENGINEERING_AUDIT.md",
+   "status_at_head": "OPEN",
+   "evidence_at_head": "re-verified",
+   "checks_or_pointer": "cmp identical at c26e9cf",
+   "note": ""
+  },
+  {
+   "id": "DOC-11",
+   "severity": "Info",
+   "title": "Spelling style mix",
+   "status_at_head": "OPEN",
+   "evidence_at_head": "code-identical",
+   "checks_or_pointer": "",
+   "note": ""
+  },
+  {
+   "id": "DOC-12",
+   "severity": "Info",
+   "title": "Documentation volume vs signal",
+   "status_at_head": "OPEN",
+   "evidence_at_head": "code-reviewed",
+   "checks_or_pointer": "+520 doc lines in 6 commits",
+   "note": ""
+  },
+  {
+   "id": "LEGAL-01",
+   "severity": "Critical",
+   "title": "Apple fonts redistributed/embedded",
+   "status_at_head": "OPEN",
+   "evidence_at_head": "re-verified",
+   "checks_or_pointer": "61 LFS font objects under fonts/official at c26e9cf",
+   "note": ""
+  },
+  {
+   "id": "LEGAL-02",
+   "severity": "High",
+   "title": "Apple SDK headers redistributed",
+   "status_at_head": "OPEN",
+   "evidence_at_head": "re-verified",
+   "checks_or_pointer": "app/spec/apple_ref/sdk_headers present",
+   "note": ""
+  },
+  {
+   "id": "LEGAL-03",
+   "severity": "High",
+   "title": "Third-party IPAs redistributed",
+   "status_at_head": "OPEN",
+   "evidence_at_head": "re-verified",
+   "checks_or_pointer": "samples/*.ipa LFS objects present; new test depends on them",
+   "note": ""
+  },
+  {
+   "id": "LEGAL-04",
+   "severity": "High",
+   "title": "No project licence",
+   "status_at_head": "OPEN",
+   "evidence_at_head": "re-verified",
+   "checks_or_pointer": "no LICENSE/COPYING",
+   "note": ""
+  },
+  {
+   "id": "LEGAL-05",
+   "severity": "Medium",
+   "title": "Missing third-party licence texts",
+   "status_at_head": "OPEN",
+   "evidence_at_head": "code-identical",
+   "checks_or_pointer": "",
+   "note": ""
+  },
+  {
+   "id": "REPO-01",
+   "severity": "Low",
+   "title": "Blob outside LFS",
+   "status_at_head": "OPEN",
+   "evidence_at_head": "code-identical",
+   "checks_or_pointer": "",
+   "note": ""
+  },
+  {
+   "id": "REPO-02",
+   "severity": "Low",
+   "title": "WIP commits on main",
+   "status_at_head": "PARTIALLY FIXED",
+   "evidence_at_head": "code-reviewed",
+   "checks_or_pointer": "cycle 22 completed by 520887c/c26e9cf",
+   "note": "WIP checkpoints remain in history; cycle 21.1 again landed 6 commits in 28 minutes directly on main."
+  },
+  {
+   "id": "REPO-03",
+   "severity": "Low",
+   "title": "Build configuration gaps",
+   "status_at_head": "OPEN",
+   "evidence_at_head": "code-identical",
+   "checks_or_pointer": "Cargo.toml unchanged",
+   "note": ""
+  },
+  {
+   "id": "NEW-01",
+   "severity": "Medium",
+   "title": "Unwinder real-sample test hard-requires Git LFS IPA",
+   "status_at_head": "OPEN",
+   "evidence_at_head": "re-verified",
+   "checks_or_pointer": "full_suite: loader::unwind::tests::real_stremio_eh_frame_indexes_thousands_of_fdes fails with InvalidZip without LFS",
+   "note": "New since audit (520887c). Its comment claims the sample 'is tracked in git'; it is an LFS pointer. Should skip with a message, like the font test."
+  }
+ ]
+}

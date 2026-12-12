@@ -1,0 +1,150 @@
+word	llvm_asm
+2eae05cf	uhadd v15.2s, v14.2s, v14.2s
+2e7a26e9	uhsub v9.4h, v23.4h, v26.4h
+0eba0ea8	sqadd v8.2s, v21.2s, v26.2s
+4e640cd4	sqadd v20.8h, v6.8h, v4.8h
+1fcc9634	fmsub h20, h17, h12, h5
+1fc7df73	fmsub h19, h27, h7, h23
+2e242fc8	uqsub v8.8b, v30.8b, v4.8b
+7e365e8a	uqrshl b10, b20, b22
+2eb15ca2	uqrshl v2.2s, v5.2s, v17.2s
+0e2806fc	shadd v28.8b, v23.8b, v8.8b
+2eab07c9	uhadd v9.2s, v30.2s, v11.2s
+1fdcd58d	fmsub h13, h12, h28, h21
+9ad15d74	crc32cx w20, w11, x17
+4efe55fb	srshl v27.2d, v15.2d, v30.2d
+1ffc2ecd	fnmadd h13, h22, h28, h11
+2e3c4dc7	uqshl v7.8b, v14.8b, v28.8b
+5e235e4e	sqrshl b14, b18, b3
+5eba2fa6	sqsub s6, s29, s26
+1ff6a96f	fnmsub h15, h11, h22, h10
+6eaf4f8b	uqshl v11.4s, v28.4s, v15.4s
+0e304cfc	sqshl v28.8b, v7.8b, v16.8b
+1fdcee50	fmsub h16, h18, h28, h27
+1fcd925e	fmsub h30, h18, h13, h4
+7e6d5d9d	uqrshl h29, h12, h13
+1ff25d87	fnmadd h7, h12, h18, h23
+1ac74b69	crc32w w9, w27, w7
+1eed67aa	fccmp h29, h13, #10, vs
+4e705c3f	sqrshl v31.8h, v1.8h, v16.8h
+2eb11ff8	bit v24.8b, v31.8b, v17.8b
+1fe6417b	fnmadd h27, h11, h6, h16
+4e6c07a3	shadd v3.8h, v29.8h, v12.8h
+1fd3a084	fmsub h4, h4, h19, h8
+2e7cb5a1	sqrdmulh v1.4h, v13.4h, v28.4h
+1fccfb41	fmsub h1, h26, h12, h30
+1ffe2b6d	fnmadd h13, h27, h30, h10
+6e76b6de	sqrdmulh v30.8h, v22.8h, v22.8h
+1acd44a6	crc32h w6, w5, w13
+1fd80f26	fmadd h6, h25, h24, h3
+1fdb5e21	fmadd h1, h17, h27, h23
+4e3f5e36	sqrshl v22.16b, v17.16b, v31.16b
+5e7b4e6a	sqshl h10, h19, h27
+1ef51a6b	fdiv h11, h19, h21
+1fee040f	fnmadd h15, h0, h14, h1
+1fec6891	fnmadd h17, h4, h12, h26
+7efe573a	urshl d26, d25, d30
+1fd4ec41	fmsub h1, h2, h20, h27
+1fdf5754	fmadd h20, h26, h31, h21
+4e702510	shsub v16.8h, v8.8h, v16.8h
+5e382ebd	sqsub b29, b21, b24
+7eec5f62	uqrshl d2, d27, d12
+5e274f16	sqshl b22, b24, b7
+1ef0e6e9	fccmp h23, h16, #9, al
+1fd01d4d	fmadd h13, h10, h16, h7
+0e610d1a	sqadd v26.4h, v8.4h, v1.4h
+1fe053a3	fnmadd h3, h29, h0, h20
+2e7227fd	uhsub v29.4h, v31.4h, v18.4h
+1fdb7054	fmadd h20, h2, h27, h28
+1fd4980f	fmsub h15, h0, h20, h6
+6e2b4f8a	uqshl v10.16b, v28.16b, v11.16b
+4e78b6fc	sqdmulh v28.8h, v23.8h, v24.8h
+6e2a5d26	uqrshl v6.16b, v9.16b, v10.16b
+1fedbdae	fnmsub h14, h13, h13, h15
+0e3507c4	shadd v4.8b, v30.8b, v21.8b
+6ebd14ed	urhadd v13.4s, v7.4s, v29.4s
+4efc2f50	sqsub v16.2d, v26.2d, v28.2d
+1fd96d02	fmadd h2, h8, h25, h27
+2e6d0d4b	uqadd v11.4h, v10.4h, v13.4h
+1eeb3909	fsub h9, h8, h11
+1fe85b9c	fnmadd h28, h28, h8, h22
+4ea2ed10	fmlsl v16.4s, v8.4h, v2.4h
+1ff566fa	fnmadd h26, h23, h21, h25
+2ef8fa4f	fneg v15.4h, v18.4h
+2e655dc2	uqrshl v2.4h, v14.4h, v5.4h
+1fc4879c	fmsub h28, h28, h4, h1
+4e3f4c52	sqshl v18.16b, v2.16b, v31.16b
+0e374d3a	sqshl v26.8b, v9.8b, v23.8b
+5e6c4d33	sqshl h19, h9, h12
+6e3b4c19	uqshl v25.16b, v0.16b, v27.16b
+0ea80f04	sqadd v4.2s, v24.2s, v8.2s
+1ff536f4	fnmadd h20, h23, h21, h13
+7eeb0fb3	uqadd d19, d29, d11
+1ff99776	fnmsub h22, h27, h25, h5
+1fc520db	fmadd h27, h6, h5, h8
+1fc6caa0	fmsub h0, h21, h6, h18
+2eab0f2e	uqadd v14.2s, v25.2s, v11.2s
+1efe5aa9	fmin h9, h21, h30
+7ee40dc6	uqadd d6, d14, d4
+2e645d65	uqrshl v5.4h, v11.4h, v4.4h
+4ead0f50	sqadd v16.4s, v26.4s, v13.4s
+1fe675bf	fnmadd h31, h13, h6, h29
+6e735cfd	uqrshl v29.8h, v7.8h, v19.8h
+2e7a1484	urhadd v4.4h, v4.4h, v26.4h
+6ea82fa5	uqsub v5.4s, v29.4s, v8.4s
+6eb9064d	uhadd v13.4s, v18.4s, v25.4s
+1fc540fc	fmadd h28, h7, h5, h16
+1fd0b735	fmsub h21, h25, h16, h13
+6e2d564f	urshl v15.16b, v18.16b, v13.16b
+7e654e9f	uqshl h31, h20, h5
+0eaa154b	srhadd v11.2s, v10.2s, v10.2s
+2e6c2c0e	uqsub v14.4h, v0.4h, v12.4h
+7eb00fe5	uqadd s5, s31, s16
+2e2b177a	urhadd v26.8b, v27.8b, v11.8b
+7ef84ec8	uqshl d8, d22, d24
+4e7a540a	srshl v10.8h, v0.8h, v26.8h
+1fe0f232	fnmsub h18, h17, h0, h28
+7e710c49	uqadd h9, h2, h17
+1ff322c6	fnmadd h6, h22, h19, h8
+2e6354ba	urshl v26.4h, v5.4h, v3.4h
+2ebc57e0	urshl v0.2s, v31.2s, v28.2s
+2e2d57da	urshl v26.8b, v30.8b, v13.8b
+2eae24bc	uhsub v28.2s, v5.2s, v14.2s
+1fff6b32	fnmadd h18, h25, h31, h26
+1ff0fe72	fnmsub h18, h19, h16, h31
+7e352cfe	uqsub b30, b7, b21
+1fff9c1a	fnmsub h26, h0, h31, h7
+1fd22202	fmadd h2, h16, h18, h8
+1fc15a89	fmadd h9, h20, h1, h22
+1fea5378	fnmadd h24, h27, h10, h20
+4e394c76	sqshl v22.16b, v3.16b, v25.16b
+2e622e27	uqsub v7.4h, v17.4h, v2.4h
+1fcc7802	fmadd h2, h0, h12, h30
+1ee00bbf	fmul h31, h29, h0
+1fd1e533	fmsub h19, h9, h17, h25
+1ffb2c46	fnmadd h6, h2, h27, h11
+2eaa1774	urhadd v20.2s, v27.2s, v10.2s
+0ebf2d9b	sqsub v27.2s, v12.2s, v31.2s
+1fd64ef6	fmadd h22, h23, h22, h19
+2e642687	uhsub v7.4h, v20.4h, v4.4h
+9ad24f67	crc32x w7, w27, x18
+6e7814d8	urhadd v24.8h, v6.8h, v24.8h
+4e2d04eb	shadd v11.16b, v7.16b, v13.16b
+2e340ce0	uqadd v0.8b, v7.8b, v20.8b
+2eaeb51c	sqrdmulh v28.2s, v8.2s, v14.2s
+4ea30656	shadd v22.4s, v18.4s, v3.4s
+6e2a4e16	uqshl v22.16b, v16.16b, v10.16b
+1ffced1b	fnmsub h27, h8, h28, h27
+9ac0325a	pacga x26, x18, x0
+6e280db3	uqadd v19.16b, v13.16b, v8.16b
+1fdc7f4a	fmadd h10, h26, h28, h31
+1fcfb9f2	fmsub h18, h15, h15, h14
+4eb827eb	shsub v11.4s, v31.4s, v24.4s
+7eab4e9f	uqshl s31, s20, s11
+5ef5557b	srshl d27, d11, d21
+1fdc3176	fmadd h22, h11, h28, h12
+1fdf271e	fmadd h30, h24, h31, h9
+1fd138a6	fmadd h6, h5, h17, h14
+1efdf7ec	fccmp h31, h29, #12, nv
+6e29243e	uhsub v30.16b, v1.16b, v9.16b
+7e205d8a	uqrshl b10, b12, b0

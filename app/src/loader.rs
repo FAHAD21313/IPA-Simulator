@@ -10,6 +10,8 @@ pub mod foundation;
 pub mod graphics;
 pub mod quartz_core;
 pub use graphics::{FlatOp, FlatRect, affine_concat};
+#[cfg(test)]
+mod conformance;
 pub mod guest_heap;
 pub mod guest_memory;
 pub mod objc;
